@@ -13,11 +13,11 @@ use crate::memory_map::{MemKind, MemRange, MemoryMap};
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BusDevice, BUS_OK};
 use crate::devlog::LogModule;
 use crate::ppmem::MappedMemory;
-use crate::ppmem::devmap::{Entry, SLOT_SHIFT};
+use crate::ppmem::devmap::{entry_eq, Entry, SLOT_SHIFT};
 use crate::physical::Physical;
 
 use crate::dev::prom::PromPort;
-use crate::dev::mc::MemoryController;
+use crate::dev::mc::{BankPlacement, MemoryController};
 use crate::dev::hpc3::Hpc3;
 use crate::dev::ng1::rex3::Rex3;
 use crate::dev::gr2::Gr2;
@@ -74,13 +74,8 @@ impl BusDevice for GioBusErrorDevice {
 
 // Address range constants per MC/Indy hardware specification
 
-// Low memory (256MB at 0x08000000)
-pub const LOMEM_BASE: u32 = 0x08000000;
-pub const LOMEM_END: u32  = 0x18000000;
-
-// High memory (256MB at 0x20000000)
-pub const HIMEM_BASE: u32 = 0x20000000;
-pub const HIMEM_END: u32  = 0x30000000;
+pub use iris_mem::memory_map::ip22::{LOMEM_BASE, LOMEM_END, HIMEM_BASE, HIMEM_END};
+use iris_mem::memory_map::ip22::{PROM_BASE, PROM_END, ALIAS_BASE, ALIAS_END};
 
 // 128MB per bank; 4 banks total (0,1 in lomem; 2,3 in himem)
 pub const BANK_SIZE: u32 = 0x08000000;
@@ -90,12 +85,10 @@ const NEWPORT_BASE: u32 = 0x1F000000;
 const NEWPORT_END: u32  = 0x1F400000;
 
 // GIO64 Expansion Slot 0 (2MB at 0x1F400000)
-#[cfg(test)]
 const GIO_SLOT0_BASE: u32 = 0x1F400000;
 
 // GIO64 Expansion Slot 1 (4MB at 0x1F600000)
 const GIO_SLOT1_BASE: u32 = 0x1F600000;
-const GIO_SLOT1_END: u32  = 0x1FA00000;
 
 // Memory Controller (128KB at 0x1FA00000)
 const MC_BASE: u32 = 0x1FA00000;
@@ -105,35 +98,9 @@ const MC_END: u32  = 0x1FA20000;
 const HPC3_BASE: u32 = 0x1FB80000;
 const HPC3_END: u32  = 0x1FC00000;
 
-// PROM (1MB at 0x1FC00000)
-const PROM_BASE: u32 = 0x1FC00000;
-const PROM_END: u32  = 0x1FD00000;
-
-// Alias (512KB at 0x00000000) — mirrors the first 512KB of lomem (0x08000000..0x0807ffff)
-// per MC spec: "The bottom 512KB of memory is just an alias for the memory located
-// at address 0x08000000 to 0x0807ffff."
-// An alias on the bus that adds the base of memory to the incoming address, so
-// accesses go through the normal lomem decode-table entries — no direct bank pointer needed.
-const ALIAS_BASE: u32   = 0x00000000;
-const ALIAS_END: u32    = 0x00080000;
-
-/// Where an IP28 can have RAM: from himem, up to four 512 MB banks.
-const IP28_RAM_END: u32 = 0xA000_0000;
-
 /// Where the MC can answer with memory on an Indy, an Indigo2 or an IP28.
 pub fn memory_map(ip28: bool) -> MemoryMap {
-    let range = |name, kind, base: u32, end: u32| MemRange::new(name, kind, base as u64, end as u64);
-    let mut ranges = vec![
-        range("low alias", MemKind::Alias, ALIAS_BASE, ALIAS_END),
-        range("prom", MemKind::Rom, PROM_BASE, PROM_END),
-    ];
-    if ip28 {
-        ranges.push(range("ram", MemKind::Ram, HIMEM_BASE, IP28_RAM_END));
-    } else {
-        ranges.push(range("lomem", MemKind::Ram, LOMEM_BASE, LOMEM_END));
-        ranges.push(range("himem", MemKind::Ram, HIMEM_BASE, HIMEM_END));
-    }
-    MemoryMap::new(ranges)
+    iris_mem::memory_map::ip22::memory_map(ip28)
 }
 
 /// Where the 512 KB alias at physical 0 points.
@@ -153,13 +120,6 @@ fn alias_offset_for(ip28: bool) -> u32 {
     if ip28 { HIMEM_BASE } else { LOMEM_BASE }
 }
 
-
-/// What one 64 KB decode-table slot should point at after a MEMCFG write.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BankSlot {
-    Unmapped,
-    Bank(usize),
-}
 
 /// Decide every decode-table slot a MEMCFG write can affect: the lomem and
 /// himem windows, each bank's placement, and wherever a bank sat outside
@@ -182,10 +142,15 @@ enum BankSlot {
 ///   moved or invalidated.
 ///
 /// Slots past a bank's `limit` stay `Unmapped`, so reads there return 0.
+///
+/// A bank whose two subbanks the MC places `subbank_span` apart (see
+/// `MemoryController::memcfg_bank_info`) gets one span per subbank, each
+/// mirroring that subbank: the second span reaches the bank's second half.
 fn plan_bank_slots(
-    bank_addrs: &[Option<(u32, u32, u32)>; 4],
+    phys: &Physical,
+    bank_addrs: &[Option<BankPlacement>; 4],
     previously_outside: &[u32],
-) -> (Vec<(u32, BankSlot)>, Vec<u32>) {
+) -> (Vec<(u32, Entry)>, Vec<u32>) {
     const WINDOW: u32 = 0x1000_0000;
     let in_window = |phys: u32| {
         (LOMEM_BASE..LOMEM_BASE + WINDOW).contains(&phys)
@@ -194,24 +159,48 @@ fn plan_bank_slots(
     let mut plan = std::collections::BTreeMap::new();
     for base in [LOMEM_BASE, HIMEM_BASE] {
         for idx in (base >> SLOT_SHIFT)..((base + WINDOW) >> SLOT_SHIFT) {
-            plan.insert(idx, BankSlot::Unmapped);
+            plan.insert(idx, phys.unmapped_entry());
         }
     }
     for &idx in previously_outside {
-        plan.insert(idx, BankSlot::Unmapped);
+        plan.insert(idx, phys.unmapped_entry());
     }
     let mut outside = Vec::new();
     for (bank, entry) in bank_addrs.iter().enumerate() {
-        let Some((conf_base, _addr_mask, limit)) = *entry else { continue };
+        let Some((conf_base, addr_mask, limit, span)) = *entry else { continue };
+        let subbank = (addr_mask >> 1) + 1;
         for slot in 0..(limit >> SLOT_SHIFT) {
-            let phys = conf_base.wrapping_add(slot << SLOT_SHIFT);
-            plan.insert(phys >> SLOT_SHIFT, BankSlot::Bank(bank));
-            if !in_window(phys) {
-                outside.push(phys >> SLOT_SHIFT);
+            let off = slot << SLOT_SHIFT;
+            let addr = conf_base.wrapping_add(off);
+            let target = if span == 0 {
+                phys.bank_entry(bank)
+            } else {
+                let i = off / span;
+                let at = i * subbank + (off - i * span) % subbank;
+                if at == off { phys.bank_entry(bank) } else { phys.bank_view(bank, off.wrapping_sub(at) as u64) }
+            };
+            plan.insert(addr >> SLOT_SHIFT, target);
+            if !in_window(addr) {
+                outside.push(addr >> SLOT_SHIFT);
             }
         }
     }
     (plan.into_iter().collect(), outside)
+}
+
+/// Point the decode table at a plan from [`plan_bank_slots`], as runs of one
+/// target, leaving a run alone that already answers as planned.
+fn apply_bank_plan(phys: &Physical, plan: &[(u32, Entry)]) {
+    let mut i = 0;
+    while i < plan.len() {
+        let (start, target) = plan[i];
+        let mut j = i + 1;
+        while j < plan.len() && entry_eq(plan[j].1, target) && plan[j].0 == plan[j - 1].0 + 1 {
+            j += 1;
+        }
+        phys.fill_slots(start as u64, (j - i) as u64, target);
+        i = j;
+    }
 }
 
 // Mystery Black Hole (64KB at 0x02080000)
@@ -228,7 +217,7 @@ struct RemapState {
     banks_outside_windows: Vec<u32>,
     /// IP28: the bank placement ppmem's window was last built for, so a
     /// MEMCFG write that moves nothing leaves the window alone.
-    ppmem_last_placement: Option<([Option<(u32, u32, u32)>; 4], [usize; 4])>,
+    ppmem_last_placement: Option<([Option<BankPlacement>; 4], [usize; 4])>,
 }
 
 /// The Indy's or Indigo2's devices on its physical bus.
@@ -242,17 +231,21 @@ pub struct Ip22Bus {
     /// The bus everything is mapped on: what the CPU and DMA masters use.
     pub phys: Arc<Physical>,
     pub rex3: Option<Arc<Rex3>>,
-    /// Second Newport head (dual-head Indigo2 / `graphics.heads = 2`).
+    /// Second Newport head, a `newport` device in GIO expansion slot 0.
     pub rex3_head1: Option<Arc<Rex3>>,
-    /// GR2 graphics (`graphics.board = xz | extreme`), see src/dev/gr2.
+    /// GR2 graphics (an `express` entry: `xz`, `elan` or `extreme`), see src/dev/gr2.
     pub gr2: Option<Arc<Gr2>>,
-    /// IMPACT/MGRAS graphics (`graphics.board = solidimpact | highimpact | maximpact`).
+    /// IMPACT/MGRAS graphics (an `impact` entry).
     pub mgras: Option<Arc<Mgras>>,
+    /// A second IMPACT board, in GIO expansion slot 0.
+    pub mgras_head1: Option<Arc<Mgras>>,
     pub ultra64: Option<Arc<Ultra64>>,
-    /// Bare-metal test device (`--test-device`), in GIO expansion slot 0.
+    /// Bare-metal test device, in GIO expansion slot 0.
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
-    /// virtio-serial (`[virtio_serial]`) in a GIO expansion slot.
+    /// virtio-serial in a GIO expansion slot.
     pub virtio: Option<Arc<crate::dev::virtio::mmio::VirtioMmio>>,
+    /// virtio-9p in a GIO expansion slot.
+    pub virtio_9p: Option<Arc<crate::dev::virtio::mmio::VirtioMmio>>,
     pub vino: Vino,
     /// Where the 512 KB alias at physical 0 points — see `alias_offset_for`.
     alias_offset: u32,
@@ -269,11 +262,16 @@ pub struct Ip22Devices {
     pub rex3_head1: Option<Arc<Rex3>>,
     pub gr2: Option<Arc<Gr2>>,
     pub mgras: Option<Arc<Mgras>>,
+    pub mgras_head1: Option<Arc<Mgras>>,
     pub ultra64: Option<Arc<Ultra64>>,
     pub testdev: Option<Arc<crate::dev::testdev::TestDevice>>,
     /// A virtio device and the physical base of the GIO expansion slot it sits in.
     pub virtio: Option<(Arc<crate::dev::virtio::mmio::VirtioMmio>, u32)>,
+    pub virtio_9p: Option<(Arc<crate::dev::virtio::mmio::VirtioMmio>, u32)>,
     pub vino: Vino,
+    /// The Indigo2's (empty) EISA bus; `None` on the Indy, whose VINO sits in
+    /// that window instead.
+    pub eisa: Option<Arc<crate::dev::eisa::Eisa>>,
     pub mc: MemoryController,
     pub hpc3: Hpc3,
     pub prom: PromPort,
@@ -302,9 +300,17 @@ impl Ip22Bus {
         // remap_banks() is called by the MC when MEMCFG is written.
         // At boot, the MC's initial MEMCFG values trigger an initial remap.
 
-        // Map VINO (64KB at 0x00080000)
-        set(crate::dev::vino::VINO_BASE, crate::dev::vino::VINO_BASE + 0x1_0000,
-            Arc::new(d.vino.clone()), "vino");
+        // The window at 0x00080000 is VINO on the Indy and the EISA bus (I/O
+        // space and the EIU) on the Indigo2, which has no VINO.
+        let indy = d.eisa.is_none();
+        if let Some(eisa) = &d.eisa {
+            use crate::dev::eisa::{EISA_BASE, EISA_END};
+            set(EISA_BASE, EISA_END, eisa.clone(), "eisa");
+        } else {
+            // Map VINO (64KB at 0x00080000)
+            set(crate::dev::vino::VINO_BASE, crate::dev::vino::VINO_BASE + 0x1_0000,
+                Arc::new(d.vino.clone()), "vino");
+        }
 
         // Map Mystery Hole
         phys.map_black_hole(MYSTERY_HOLE_BASE as u64, MYSTERY_HOLE_END as u64);
@@ -336,9 +342,13 @@ impl Ip22Bus {
         }
         // else: the GIO timeout above already covers the Newport slot
 
-        // Second Newport head at GIO expansion slot 1 (dual-head).
+        // Second Newport head in GIO expansion slot 0 (REX3 at 0x1F4F0000),
+        // the one address IRIX probes for a second board.
         if let Some(h1) = &d.rex3_head1 {
-            set(GIO_SLOT1_BASE, GIO_SLOT1_END, h1.clone(), "newport head 1");
+            set(GIO_SLOT0_BASE, GIO_SLOT1_BASE, h1.clone(), "newport head 1");
+        }
+        if let Some(m1) = &d.mgras_head1 {
+            set(GIO_SLOT0_BASE, GIO_SLOT1_BASE, m1.clone(), "impact (mgras) head 1");
         }
 
         // GIO expansion slot 0 (0x1F400000–0x1F5FFFFF): N64 dev board if enabled
@@ -349,19 +359,21 @@ impl Ip22Bus {
             // RAMROM window: 0x1F500000–0x1F5FFFFF (16 × 64KB slots)
             set(RAMROM_BASE, RAMROM_BASE + RAMROM_SIZE, u64.clone(), "ultra64");
         }
-        // GIO expansion slot 1 — second Newport when rex3_head1 absent: GIO timeout remains
 
-        // Test device (--test-device): GIO expansion slot 0, which is empty on a
+        // Test device: GIO expansion slot 0, which is empty on a
         // stock Indy and otherwise answers with a GIO timeout. See testdev.rs.
         if let Some(td) = &d.testdev {
             use crate::dev::testdev::{TEST_DEV_BASE, TEST_DEV_SIZE};
             set(TEST_DEV_BASE, TEST_DEV_BASE + TEST_DEV_SIZE, td.clone(), "test device");
         }
 
-        // virtio-serial (`[virtio_serial]`): a GIO expansion slot, 64 KB window.
-        // Machine::new refuses a slot another device already claims.
+        // virtio: a GIO expansion slot, 64 KB window. Placement has already
+        // refused a slot another card holds.
         if let Some((v, base)) = &d.virtio {
             set(*base, *base + crate::dev::virtio::mmio::WINDOW as u32, v.clone(), "virtio-serial");
+        }
+        if let Some((v, base)) = &d.virtio_9p {
+            set(*base, *base + crate::dev::virtio::mmio::WINDOW as u32, v.clone(), "virtio-9p");
         }
 
         // Map MC registers (128KB at 0x1FA00000)
@@ -387,7 +399,9 @@ impl Ip22Bus {
         // through the GIO alias landed at 0x1E080000 — gio_err_ptr region —
         // returning 0xFFFFFFFF. The IRIX vino driver's chip_id check then
         // mismatches and no /hw/.../vino node is created.)
-        phys.map_alias(0x1F080000, 0x1F090000, 0xE1000000, "vino gio alias");
+        if indy {
+            phys.map_alias(0x1F080000, 0x1F090000, 0xE1000000, "vino gio alias");
+        }
 
         Self {
             phys,
@@ -395,9 +409,11 @@ impl Ip22Bus {
             rex3_head1: d.rex3_head1,
             gr2: d.gr2,
             mgras: d.mgras,
+            mgras_head1: d.mgras_head1,
             ultra64: d.ultra64,
             testdev: d.testdev,
             virtio: d.virtio.map(|(v, _)| v),
+            virtio_9p: d.virtio_9p.map(|(v, _)| v),
             vino: d.vino,
             alias_offset,
             is_ip28: ip28,
@@ -415,8 +431,8 @@ impl Ip22Bus {
     ///                 the real SIMM boundary
     ///
     /// Called by the MC whenever MEMCFG0/1 change (including at boot), on the
-    /// CPU thread.
-    pub fn remap_banks(&self, bank_addrs: [Option<(u32, u32, u32)>; 4]) {
+    /// CPU thread. Returns whether a bank moved.
+    pub fn remap_banks(&self, bank_addrs: [Option<BankPlacement>; 4]) -> bool {
         let phys = &*self.phys;
         let banks = phys.banks();
         let mut st = self.remap.lock().unwrap();
@@ -442,17 +458,10 @@ impl Ip22Bus {
             if let Some(sp) = phys.ppmem_space() {
                 sp.clear_mappings();
             }
-            // A bank now answering at an address another bank answered at
-            // must look changed to the JIT even if the two counters happen to
-            // be equal, so move every counter.
-            #[cfg(feature = "jitv2")]
-            for b in banks {
-                b.bump_gen_all();
-            }
         }
 
         for (bank_idx, maybe_bank) in bank_addrs.iter().enumerate() {
-            let Some((conf_base, addr_mask, limit)) = *maybe_bank else {
+            let Some((conf_base, addr_mask, limit, span)) = *maybe_bank else {
                 dlog_dev!(LogModule::Mc, "[MEMCFG] bank {} not mapped", bank_idx);
                 continue;
             };
@@ -477,7 +486,12 @@ impl Ip22Bus {
                 // handles both — see its doc comment.
                 let period = (addr_mask as u64).wrapping_add(1);
                 let bank_bytes = banks[bank_idx].size() as u64;
-                if period > 0 && period <= bank_bytes {
+                if span != 0 {
+                    // Only the IP28 PROM's subbank probe does this, and only
+                    // for a moment; the bus path has the views.
+                    dlog_dev!(LogModule::Mc,
+                        "ppmem: bank {bank_idx} subbanks {span:#x} apart; leaving it to the bus path");
+                } else if period > 0 && period <= bank_bytes {
                     if let Err(e) =
                         sp.map_bank(bank_idx, conf_base as u64, limit as u64, period)
                     {
@@ -496,22 +510,9 @@ impl Ip22Bus {
         // Now point the table at the banks, whose masks are set. The plan
         // is one entry per slot; apply it as runs of one target, and leave
         // a run alone that already answers as planned. See `plan_bank_slots`.
-        let (plan, outside) = plan_bank_slots(&bank_addrs, &st.banks_outside_windows);
+        let (plan, outside) = plan_bank_slots(phys, &bank_addrs, &st.banks_outside_windows);
         st.banks_outside_windows = outside;
-        let mut i = 0;
-        while i < plan.len() {
-            let (start, target) = plan[i];
-            let mut j = i + 1;
-            while j < plan.len() && plan[j].1 == target && plan[j].0 == plan[j - 1].0 + 1 {
-                j += 1;
-            }
-            let ptr: Entry = match target {
-                BankSlot::Unmapped => phys.unmapped_entry(),
-                BankSlot::Bank(b) => phys.bank_entry(b),
-            };
-            phys.fill_slots(start as u64, (j - i) as u64, ptr);
-            i = j;
-        }
+        apply_bank_plan(phys, &plan);
 
         // ppmem: the low-512KB alias of bank 0 (MC spec — the bottom 512KB
         // mirrors 0x08000000..0x0807ffff). Mapped as real pages rather than
@@ -519,7 +520,7 @@ impl Ip22Bus {
         // no re-dispatch. The bus alias stays installed in the decode table as
         // the bus-path equivalent; both see identical memory.
         if let (true, Some(sp)) = (ppmem_placement_changed, phys.ppmem_space()) {
-            let bank0_mapped = bank_addrs[0].is_some_and(|(base, _, _)| base == self.alias_offset);
+            let bank0_mapped = bank_addrs[0].is_some_and(|(base, _, _, _)| base == self.alias_offset);
             if bank0_mapped {
                 let alias_len = (ALIAS_END - ALIAS_BASE) as u64;
                 if (banks[0].size() as u64) >= alias_len {
@@ -529,6 +530,7 @@ impl Ip22Bus {
                 }
             }
         }
+        ppmem_placement_changed
     }
 }
 
@@ -545,7 +547,7 @@ mod ppmem_tests {
 
     /// Bank placements exactly as `memcfg_bank_info` decodes them for two
     /// 128MB SIMMs at LOMEM, which is what `iris.toml`'s default config gives.
-    fn two_128mb_banks() -> [Option<(u32, u32, u32)>; 4] {
+    fn two_128mb_banks() -> [Option<BankPlacement>; 4] {
         let m0 = MemoryController::encode_memcfg_half(LOMEM_BASE, 128).unwrap();
         let m1 = MemoryController::encode_memcfg_half(LOMEM_BASE + BANK_SIZE, 128).unwrap();
         [
@@ -575,7 +577,7 @@ mod ppmem_tests {
         // Drive the same mapping remap_banks would, then verify agreement.
         space.clear_mappings();
         for (i, entry) in addrs.iter().enumerate() {
-            let Some((base, _mask, limit)) = *entry else { continue };
+            let Some((base, _mask, limit, _)) = *entry else { continue };
             let period = (_mask as u64).wrapping_add(1);
             space.map_bank(i, base as u64, limit as u64, period).unwrap();
         }
@@ -586,7 +588,7 @@ mod ppmem_tests {
         // Write through the bus, read through the window, at several offsets
         // spanning both banks.
         for (i, entry) in addrs.iter().enumerate() {
-            let Some((base, _, limit)) = *entry else { continue };
+            let Some((base, _, limit, _)) = *entry else { continue };
             for off in [0u32, 0x1000, 0x10_0000, limit - 8] {
                 let phys = base + off;
                 if bm & (1u64 << (phys >> crate::ppmem::BITMAP_SHIFT)) == 0 {
@@ -611,14 +613,15 @@ mod ppmem_tests {
         use crate::dev::eeprom_93c56::Eeprom93c56;
         use parking_lot::Mutex;
         let mc = MemoryController::new_for_profile(
-            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true,
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true, crate::clock::Clock::new(),
         );
         let addrs = mc.parse_memcfg(0x7f20_7f40, 0);
         let banks = [RamBank::new(512), RamBank::new(512), RamBank::new(1), RamBank::new(1)];
         let space = PpMemSpace::over(&banks).expect("reserve window");
-        let (plan, _) = plan_bank_slots(&addrs, &[]);
+        let bus = Physical::new((0..4).map(|_| RamBank::new(1)).collect());
+        let (plan, _) = plan_bank_slots(&bus, &addrs, &[]);
         for (i, entry) in addrs.iter().enumerate() {
-            let Some((base, mask, limit)) = *entry else { continue };
+            let Some((base, mask, limit, _)) = *entry else { continue };
             banks[i].set_addr_mask(mask);
             space.map_bank(i, base as u64, limit as u64, mask as u64 + 1).unwrap();
             // Distinct words on both sides of the old 256 MB limit and at
@@ -626,7 +629,7 @@ mod ppmem_tests {
             let offsets = [0, (256 << 20) - 8, 256 << 20, limit - 8];
             for off in offsets {
                 let phys = base + off;
-                assert!(plan.contains(&(phys >> SLOT_SHIFT, BankSlot::Bank(i))));
+                assert!(plan.iter().any(|&(slot, e)| slot == phys >> SLOT_SHIFT && entry_eq(e, bus.bank_entry(i))));
                 let val = 0xC0DE_0000_0000_0000u64 | ((i as u64) << 32) | off as u64;
                 banks[i].write64(phys as u64, val);
             }
@@ -639,7 +642,60 @@ mod ppmem_tests {
                 assert_eq!(w.rotate_left(32), val, "physical {phys:#x}");
             }
         }
-        assert_eq!(plan.iter().filter(|(_, slot)| matches!(slot, BankSlot::Bank(_))).count(), (1024 << 20) >> SLOT_SHIFT);
+        let banked = plan.iter().filter(|&&(_, e)| (0..4).any(|i| entry_eq(e, bus.bank_entry(i)))).count();
+        assert_eq!(banked, (1024 << 20) >> SLOT_SHIFT);
+    }
+
+    /// The addresses the IP28 PROM's POST reaches in two 128 MB banks, through
+    /// the decode table, for each MEMCFG0 it writes while sizing bank 0 and
+    /// for the one it settles on. With bank 0 decoded as a single 128 MB
+    /// subbank the PROM sized it as 256 MB, a decode in which 0x2800000c
+    /// aliases 0x2000000c, and its data test failed at 0x2000000c.
+    #[test]
+    fn ip28_128_mb_bank_answers_the_prom_probe() {
+        use crate::dev::eeprom_93c56::Eeprom93c56;
+        use parking_lot::Mutex;
+        const MB: u32 = 1 << 20;
+        let mc = MemoryController::new_for_profile(
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [128, 128, 0, 0], true, crate::clock::Clock::new(),
+        );
+        let phys = Physical::new(vec![RamBank::new(128), RamBank::new(128), RamBank::new(1), RamBank::new(1)]);
+        let mut outside = Vec::new();
+        let mut place = |memcfg0: u32| {
+            let addrs = mc.parse_memcfg(memcfg0, 0);
+            for (i, a) in addrs.iter().enumerate() {
+                if let Some((_, mask, _, _)) = *a { phys.banks()[i].set_addr_mask(mask); }
+            }
+            let (plan, out) = plan_bank_slots(&phys, &addrs, &outside);
+            outside = out;
+            apply_bank_plan(&phys, &plan);
+        };
+        let rd = |a: u32| phys.read32(a as u64).data;
+        let wr = |a: u32, v: u32| assert_eq!(phys.write32(a as u64, v), BUS_OK);
+
+        // BNK clear: the first subbank alone, every 64 MB.
+        place(0x3f20_0000);
+        wr(0x2000_0000, 0xaaaa_0000);
+        assert_eq!(rd(0x2400_0000), 0xaaaa_0000);
+        assert_eq!(rd(0x3000_0000), 0xaaaa_0000);
+
+        // BNK set: the second subbank 256 MB up, mirrored at 64 MB, and
+        // distinct from the first. It is the bank's second half.
+        place(0x7f20_0000);
+        wr(0x3000_0000, 0xbbbb_0000);
+        assert_eq!(rd(0x2000_0000), 0xaaaa_0000, "the second subbank is not the first");
+        assert_eq!(rd(0x2400_0000), 0xaaaa_0000);
+        assert_eq!(rd(0x3400_0000), 0xbbbb_0000);
+        assert_eq!(phys.banks()[0].read32(64 * MB as u64).data, 0xbbbb_0000);
+
+        // Settled: 128 MB with no alias inside it, bank 1 straight after.
+        place(0x6720_6728);
+        for a in (0x2000_000c..0x3000_0000u32).step_by(MB as usize) { wr(a, a); }
+        for a in (0x2000_000c..0x3000_0000u32).step_by(MB as usize) { assert_eq!(rd(a), a, "{a:#x}"); }
+        wr(0x2000_000c, 0);
+        wr(0x2800_000c, 1);
+        assert_eq!(rd(0x2000_000c), 0);
+        assert_eq!(phys.banks()[1].read32(0xc).data, 1);
     }
 
     /// The bitmap must never claim a region that contains MMIO — otherwise the
@@ -654,7 +710,7 @@ mod ppmem_tests {
         ];
         let space = PpMemSpace::over(&banks).expect("reserve window");
         for (i, entry) in two_128mb_banks().iter().enumerate() {
-            let Some((base, mask, limit)) = *entry else { continue };
+            let Some((base, mask, limit, _)) = *entry else { continue };
             space
                 .map_bank(i, base as u64, limit as u64, (mask as u64) + 1)
                 .unwrap();
@@ -679,20 +735,30 @@ mod ppmem_tests {
 #[cfg(test)]
 mod bank_plan_tests {
     use super::*;
+    use crate::physical::RamBank;
 
     const MB: u32 = 1 << 20;
     const SLOTS_PER_128MB: usize = (128 * MB >> SLOT_SHIFT) as usize;
 
-    fn bank(base: u32, size: u32) -> Option<(u32, u32, u32)> {
-        Some((base, size - 1, size))
+    fn bank(base: u32, size: u32) -> Option<BankPlacement> {
+        Some((base, size - 1, size, 0))
     }
 
-    /// The decode table in miniature: apply a plan the way `remap_banks` does and
-    /// count the stores that actually happen.
-    fn apply(map: &mut [BankSlot], plan: &[(u32, BankSlot)]) -> usize {
+    /// A bus whose banks only need to be told apart.
+    fn bus() -> Arc<Physical> {
+        Physical::new((0..4).map(|_| RamBank::new(1)).collect())
+    }
+
+    /// The decode table in miniature, every slot unmapped: apply a plan the
+    /// way `remap_banks` does and count the stores that actually happen.
+    fn table(bus: &Physical) -> Vec<Entry> {
+        vec![bus.unmapped_entry(); 1 << (32 - SLOT_SHIFT)]
+    }
+
+    fn apply(map: &mut [Entry], plan: &[(u32, Entry)]) -> usize {
         let mut stores = 0;
         for &(idx, target) in plan {
-            if map[idx as usize] != target {
+            if !entry_eq(map[idx as usize], target) {
                 map[idx as usize] = target;
                 stores += 1;
             }
@@ -706,21 +772,23 @@ mod bank_plan_tests {
         // Unmapped first and the bank second, which is the transient a
         // concurrent DMA dispatch could otherwise catch.
         let addrs = [bank(LOMEM_BASE, 128 * MB), None, bank(HIMEM_BASE, 128 * MB), None];
-        let (plan, _) = plan_bank_slots(&addrs, &[]);
+        let bus = bus();
+        let (plan, _) = plan_bank_slots(&bus, &addrs, &[]);
         assert!(plan.windows(2).all(|w| w[0].0 < w[1].0), "slots sorted and unique");
         let lo = (LOMEM_BASE >> SLOT_SHIFT) as usize;
         let at = |idx: usize| plan.iter().find(|p| p.0 as usize == idx).unwrap().1;
-        assert_eq!(at(lo), BankSlot::Bank(0));
-        assert_eq!(at(lo + SLOTS_PER_128MB), BankSlot::Unmapped, "past bank 0's limit");
+        assert!(entry_eq(at(lo), bus.bank_entry(0)));
+        assert!(entry_eq(at(lo + SLOTS_PER_128MB), bus.unmapped_entry()), "past bank 0's limit");
     }
 
     #[test]
     fn a_repeated_memcfg_write_stores_nothing() {
         let addrs = [bank(LOMEM_BASE, 128 * MB), bank(LOMEM_BASE + 128 * MB, 128 * MB), None, None];
-        let mut map = vec![BankSlot::Unmapped; 1 << (32 - SLOT_SHIFT)];
-        let (plan, outside) = plan_bank_slots(&addrs, &[]);
+        let bus = bus();
+        let mut map = table(&bus);
+        let (plan, outside) = plan_bank_slots(&bus, &addrs, &[]);
         assert_eq!(apply(&mut map, &plan), 2 * SLOTS_PER_128MB);
-        let (plan, _) = plan_bank_slots(&addrs, &outside);
+        let (plan, _) = plan_bank_slots(&bus, &addrs, &outside);
         assert_eq!(apply(&mut map, &plan), 0, "an unchanged MEMCFG write must not touch the table");
     }
 
@@ -728,10 +796,11 @@ mod bank_plan_tests {
     fn moving_one_bank_stores_only_that_banks_slots() {
         let before = [bank(LOMEM_BASE, 128 * MB), bank(LOMEM_BASE + 128 * MB, 128 * MB), None, None];
         let after = [bank(LOMEM_BASE, 128 * MB), bank(HIMEM_BASE, 128 * MB), None, None];
-        let mut map = vec![BankSlot::Unmapped; 1 << (32 - SLOT_SHIFT)];
-        let (plan, outside) = plan_bank_slots(&before, &[]);
+        let bus = bus();
+        let mut map = table(&bus);
+        let (plan, outside) = plan_bank_slots(&bus, &before, &[]);
         apply(&mut map, &plan);
-        let (plan, _) = plan_bank_slots(&after, &outside);
+        let (plan, _) = plan_bank_slots(&bus, &after, &outside);
         // Unmapped where it was, mapped where it is: nothing else.
         assert_eq!(apply(&mut map, &plan), 2 * SLOTS_PER_128MB);
     }
@@ -744,17 +813,18 @@ mod bank_plan_tests {
         const PARKED: u32 = 0x6000_0000;
         let parked = [bank(LOMEM_BASE, 128 * MB), None, None, bank(PARKED, 16 * MB)];
         let moved = [bank(LOMEM_BASE, 128 * MB), None, None, bank(HIMEM_BASE, 16 * MB)];
-        let mut map = vec![BankSlot::Unmapped; 1 << (32 - SLOT_SHIFT)];
+        let bus = bus();
+        let mut map = table(&bus);
 
-        let (plan, outside) = plan_bank_slots(&parked, &[]);
+        let (plan, outside) = plan_bank_slots(&bus, &parked, &[]);
         apply(&mut map, &plan);
-        assert_eq!(map[(PARKED >> SLOT_SHIFT) as usize], BankSlot::Bank(3));
+        assert!(entry_eq(map[(PARKED >> SLOT_SHIFT) as usize], bus.bank_entry(3)));
         assert_eq!(outside.len(), (16 * MB >> SLOT_SHIFT) as usize);
 
-        let (plan, outside) = plan_bank_slots(&moved, &outside);
+        let (plan, outside) = plan_bank_slots(&bus, &moved, &outside);
         apply(&mut map, &plan);
-        assert_eq!(map[(PARKED >> SLOT_SHIFT) as usize], BankSlot::Unmapped,
-                   "a slot outside the windows kept pointing at a bank that moved");
+        assert!(entry_eq(map[(PARKED >> SLOT_SHIFT) as usize], bus.unmapped_entry()),
+                "a slot outside the windows kept pointing at a bank that moved");
         assert!(outside.is_empty());
     }
 }

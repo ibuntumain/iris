@@ -1,5 +1,7 @@
 use eframe::egui::{self, Color32, ComboBox, Grid, RichText, TextEdit};
-use iris::config::{CpuModel, MachineConfig, MachineProfile, ScsiDeviceConfig, VALID_BANK_SIZES};
+use iris::config::{GraphicsBoard, MachineConfig, MachineProfile, VALID_BANK_SIZES};
+use iris::devices::BoardConfig;
+use iris::cpu::parts::{self, Part};
 use iris::dev::ng1::vc2_timings::NewportResolution;
 
 use crate::i18n::{subtitle, ResponseExt};
@@ -10,9 +12,10 @@ use crate::ram::ram_presets;
 pub struct NewMachineDialog {
     open: bool,
     pub name: String,
-    /// Emulated SGI machine model (Indy IP24 / Indigo2 IP22/IP28).
+    /// Emulated SGI machine profile.
     pub profile: MachineProfile,
-    pub cpu: CpuModel,
+    pub cpu: &'static Part,
+    pub graphics: Option<BoardConfig>,
     /// Host-forced Newport video mode (`Guest` leaves it to IRIX/setmon).
     pub resolution: NewportResolution,
     pub prom_path: String,
@@ -20,11 +23,10 @@ pub struct NewMachineDialog {
     pub nvram_path: String,
     pub nveeprom_path: String,
     pub ram_total_mb: u32,
-    /// If true the dialog exposes 4 per-bank selectors and ignores ram_total_mb.
+    /// If true, expose each profile's banks instead of the total preset.
     pub ram_advanced: bool,
-    pub ram_banks: [u32; 4],
+    pub ram_banks: [u32; iris::config::MAX_BANKS],
     pub scsi1_path: String,
-    pub create_blank_scsi1: bool,
     pub cdrom4_path: String,
     pub attach_cdrom: bool,
     result: Option<NewMachineResult>,
@@ -39,9 +41,10 @@ impl Default for NewMachineDialog {
     fn default() -> Self {
         Self {
             open: false,
-            name: "indy".into(),
+            name: default_name(MachineProfile::default()).into(),
             profile: MachineProfile::default(),
-            cpu: CpuModel::default(),
+            cpu: &parts::R4400_150,
+            graphics: Some(BoardConfig::default()),
             resolution: NewportResolution::default(),
             prom_path: "prom.bin".into(),
             use_embedded_prom: true,
@@ -49,9 +52,8 @@ impl Default for NewMachineDialog {
             nveeprom_path: crate::settings::GuiSettings::default_nveeprom_path(),
             ram_total_mb: 256,
             ram_advanced: false,
-            ram_banks: [128, 128, 0, 0],
+            ram_banks: iris::config::banks_from4([128, 128, 0, 0]),
             scsi1_path: crate::settings::GuiSettings::default_disk_path(1),
-            create_blank_scsi1: false,
             cdrom4_path: String::new(),
             attach_cdrom: false,
             result: None,
@@ -59,26 +61,7 @@ impl Default for NewMachineDialog {
     }
 }
 
-/// Greedy-fill banks 0..3 with the largest valid bank size that fits.
-/// `profile` limits the sizes to what `validate()` accepts there: 256/512 MB
-/// only on the IP28 and Octane, nothing under 64 MB on the Octane, and on the
-/// O2 only the DIMM-pair kit sizes — which greedy largest-first filling always
-/// satisfies (no gaps, non-increasing).
-pub fn distribute_ram(total: u32, profile: MachineProfile) -> [u32; iris::config::MAX_BANKS] {
-    let mut remaining = total;
-    let mut banks = [0u32; iris::config::MAX_BANKS];
-    // The MC has four banks; the array has room for machines with more.
-    for slot in banks.iter_mut().take(4) {
-        // Pick the largest size in VALID_BANK_SIZES that is <= remaining.
-        let pick = VALID_BANK_SIZES.iter()
-            .filter(|&&s| s > 0 && s <= remaining && profile.bank_sizes().contains(&s))
-            .max().copied().unwrap_or(0);
-        *slot = pick;
-        remaining -= pick;
-        if remaining == 0 { break; }
-    }
-    banks
-}
+pub use iris_gui_core::model::hardware::{default_name, distribute_ram};
 
 impl NewMachineDialog {
     pub fn open(&mut self) { self.open = true; self.result = None; }
@@ -120,56 +103,25 @@ impl NewMachineDialog {
                             }
                         });
                     if self.profile != profile_before {
-                        // The IP28 machine means "R10000 in the Indigo2 chassis" —
-                        // nudge the Processor pick to match; leaving it un-does the
-                        // nudge rather than stranding the user on R10000 elsewhere.
-                        if self.profile == MachineProfile::Indigo2Ip28 {
-                            self.cpu = CpuModel::R10000;
-                            // Newport resolution presets don't apply to IMPACT.
-                            self.resolution = NewportResolution::Guest;
-                        } else if self.profile == MachineProfile::OctaneIp30 {
-                            // An R10000 machine with no built-in PROM; its RAM
-                            // is matched pairs of 64 to 512 MB in bank 0 up.
-                            self.cpu = CpuModel::R10000;
-                            self.use_embedded_prom = false;
-                            self.ram_total_mb = 128;
-                            self.ram_banks = [128, 0, 0, 0];
-                            self.resolution = NewportResolution::Guest;
-                        } else if self.profile == MachineProfile::O2Ip32 {
-                            // An R5000 machine, also with no built-in PROM. Its
-                            // RAM is DIMM-pair kits of 32 to 256 MB, filled from
-                            // pair A, so a plain total cannot describe it — refit
-                            // whatever the previous profile had.
-                            self.cpu = CpuModel::R5000;
-                            self.use_embedded_prom = false;
-                            self.prom_path = "ip32prom.bin".into();
-                            self.ram_total_mb = 128;
-                            self.ram_banks = iris::config::banks_to4(crate::ram::o2_kits_for(128));
-                            self.resolution = NewportResolution::Guest;
-                        } else if profile_before == MachineProfile::Indigo2Ip28 {
-                            self.cpu = CpuModel::default();
-                            self.ram_total_mb = self.ram_total_mb.min(512);
-                            // Banks above 128 MB require the IP28 MC.
-                            for bank in &mut self.ram_banks {
-                                if *bank > 128 { *bank = 128; }
-                            }
-                        } else if profile_before == MachineProfile::O2Ip32 {
-                            // Leaving the O2: a total in the MC's granule, and
-                            // banks the Indy/Indigo2 can actually express.
-                            self.cpu = CpuModel::default();
-                            self.ram_total_mb = self.ram_total_mb.min(512);
-                            self.ram_banks = iris::config::banks_to4(
-                                distribute_ram(self.ram_total_mb, self.profile));
+                        // A name the user has not changed follows the model.
+                        let name = self.name.trim();
+                        if name.is_empty() || name == default_name(profile_before) {
+                            self.name = default_name(self.profile).into();
                         }
+                        self.cpu = self.profile.cpus()[0];
+                        self.graphics = if self.profile.ip28() { Some(GraphicsBoard::SolidImpact) } else { self.profile.default_board() }.map(BoardConfig::new);
+                        self.use_embedded_prom = true;
+                        self.ram_total_mb = crate::ram::ram_presets(self.profile)[0];
+                        self.ram_banks = distribute_ram(self.ram_total_mb, self.profile);
+                        self.resolution = NewportResolution::Guest;
+
                     }
                     ui.end_row();
 
-                    let octane = self.profile == MachineProfile::OctaneIp30;
-                    let o2 = self.profile == MachineProfile::O2Ip32;
+
                     ui.label(t!("dialog-new-machine-cpu"));
-                    // Only the CPUs this machine can be built with. The Octane
-                    // has one (the 195 MHz R10000), so its row is not a choice
-                    // at all; an O2 refuses an R4400.
+                    // Only the CPUs this machine can be built with; a machine
+                    // with one has no choice.
                     let cpus = self.profile.cpus();
                     ui.add_enabled_ui(cpus.len() > 1, |ui| {
                         ComboBox::from_id_salt("nm_cpu")
@@ -180,12 +132,21 @@ impl NewMachineDialog {
                                 }
                             });
                     });
-                    if octane {
+                    if cpus.len() == 1 {
                         ui.label(RichText::new(cpus[0].label()).weak());
                     }
                     ui.end_row();
 
-                    if !octane {
+                    ui.label(t!("config-graphics-board"));
+                    ComboBox::from_id_salt("nm_graphics").selected_text(if self.profile == MachineProfile::O2Ip32 { t!("extra-gbe") } else { crate::extra_ui::board_label(&self.graphics) }).show_ui(ui, |ui| {
+                        for board in crate::extra_ui::board_choices(self.profile) {
+                            let label = crate::extra_ui::board_label(&board);
+                            ui.selectable_value(&mut self.graphics, board, label);
+                        }
+                    });
+                    ui.end_row();
+
+                    if crate::extra_ui::mc_machine(self.profile) && !self.profile.ip28() {
                         ui.label(t!("dialog-new-machine-resolution"));
                         ComboBox::from_id_salt("nm_resolution")
                             .selected_text(self.resolution.label())
@@ -214,12 +175,7 @@ impl NewMachineDialog {
                     });
                     ui.end_row();
                     ui.label("");
-                    // Neither the Octane nor the O2 has a built-in PROM: the
-                    // Octane needs the IP30 flash image and the O2 an IP32
-                    // one, so there is nothing to fall back to and ticking
-                    // this would only strand the user on a machine that
-                    // cannot boot.
-                    ui.add_enabled(!octane && !o2,
+                    ui.add(
                         egui::Checkbox::new(&mut self.use_embedded_prom, t!("dialog-new-machine-embedded-prom")));
                     ui.end_row();
 
@@ -239,9 +195,9 @@ impl NewMachineDialog {
                     });
                     ui.end_row();
 
-                    // The O2's NVRAM is its own PROM flash, already asked for
-                    // above; it has no separate motherboard EEPROM.
-                    if !octane && !o2 {
+                    // Only the Indigo2 has a motherboard EEPROM; the Indy keeps
+                    // its PROM environment in the NVRAM, the O2 in its flash.
+                    if crate::extra_ui::has_nveeprom(self.profile) {
                         ui.label(t!("dialog-new-machine-eeprom"))
                             .tip(t!("dialog-new-machine-eeprom-tip"));
                         ui.horizontal(|ui| {
@@ -271,7 +227,7 @@ impl NewMachineDialog {
                             });
                         ui.end_row();
                     } else {
-                        for i in 0..4 {
+                        for i in 0..self.profile.memory_banks() {
                             ui.label(t!("dialog-new-machine-bank", bank = i));
                             ComboBox::from_id_salt(("nm_bank", i))
                                 .selected_text(t!("dialog-new-machine-mb", size = self.ram_banks[i]))
@@ -295,33 +251,6 @@ impl NewMachineDialog {
                     ui.end_row();
                 });
 
-                if self.profile == MachineProfile::Indigo2Ip28 {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(t!("dialog-new-machine-ip28-note"))
-                        .color(Color32::from_rgb(220, 170, 90))
-                        .small(),
-                    );
-                }
-
-                if self.profile == MachineProfile::OctaneIp30 {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(t!("dialog-new-machine-octane-note"))
-                        .color(Color32::from_rgb(220, 170, 90))
-                        .small(),
-                    );
-                }
-
-                if self.profile == MachineProfile::O2Ip32 {
-                    ui.add_space(4.0);
-                    ui.label(
-                        RichText::new(t!("dialog-new-machine-o2-note"))
-                        .color(Color32::from_rgb(220, 170, 90))
-                        .small(),
-                    );
-                }
-
                 ui.separator();
                 ui.label(RichText::new(t!("dialog-new-machine-disks")).strong());
                 Grid::new("new_machine_disk").num_columns(2).striped(true).show(ui, |ui| {
@@ -336,13 +265,9 @@ impl NewMachineDialog {
                                 &[(t!("dialog-new-machine-hdd-filter").as_str(), &["raw", "img", "chd"])]).pick_file()
                             {
                                 self.scsi1_path = p.to_string_lossy().into_owned();
-                                self.create_blank_scsi1 = false;
                             }
                         }
                     });
-                    ui.end_row();
-                    ui.label("");
-                    ui.checkbox(&mut self.create_blank_scsi1, t!("dialog-new-machine-hdd-blank"));
                     ui.end_row();
 
                     ui.label(t!("dialog-new-machine-cdrom"));
@@ -373,60 +298,59 @@ impl NewMachineDialog {
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     if ui.button(t!("common-cancel")).clicked() { close = true; }
-                    let name = if self.name.trim().is_empty() { "indy" } else { self.name.trim() };
+                    let name = if self.name.trim().is_empty() { default_name(self.profile) } else { self.name.trim() };
                     let valid = crate::machines::validate_name(name);
                     if let Err(e) = &valid { ui.colored_label(Color32::from_rgb(230, 140, 70), e); }
-                    if ui.add_enabled(valid.is_ok(), egui::Button::new(RichText::new(t!("dialog-new-machine-create")).strong())
-                        .fill(Color32::from_rgb(60, 110, 60))).clicked()
+                    if ui.add_enabled(valid.is_ok(), crate::extra_ui::filled_button(RichText::new(t!("dialog-new-machine-create")).strong(), Color32::from_rgb(60, 110, 60))).clicked()
                     {
-                        let mut cfg = MachineConfig::default();
-                        cfg.machine.profile = self.profile;
-                        cfg.machine.cpu = self.cpu;
-                        cfg.graphics.resolution = self.resolution;
-                        cfg.prom = if self.use_embedded_prom { String::new() } else { self.prom_path.clone() };
-                        // Empty prom path makes Machine::new fall back to embedded
-                        // (the load path warns + falls back when the file is missing).
-                        if cfg.prom.is_empty() { cfg.prom = "(embedded)".into(); }
-                        cfg.nvram = self.nvram_path.clone();
-                        cfg.nveeprom = self.nveeprom_path.clone();
-                        cfg.banks = if self.ram_advanced {
-                            iris::config::banks_from4(self.ram_banks)
-                        } else {
-                            distribute_ram(self.ram_total_mb, self.profile)
+                        let spec = iris_gui_core::controller::new_machine::NewMachineSpec {
+                            name: self.name.clone(),
+                            profile: self.profile,
+                            cpu: self.cpu,
+                            graphics: self.graphics.clone(),
+                            resolution: self.resolution,
+                            use_embedded_prom: self.use_embedded_prom,
+                            prom_path: self.prom_path.clone(),
+                            nvram_path: self.nvram_path.clone(),
+                            nveeprom_path: self.nveeprom_path.clone(),
+                            ram_total_mb: self.ram_total_mb,
+                            ram_advanced: self.ram_advanced,
+                            ram_banks: self.ram_banks,
+                            disk_path: self.scsi1_path.clone(),
+                            cdrom_path: self.cdrom4_path.clone(),
+                            attach_cdrom: self.attach_cdrom,
                         };
-                        // The IP28 IRIX kernel carries no Newport driver at all —
-                        // default straight to IMPACT so a fresh machine has a working
-                        // display instead of a blank Newport head.
-                        if self.profile == MachineProfile::Indigo2Ip28 {
-                            cfg.graphics.board = Some(iris::config::GraphicsBoard::SolidImpact);
-                        }
-                        // Keep the PROM's flash records between runs.
-                        if self.profile == MachineProfile::OctaneIp30 {
-                            cfg.octane.flash = Some("flash-ip30.bin".into());
-                        }
-                        // SCSI defaults: drop the built-in entries unless the
-                        // user explicitly opted in.
-                        cfg.scsi.clear();
-                        if !self.scsi1_path.is_empty() {
-                            cfg.scsi.insert(1, ScsiDeviceConfig {
-                                path: self.scsi1_path.clone(),
-                                ..Default::default()
-                            });
-                        }
-                        if self.attach_cdrom && !self.cdrom4_path.is_empty() {
-                            cfg.scsi.insert(4, ScsiDeviceConfig {
-                                path: self.cdrom4_path.clone(),
-                                cdrom: true,
-                                ..Default::default()
-                            });
-                        }
-                        let name = if self.name.trim().is_empty() { "indy".to_string() } else { self.name.trim().to_string() };
+                        let cfg = spec.build();
+                        let name = if self.name.trim().is_empty() { default_name(self.profile) } else { self.name.trim() }.to_string();
                         self.result = Some(NewMachineResult { name, cfg });
                         close = true;
                     }
                 });
             });
         if close { self.open = false; }
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::{default_name, MachineProfile};
+    use crate::extra_ui::has_nveeprom;
+
+    #[test]
+    fn default_names_follow_the_model() {
+        assert_eq!(default_name(MachineProfile::IndyIp24), "indy");
+        assert_eq!(default_name(MachineProfile::O2Ip32), "o2");
+        assert_eq!(default_name(MachineProfile::OctaneIp30), "octane");
+        assert_eq!(default_name(MachineProfile::Indigo2Ip28), "indigo2");
+        for p in MachineProfile::ALL {
+            assert!(crate::machines::validate_name(default_name(p)).is_ok(), "{p:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_indigo2_has_a_motherboard_eeprom() {
+        let with: Vec<_> = MachineProfile::ALL.into_iter().filter(|&p| has_nveeprom(p)).collect();
+        assert_eq!(with, vec![MachineProfile::Indigo2Ip22, MachineProfile::Indigo2Ip28]);
     }
 }
 
@@ -451,7 +375,7 @@ mod ram_tests {
         for &total in crate::ram::ram_presets(octane) {
             let mut cfg = iris::config::MachineConfig::default();
             cfg.machine.profile = octane;
-            cfg.machine.cpu = iris::config::CpuModel::R10000;
+            cfg.set_cpu(octane.cpus()[0]);
             cfg.banks = distribute_ram(total, octane);
             cfg.validate().unwrap_or_else(|e| panic!("{total} MB: {e}"));
         }

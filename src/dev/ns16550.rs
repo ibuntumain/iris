@@ -25,26 +25,31 @@
 // THE SOFTWARE.
 
 //! The 16550A register interface, as copied by the O2's TI TL16PIR552 (behind
-//! MACE) and the Octane's IOC3.
+//! MACE), the Super I/O behind the IOC3, the IOC4's four ports, and the L1
+//! system controller's console UART on the Fuel and Tezro.
 //!
 //! This is a port of QEMU's `hw/char/serial.c`: the register file, the
 //! 16-byte receive FIFO and its trigger levels, interrupt identification in
 //! priority order, line and modem status, loopback, receive overrun, the
-//! FIFO character timeout and the divisor latch. Both chips wrap it; this
+//! FIFO character timeout and the divisor latch. Each chip wraps it; this
 //! file knows nothing of where its registers sit or what drives its
-//! interrupt. [`crate::dev::mace_uart`] and [`crate::dev::ioc3`] are the shells.
+//! interrupt. [`crate::dev::mace_uart`], [`crate::dev::ioc3`],
+//! [`crate::dev::ioc4`] and [`crate::dev::l1`] are the shells.
 //!
 //! # Differences from the QEMU source
 //!
 //! * Transmit is instant. A write of the transmit register hands the byte to
 //!   the host backend (or, in loopback, back to the receiver) before the
 //!   write returns, so the holding register and the transmitter always read
-//!   empty and QEMU's transmit timer, retry and hold-off machinery is not
-//!   here. Nothing is paced to the baud rate; the divisor and line control
-//!   only set how long the receive timeout is.
+//!   empty. A host client that reads slowly never holds the guest: the
+//!   backend queues its output and, past a cap, drops the oldest (see
+//!   [`crate::dev::serial_host::ClientQueue`]). QEMU's transmit retry and
+//!   hold-off machinery is not here. Nothing is paced to the baud rate; the
+//!   divisor and line control only set how long the receive timeout is.
 //! * The host end is a [`SerialBackend`] polled by [`Ns16550::pump`], where
-//!   QEMU's chardev calls back. The receive timeout is a host-time deadline
-//!   that [`Ns16550::check_timeout`] resolves, where QEMU arms a timer.
+//!   QEMU's chardev calls back. The receive timeout is a deadline on the
+//!   machine clock that the owner's timer resolves with
+//!   [`Ns16550::check_timeout`].
 //! * A receive overrun with the FIFOs off keeps the character already in the
 //!   receive register and drops the new one, which is what the part does.
 //!   QEMU overwrites the register.
@@ -52,20 +57,26 @@
 //!   QEMU returns the last character again.
 //! * Modem status changes in loopback latch the delta bits, as the part's
 //!   datasheet has them and MAME's `ins8250` does; QEMU's loopback read returns
-//!   the levels alone. The
-//!   levels outside loopback are fixed at carrier, DSR and CTS asserted;
-//!   there is no real modem to poll.
-//! * Not ported: break detection and set-break, the transmit FIFO (there is
-//!   nothing to queue), the live modem-line polling of a host serial port,
-//!   and the host baud-rate control.
-//! * The TI part's extra register at the scratch position with the divisor
-//!   latch set is not modelled: there it is the scratch register.
+//!   the levels alone. Outside loopback the levels are the backend's
+//!   [`SerialBackend::modem_in`] (a socket shows carrier, DSR and CTS
+//!   asserted), polled with the input.
+//! * The host end is told the line: rate, framing, DTR, RTS and break go to
+//!   [`SerialBackend::set_line`] / [`SerialBackend::set_modem`] when the guest
+//!   changes them, so a host serial port behind it follows. In loopback the
+//!   outputs go inactive, as on the part.
+//! * Not ported: break detection and the transmit FIFO (there is nothing to
+//!   queue).
+//! * The TI part's clock prescaler (the scratch register's place with the
+//!   divisor latch set) is modelled when the shell asks for it
+//!   ([`Ns16550::set_ti_prescaler`]); otherwise that place is the scratch
+//!   register.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use crate::dev::serial_host::{null_serial_backend, SerialBackend};
+use crate::clock::Clock;
+use crate::dev::serial_host::{null_serial_backend, LineConfig, ModemIn, ModemOut, Parity, SerialBackend};
 use crate::snapshot::{get_field, hex_u8, toml_bool, toml_u32, toml_u8};
 
 /// The receive FIFO's depth.
@@ -87,6 +98,10 @@ pub mod com_reg {
     pub const SCR: u32 = 7;
 
     pub const LCR_DLAB: u8 = 0x80;
+    /// LCR bit 6: set break, the line held at space.
+    pub const LCR_SB: u8 = 0x40;
+    /// LCR bit 4: even parity (with LCR_PEN).
+    pub const LCR_EPS: u8 = 0x10;
     pub const LCR_PEN: u8 = 0x08;
     pub const LCR_NSTB: u8 = 0x04;
     pub const LCR_WLS: u8 = 0x03;
@@ -117,6 +132,8 @@ pub mod com_reg {
     /// LSR: a received character is waiting.
     pub const LSR_DR: u8 = 0x01;
     pub const LSR_OE: u8 = 0x02;
+    pub const LSR_PE: u8 = 0x04;
+    pub const LSR_FE: u8 = 0x08;
     pub const LSR_BI: u8 = 0x10;
     /// LSR: transmit holding register empty.
     pub const LSR_THRE: u8 = 0x20;
@@ -149,9 +166,6 @@ use com_reg::*;
 /// A character time is ten bit times at the reset divisor of 9600 baud.
 const RESET_CHAR_TIME: Duration = Duration::from_nanos(1_000_000_000 / 9600 * 10);
 
-/// The modem inputs of a port with nothing plugged in: carrier, data set
-/// ready and clear to send asserted.
-const MSR_IDLE_LEVELS: u8 = MSR_DCD | MSR_DSR | MSR_CTS;
 
 pub struct Ns16550 {
     backend: Arc<dyn SerialBackend>,
@@ -170,8 +184,9 @@ pub struct Ns16550 {
     recv_fifo_itl: usize,
     thr_ipending: bool,
     timeout_ipending: bool,
-    /// When the receive timeout fires, while characters sit unread.
-    timeout_deadline: Option<Instant>,
+    clock: Clock,
+    /// When the receive timeout fires, in machine ns, while characters sit unread.
+    timeout_at: Option<u64>,
     char_transmit_time: Duration,
     /// Characters a script or the monitor has typed, ahead of what the
     /// backend delivers. They reach the receiver the way the backend's do,
@@ -180,12 +195,22 @@ pub struct Ns16550 {
     /// The last [`OUT_KEEP`] bytes sent, and how many were sent in all.
     out: VecDeque<u8>,
     sent: u64,
+    /// Output may be waiting in the backend, so a poll has a flush to do.
+    unflushed: bool,
+    /// The backend's modem inputs as last polled.
+    modem_in: ModemIn,
+    /// The line state the backend was last told.
+    line_sent: Option<(LineConfig, ModemOut)>,
+    /// The TI part's prescaler: its input clock in Hz when modelled, and the
+    /// register (twice the divide wanted).
+    ti_clock: Option<u32>,
+    prescaler: u8,
 }
 
 impl Ns16550 {
     /// A port in its reset state. `baudbase` is the reference clock over 16
     /// (115200 for a 1.8432 MHz crystal): the divisor divides it.
-    pub fn new(baudbase: u32) -> Self {
+    pub fn new(baudbase: u32, clock: Clock) -> Self {
         let mut s = Self {
             backend: null_serial_backend(),
             baudbase,
@@ -203,14 +228,75 @@ impl Ns16550 {
             recv_fifo_itl: 1,
             thr_ipending: false,
             timeout_ipending: false,
-            timeout_deadline: None,
+            clock,
+            timeout_at: None,
             char_transmit_time: RESET_CHAR_TIME,
             typed: VecDeque::new(),
             out: VecDeque::new(),
             sent: 0,
+            unflushed: false,
+            modem_in: ModemIn::IDLE,
+            line_sent: None,
+            ti_clock: None,
+            prescaler: 0,
         };
         s.reset();
         s
+    }
+
+    /// Model the TI TL16C550-family clock prescaler: with the divisor latch
+    /// set, the scratch register's place holds twice the divide applied to
+    /// `input_hz` (six bits, so 1 to 31.5 in half steps; 0 and 1 leave the
+    /// clock alone), and the divisor divides what is left over 16.
+    pub fn set_ti_prescaler(&mut self, input_hz: u32) {
+        self.ti_clock = Some(input_hz);
+    }
+
+    pub fn prescaler(&self) -> u8 {
+        self.prescaler
+    }
+
+    fn write_prescaler(&mut self, val: u8) {
+        let Some(hz) = self.ti_clock else { return };
+        self.prescaler = val & 0x3f;
+        if self.prescaler >= 2 {
+            self.baudbase = (2 * hz as u64 / self.prescaler as u64 / 16) as u32;
+            self.update_parameters();
+        }
+    }
+
+    /// The modem inputs as MSR's level bits.
+    fn modem_levels(m: ModemIn) -> u8 {
+        (if m.cts { MSR_CTS } else { 0 }) | (if m.dsr { MSR_DSR } else { 0 }) | (if m.ri { MSR_RI } else { 0 }) | (if m.dcd { MSR_DCD } else { 0 })
+    }
+
+    /// The line's rate and framing and the modem outputs, as the registers
+    /// set them. In loopback the outputs are inactive on the pins.
+    pub fn line_state(&self) -> (LineConfig, ModemOut) {
+        let baud = (self.divider != 0).then(|| self.baudbase / self.divider as u32);
+        let parity = match (self.lcr & LCR_PEN != 0, self.lcr & LCR_EPS != 0) {
+            (false, _) => Parity::None,
+            (true, false) => Parity::Odd,
+            (true, true) => Parity::Even,
+        };
+        let line = LineConfig { baud, data_bits: (self.lcr & LCR_WLS) + 5, parity, stop_bits: if self.lcr & LCR_NSTB != 0 { 2 } else { 1 } };
+        let out = if self.loopback() {
+            ModemOut::default()
+        } else {
+            ModemOut { dtr: self.mcr & MCR_DTR != 0, rts: self.mcr & MCR_RTS != 0, brk: self.lcr & LCR_SB != 0 }
+        };
+        (line, out)
+    }
+
+    /// Tell the backend the line state if it changed.
+    fn sync_line(&mut self) {
+        let now = self.line_state();
+        if self.line_sent == Some(now) {
+            return;
+        }
+        self.line_sent = Some(now);
+        self.backend.set_line(now.0);
+        self.backend.set_modem(now.1);
     }
 
     /// Reset to 9600 baud, 8N1, the FIFOs off and empty, the
@@ -222,7 +308,8 @@ impl Ns16550 {
         self.iir = IIR_NONE;
         self.lcr = 0;
         self.lsr = LSR_TEMT | LSR_THRE;
-        self.msr = MSR_IDLE_LEVELS;
+        // The inputs are pins, not register state.
+        self.msr = Self::modem_levels(self.modem_in);
         self.divider = 0x0c;
         self.mcr = MCR_OUT2;
         self.scr = 0;
@@ -230,13 +317,28 @@ impl Ns16550 {
         self.recv_fifo_itl = 1;
         self.char_transmit_time = RESET_CHAR_TIME;
         self.timeout_ipending = false;
-        self.timeout_deadline = None;
+        self.timeout_at = None;
         self.recv_fifo.clear();
         self.thr_ipending = false;
+        self.prescaler = 0;
+        self.sync_line();
     }
 
+    /// Wire the host end; it is told the line state at once.
     pub fn set_backend(&mut self, backend: Arc<dyn SerialBackend>) {
         self.backend = backend;
+        self.line_sent = None;
+        self.sync_line();
+        self.poll_modem();
+    }
+
+    /// Take the backend's modem inputs; a change shows in MSR with its delta.
+    fn poll_modem(&mut self) {
+        let m = self.backend.modem_in();
+        if m != self.modem_in {
+            self.modem_in = m;
+            self.update_modem_levels();
+        }
     }
 
     /// Change the reference clock the divisor divides (the IOC3 derives it
@@ -259,6 +361,19 @@ impl Ns16550 {
 
     pub fn dlab(&self) -> bool {
         self.lcr & LCR_DLAB != 0
+    }
+
+    /// How long a character takes on the line at the programmed rate and
+    /// frame. Nothing here waits for it; a DMA engine in front of the port
+    /// may.
+    pub fn char_time(&self) -> Duration {
+        self.char_transmit_time
+    }
+
+    /// The holding register is empty, so a DMA engine may write a byte.
+    /// Transmit is instant, so it always is once the write returns.
+    pub fn tx_ready(&self) -> bool {
+        self.lsr & LSR_THRE != 0
     }
 
     pub fn loopback(&self) -> bool {
@@ -292,6 +407,11 @@ impl Ns16550 {
     /// Bytes sent in all, including those no longer kept.
     pub fn bytes_out(&self) -> u64 {
         self.sent
+    }
+
+    /// Bytes the host end dropped for clients that did not read.
+    pub fn host_dropped(&self) -> u64 {
+        self.backend.dropped()
     }
 
     // ----- interrupt identification -----
@@ -333,6 +453,7 @@ impl Ns16550 {
         let speed = if self.divider == 0 { 3500.0 } else { self.baudbase as f64 / self.divider as f64 };
         let speed = if speed > 0.0 { speed } else { 3500.0 };
         self.char_transmit_time = Duration::from_nanos((1e9 / speed * frame as f64) as u64);
+        self.sync_line();
     }
 
     // ----- the register file -----
@@ -361,7 +482,6 @@ impl Ns16550 {
                 }
             }
             IIR_FCR => {
-                self.check_timeout(Instant::now());
                 let ret = self.iir;
                 if ret & IIR_ID == IIR_TX_EMPTY {
                     self.thr_ipending = false;
@@ -373,7 +493,6 @@ impl Ns16550 {
             MCR => self.mcr,
             LSR => {
                 self.pump();
-                self.check_timeout(Instant::now());
                 let ret = self.lsr;
                 // Reading clears the break and overrun latches.
                 if self.lsr & (LSR_BI | LSR_OE) != 0 {
@@ -390,6 +509,7 @@ impl Ns16550 {
                 }
                 ret
             }
+            _ if self.dlab() && self.ti_clock.is_some() => self.prescaler,
             _ => self.scr,
         }
     }
@@ -432,10 +552,12 @@ impl Ns16550 {
             MCR => {
                 self.mcr = val & 0x1f;
                 self.update_modem_levels();
+                self.sync_line();
             }
             // Line and modem status are read-only; the IOC3 shell has test
             // writes of its own.
             LSR | MSR => {}
+            _ if self.dlab() && self.ti_clock.is_some() => self.write_prescaler(val),
             _ => self.scr = val,
         }
     }
@@ -447,7 +569,7 @@ impl Ns16550 {
         }
         if val & FCR_RFR != 0 {
             self.lsr &= !(LSR_DR | LSR_BI);
-            self.timeout_deadline = None;
+            self.timeout_at = None;
             self.timeout_ipending = false;
             self.recv_fifo.clear();
         }
@@ -478,7 +600,7 @@ impl Ns16550 {
         let new = if self.loopback() {
             ((self.mcr & (MCR_OUT1 | MCR_OUT2)) << 4) | ((self.mcr & MCR_RTS) << 3) | ((self.mcr & MCR_DTR) << 5)
         } else {
-            MSR_IDLE_LEVELS
+            Self::modem_levels(self.modem_in)
         };
         let old = self.msr & 0xf0;
         // CTS, DSR and carrier changes latch straight; ring only on its
@@ -510,6 +632,7 @@ impl Ns16550 {
             self.out.push_back(val);
             self.sent += 1;
             self.backend.send_byte(val);
+            self.unflushed = true;
         }
         self.lsr |= LSR_THRE | LSR_TEMT;
         self.thr_ipending = true;
@@ -523,9 +646,9 @@ impl Ns16550 {
             let ret = self.recv_fifo.pop_front().unwrap_or(0);
             if self.recv_fifo.is_empty() {
                 self.lsr &= !(LSR_DR | LSR_BI);
-                self.timeout_deadline = None;
+                self.timeout_at = None;
             } else {
-                self.timeout_deadline = Some(Instant::now() + self.char_transmit_time * 4);
+                self.timeout_at = Some(self.timeout_from_now());
             }
             self.timeout_ipending = false;
             ret
@@ -574,7 +697,7 @@ impl Ns16550 {
                 }
             }
             self.lsr |= LSR_DR;
-            self.timeout_deadline = Some(Instant::now() + self.char_transmit_time * 4);
+            self.timeout_at = Some(self.timeout_from_now());
         } else {
             if self.lsr & LSR_DR != 0 {
                 // The register keeps the character it has.
@@ -587,11 +710,14 @@ impl Ns16550 {
         self.update_irq();
     }
 
-    /// Take what the host has typed, as far as the port will accept it.
-    /// Returns whether anything arrived. Called by the shell's service loop
-    /// and on status and data reads, so a driver polling for data sees it at
-    /// once.
+    /// Write out what the host end has queued and take what it has typed; whether anything
+    /// arrived. The service loop and status and data reads call it.
     pub fn pump(&mut self) -> bool {
+        self.poll_modem();
+        if self.unflushed {
+            self.backend.flush();
+            self.unflushed = self.backend.queued();
+        }
         if self.loopback() {
             // Loopback disconnects the serial input: what arrives on the
             // line goes nowhere and only the looped-back characters reach
@@ -633,26 +759,26 @@ impl Ns16550 {
         moved
     }
 
-    /// Resolve the receive timeout at `now`: characters left unread for four
-    /// character times raise the timeout cause. Returns whether it did.
-    pub fn check_timeout(&mut self, now: Instant) -> bool {
-        match self.timeout_deadline {
-            Some(d) if d <= now => {
-                self.timeout_deadline = None;
-                if !self.recv_fifo.is_empty() {
-                    self.timeout_ipending = true;
-                    self.update_irq();
-                    return true;
-                }
-                false
+    fn timeout_from_now(&self) -> u64 {
+        self.clock.now() + self.char_transmit_time.as_nanos() as u64 * 4
+    }
+
+    /// When the receive timeout is due, in machine ns, for the owner's timer.
+    pub fn timeout_due(&self) -> Option<u64> {
+        self.timeout_at
+    }
+
+    /// Raise the timeout cause if characters sat unread for four character times; whether it did.
+    pub fn check_timeout(&mut self) -> bool {
+        match self.timeout_at {
+            Some(d) if d <= self.clock.now() => {
+                self.timeout_at = None;
+                self.timeout_ipending = !self.recv_fifo.is_empty();
+                self.update_irq();
+                self.timeout_ipending
             }
             _ => false,
         }
-    }
-
-    #[cfg(test)]
-    fn timeout_deadline(&self) -> Option<Instant> {
-        self.timeout_deadline
     }
 
     // ----- hooks for a DMA engine in front of the port -----
@@ -699,6 +825,9 @@ impl Ns16550 {
         ] {
             t.insert(k.into(), hex_u8(v));
         }
+        if self.ti_clock.is_some() {
+            t.insert("prescaler".into(), hex_u8(self.prescaler));
+        }
         t.insert("thr_ipending".into(), toml::Value::Boolean(self.thr_ipending));
         t.insert("timeout_ipending".into(), toml::Value::Boolean(self.timeout_ipending));
         t.insert("recv_fifo".into(), toml::Value::Array(self.recv_fifo.iter().map(|&b| hex_u8(b)).collect()));
@@ -734,10 +863,23 @@ impl Ns16550 {
             0xc0 => 14,
             _ => 1,
         };
+        if let Some(hz) = self.ti_clock {
+            self.prescaler = 0;
+            self.baudbase = match b("prescaler") {
+                p @ 2.. => {
+                    self.prescaler = p;
+                    (2 * hz as u64 / p as u64 / 16) as u32
+                }
+                _ => self.baudbase,
+            };
+        }
+        // The modem levels are the host end's pins now, not what was saved.
+        self.msr = Self::modem_levels(self.modem_in);
+        // The host end keeps its own state through a load: tell it the restored line.
+        self.line_sent = None;
         self.update_parameters();
         // The timeout restarts from the load.
-        self.timeout_deadline = (!self.recv_fifo.is_empty() && !self.timeout_ipending)
-            .then(|| Instant::now() + self.char_transmit_time * 4);
+        self.timeout_at = (!self.recv_fifo.is_empty() && !self.timeout_ipending).then(|| self.timeout_from_now());
         self.update_irq();
     }
 }
@@ -765,7 +907,7 @@ mod tests {
 
     fn uart() -> (Ns16550, Arc<Wire>) {
         let w = Arc::new(Wire::default());
-        let mut u = Ns16550::new(115200);
+        let mut u = Ns16550::new(115200, Clock::stepped());
         u.set_backend(w.clone());
         (u, w)
     }
@@ -777,6 +919,101 @@ mod tests {
         u.write(MCR, MCR_LOOP);
         u.read(MSR);
         u
+    }
+
+    /// A host end that records the line state it is told and shows the
+    /// modem inputs a test sets: a stand-in for a host serial port.
+    struct LineProbe {
+        lines: Mutex<Vec<LineConfig>>,
+        outs: Mutex<Vec<ModemOut>>,
+        input: Mutex<ModemIn>,
+    }
+
+    impl SerialBackend for LineProbe {
+        fn send_byte(&self, _: u8) {}
+        fn recv_byte(&self) -> io::Result<u8> {
+            Err(io::ErrorKind::WouldBlock.into())
+        }
+        fn set_line(&self, l: LineConfig) {
+            self.lines.lock().unwrap().push(l);
+        }
+        fn set_modem(&self, o: ModemOut) {
+            self.outs.lock().unwrap().push(o);
+        }
+        fn modem_in(&self) -> ModemIn {
+            *self.input.lock().unwrap()
+        }
+    }
+
+    fn probed(baudbase: u32) -> (Ns16550, Arc<LineProbe>) {
+        let p = Arc::new(LineProbe { lines: Mutex::new(vec![]), outs: Mutex::new(vec![]), input: Mutex::new(ModemIn::IDLE) });
+        let mut u = Ns16550::new(baudbase, Clock::stepped());
+        u.set_backend(p.clone());
+        (u, p)
+    }
+
+    /// The divisor, LCR and MCR reach the backend: rate, framing, DTR, RTS
+    /// and break; in loopback the outputs go inactive.
+    #[test]
+    fn the_backend_hears_the_guests_line_and_modem_lines() {
+        let (mut u, p) = probed(115200);
+        assert_eq!(p.lines.lock().unwrap().last().copied(), Some(LineConfig { baud: Some(9600), data_bits: 5, parity: Parity::None, stop_bits: 1 }), "reset: divisor 12, LCR 0");
+        u.write(LCR, LCR_DLAB);
+        u.write(THR, 12 * 4);
+        u.write(LCR, 0x1b); // 8 bits, even parity
+        assert_eq!(p.lines.lock().unwrap().last().copied(), Some(LineConfig { baud: Some(2400), data_bits: 8, parity: Parity::Even, stop_bits: 1 }));
+        u.write(MCR, MCR_DTR | MCR_RTS | MCR_OUT2);
+        assert_eq!(p.outs.lock().unwrap().last().copied(), Some(ModemOut { dtr: true, rts: true, brk: false }));
+        u.write(LCR, 0x1b | LCR_SB);
+        assert!(p.outs.lock().unwrap().last().unwrap().brk, "break");
+        u.write(MCR, MCR_DTR | MCR_RTS | MCR_LOOP);
+        assert_eq!(p.outs.lock().unwrap().last().copied(), Some(ModemOut::default()), "loopback: the pins go inactive");
+        let told = p.outs.lock().unwrap().len();
+        u.write(MCR, MCR_DTR | MCR_RTS | MCR_LOOP);
+        assert_eq!(p.outs.lock().unwrap().len(), told, "an unchanged write tells nothing");
+    }
+
+    /// The backend's inputs are MSR's levels; a change latches its delta.
+    #[test]
+    fn modem_inputs_show_in_msr_with_their_deltas() {
+        let (mut u, p) = probed(115200);
+        assert_eq!(u.read(MSR) & 0xf0, MSR_CTS | MSR_DSR | MSR_DCD);
+        *p.input.lock().unwrap() = ModemIn { cts: false, dcd: false, dsr: true, ri: false };
+        u.pump();
+        let msr = u.read(MSR);
+        assert_eq!(msr & 0xf0, MSR_DSR, "CTS and carrier dropped");
+        assert_eq!(msr & MSR_ANY_DELTA, MSR_DCTS | MSR_DDCD);
+        assert_eq!(u.read(MSR) & MSR_ANY_DELTA, 0, "reading cleared the deltas");
+        u.reset();
+        assert_eq!(u.read(MSR) & 0xf0, MSR_DSR, "a reset keeps showing the pins");
+    }
+
+    /// The TI prescaler: with the divisor latch set, the scratch place holds
+    /// twice the divide of the input clock. IRIX's O2 settings give 9600
+    /// (divide 3, divisor 48) and MIDI's 31250 (divide 5.5, divisor 8).
+    #[test]
+    fn the_ti_prescaler_sets_the_clock_the_divisor_divides() {
+        let (mut u, p) = probed(115200);
+        u.set_ti_prescaler(22_000_000);
+        u.write(LCR, LCR_DLAB);
+        u.write(SCR, 6);
+        u.write(THR, 48);
+        u.write(IER, 0);
+        assert_eq!(u.read(SCR), 6, "reads back under DLAB");
+        u.write(LCR, 0x03);
+        assert_eq!(p.lines.lock().unwrap().last().unwrap().baud, Some(9548));
+        u.write(SCR, 0x5a);
+        assert_eq!(u.read(SCR), 0x5a, "without DLAB it is the scratch register");
+        u.write(LCR, LCR_DLAB);
+        u.write(SCR, 11);
+        u.write(THR, 8);
+        u.write(LCR, 0x03);
+        assert_eq!(p.lines.lock().unwrap().last().unwrap().baud, Some(31250));
+        let saved = u.save_state();
+        let (mut v, _) = probed(115200);
+        v.set_ti_prescaler(22_000_000);
+        v.load_state(&saved);
+        assert_eq!((v.prescaler(), v.baudbase()), (11, 250_000), "a load restores the clock");
     }
 
     #[test]
@@ -916,22 +1153,28 @@ mod tests {
         assert_eq!(u.read(IIR_FCR), IIR_NONE);
     }
 
+    /// PC16550D p. 17, Table IV: characters below the trigger level and no
+    /// FIFO access for four character times raise the timeout cause, which
+    /// the owner's timer resolves with no register read.
     #[test]
-    fn the_timeout_restarts_after_a_partial_read_and_a_flush_clears_it() {
+    fn the_timeout_comes_four_character_times_after_the_last_access() {
         let (mut u, _) = uart();
         u.write(IER, IER_RX);
         u.write(IIR_FCR, 0xc1);
         u.receive(&[1, 2]);
-        let first = u.timeout_deadline().expect("armed");
-        assert!(!u.check_timeout(first - Duration::from_micros(1)));
-        assert_eq!(u.read(THR), 1);
-        let second = u.timeout_deadline().expect("a partial read starts it again");
-        assert!(second >= first);
-        assert!(u.check_timeout(second));
+        let four = u.char_transmit_time.as_nanos() as u64 * 4;
+        assert_eq!(u.timeout_due(), Some(four));
+        u.clock.step(four - 1);
+        assert!(!u.check_timeout() && !u.irq(), "two characters are below the trigger level");
+        u.clock.step(1);
+        assert!(u.check_timeout());
         assert_eq!(u.iir & 0x0f, IIR_CTI);
+        assert_eq!(u.read(THR), 1);
+        assert_eq!((u.irq(), u.timeout_due()), (false, Some(2 * four)), "a partial read starts it again");
         u.write(IIR_FCR, 0xc7);
-        assert_eq!((u.irq(), u.timeout_deadline()), (false, None), "a flush clears it");
-        assert_eq!(u.read(IIR_FCR) & 0x0f, IIR_NONE);
+        assert_eq!((u.irq(), u.timeout_due()), (false, None), "a flush clears it");
+        u.clock.step(4 * four);
+        assert!(!u.check_timeout());
         u.write(IER, IER_TX);
         u.write(IIR_FCR, 0xc7);
         assert_eq!(u.iir & 0x0f, IIR_TX_EMPTY, "resetting the transmit FIFO raises the empty cause");

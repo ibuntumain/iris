@@ -1,3 +1,6 @@
+// The window's settings have nothing to set on iOS.
+#![cfg_attr(target_os = "ios", allow(unused_variables))]
+
 use iris::config::load_config;
 use iris::machine::Machine;
 
@@ -9,8 +12,8 @@ fn main() {
     // Turn a silent death (exit 0xC000041D and friends) into iris-crash.log.
     // Cheap: dormant until something actually crashes. See the module docs.
     iris::crash_diag::install();
-    if let Ok(kind) = std::env::var("IRIS_CRASH_SELFTEST") {
-        iris::crash_diag::selftest(&kind);
+    if let Some(kind) = iris_env::CRASH_SELFTEST.get() {
+        iris::crash_diag::selftest(kind);
     }
     print_build_features();
 
@@ -27,18 +30,20 @@ fn main() {
     // the backend then auto-picks.
     #[cfg(feature = "pcap")]
     {
-        if cfg.network.mode == iris::config::NetMode::Pcap
-            && cfg.network.pcap_interface.as_deref().map(str::trim).unwrap_or("").is_empty()
-        {
+        if cfg.network().mode == iris::config::NetMode::Pcap && cfg.network().pcap_interface.as_deref().is_none_or(|i| i.trim().is_empty()) {
             if let Some(name) = iris::net::net_pcap::prompt_for_interface() {
-                cfg.network.pcap_interface = Some(name);
+                cfg.set_net(iris::config::NetMode::Pcap, Some(&name));
             }
         }
     }
 
     let scroll_pixels_per_line = cfg.mouse_scroll_pixels_per_line;
     let lock_aspect_ratio = cfg.lock_aspect_ratio;
-    let headless = cfg.headless;
+    let ui_renderer = cfg.renderer;
+    let gpu_present = cfg.graphics.wgpu_present();
+    iris::display::set_host_vsync(cfg.vsync);
+    // An iOS simulator runs this program for tests; it has no window to open.
+    let headless = cfg.headless || cfg!(target_os = "ios");
     let gdb_port = cfg.gdb_port;
     let ci_enabled = cfg.ci;
     let ci_display = cfg.ci_display;
@@ -46,10 +51,37 @@ fn main() {
     let load_elf = cfg.load_elf.clone();
     let vnc = cfg.vnc.clone();
     let perfetto = (cfg.perfetto.clone(), cfg.perfetto_cats.clone(), cfg.perfetto_clock.clone());
+    let gpu_raster = cfg.graphics.raster == iris::config::RasterUnit::Wgpu;
 
-    // Apply [debug] and [jitv2] from TOML (env vars still override if set externally).
+    // Hand [debug] and [jitv2] from TOML to the environment-variable
+    // registry, then read every other variable now, so a later
+    // `std::env::set_var` cannot change a run halfway.
     cfg.debug.apply_env();
     cfg.jitv2.apply_env();
+    iris_env::init();
+
+    // Before the machine exists, so what it logs while it is built is seen.
+    if let Err(e) = iris::devlog::start(&cfg) {
+        eprintln!("iris: --log: {}", e);
+        std::process::exit(1);
+    }
+
+    // A window is wanted unless the run is headless or windowless CI (whether
+    // a board is fitted is known only once the machine is built). A board
+    // that draws through wgpu opens its device while the machine is built,
+    // and on the GL backend that device can present to the window only if
+    // it was opened on the window's display connection: so open the event
+    // loop first and hand its display to wgpu. Otherwise the event loop
+    // opens where it always has, after the machine. winit allows one event
+    // loop per process, failed attempts included, so this one is kept for
+    // the window below.
+    let wants_window = !headless && !(ci_enabled && !ci_display);
+    #[cfg(not(target_os = "ios"))]
+    let mut early_loop = (wants_window && gpu_raster).then(winit::event_loop::EventLoop::new);
+    #[cfg(all(feature = "wgpu", not(target_os = "ios")))]
+    if let Some(Ok(event_loop)) = &early_loop {
+        iris::wgpu::set_display(event_loop.owned_display_handle());
+    }
 
     // Machine::new() has several large temporaries on the stack, which
     // overflows the default stack on Windows (1MB). We spawn a thread with a
@@ -82,31 +114,6 @@ fn main() {
             Err(e) => {
                 eprintln!("iris: --load-elf {}: {}", path, e);
                 std::process::exit(1);
-            }
-        }
-    }
-
-    // DIAG: optionally enable verbose logging from startup via IRIS_DEBUG_LOG.
-    // IRIS_DEBUG_LOG="mc,mips" enables those modules. "all" enables everything.
-    // Output is broadcast to a stderr sink so jit-diag.sh's tee captures it inline.
-    if let Ok(spec) = std::env::var("IRIS_DEBUG_LOG") {
-        if let Some(dl) = iris::devlog::DEVLOG.get() {
-            // Register stderr as a sink so dlog output reaches our captured log.
-            let stderr_sink: iris::devlog::DevLogWriter = std::sync::Arc::new(
-                parking_lot::Mutex::new(std::io::stderr()),
-            );
-            dl.add_sink(stderr_sink);
-
-            for name in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                if name == "all" {
-                    for m in iris::devlog::LogModule::all() { dl.enable(*m); }
-                    eprintln!("DIAG: enabled all log modules -> stderr");
-                } else if let Some(m) = iris::devlog::LogModule::from_str(name) {
-                    dl.enable(m);
-                    eprintln!("DIAG: enabled log module {} -> stderr", m.name());
-                } else {
-                    eprintln!("DIAG: unknown log module '{}'", name);
-                }
             }
         }
     }
@@ -148,7 +155,10 @@ fn main() {
     // hands on the guest.
     let host_input = iris::hostinput::HostInput::attach(&*machine);
     let _vnc_server = vnc.listen.as_deref().map(|listen| {
-        iris::vnc::VncServer::start(host_input.clone(), listen, vnc.max_fps, "IRIS")
+        iris::vnc::auth::load_password(vnc.password_file.as_deref())
+            .and_then(|password| {
+                iris::vnc::VncServer::start_with_password(host_input.clone(), listen, vnc.max_fps, "IRIS", password)
+            })
             .unwrap_or_else(|e| {
                 eprintln!("iris: {e}");
                 std::process::exit(1);
@@ -161,8 +171,9 @@ fn main() {
     if !ci_enabled {
         if let Some(addr) = machine.monitor_addr() {
             let slot = machine.machine_slot();
+            let monitor = machine.monitor().clone();
             std::thread::spawn(move || {
-                Machine::run_console_client(addr, iris::workstation::console_quit(slot));
+                Machine::run_console_client(addr, monitor, iris::workstation::console_quit(slot));
             });
         }
     }
@@ -173,9 +184,9 @@ fn main() {
     let show_window = !headless && !no_board && !(ci_enabled && !ci_display);
     if !show_window {
         if headless {
-            eprintln!("iris: running headless (no REX3, no window)");
+            eprintln!("iris: running headless (no window)");
         } else if no_board {
-            eprintln!("iris: no graphics board fitted: running on the serial console, no window");
+            eprintln!("iris: no graphics board attached: running on the serial console, no window");
         } else if ci_enabled {
             eprintln!("iris: --ci mode (REX3 rendering to offscreen buffer, no window)");
         }
@@ -184,17 +195,47 @@ fn main() {
         // std::process::exit.
         std::thread::park();
     } else {
-        use iris::ui::Ui;
-        use winit::event_loop::EventLoop;
-        let event_loop = EventLoop::new().unwrap();
-        let display = machine.get_display().expect("a graphics board must be present in non-headless mode");
-        let ui = Ui::new(machine.get_ps2(), display, machine.disc_changer(), machine.get_timer_manager(), &event_loop, scale, scroll_pixels_per_line, lock_aspect_ratio);
-        ui.run(event_loop);
+        #[cfg(not(target_os = "ios"))]
+        {
+            use iris::ui::Ui;
+            use winit::event_loop::EventLoop;
+            let event_loop = early_loop.take().unwrap_or_else(EventLoop::new).unwrap();
+            // The UI's own wgpu device (the wgpu renderer without a board
+            // device) is opened on the window's display too.
+            #[cfg(feature = "wgpu")]
+            iris::wgpu::set_display(event_loop.owned_display_handle());
+            let display = machine.get_display().expect("a graphics board must be present in non-headless mode");
+            let mut ui = match Ui::new(machine.get_ps2(), display, machine.disc_changer(), machine.get_timer_manager(), &event_loop, scale, scroll_pixels_per_line, lock_aspect_ratio, ui_renderer, gpu_present) {
+                Ok(ui) => ui,
+                Err(error) => {
+                    eprintln!("iris: cannot initialize the graphics window: {error}");
+                    iris::workstation::exit_process("graphics initialization failure", 1, || {
+                        iris::workstation::stop_and_flush(&mut *machine, "graphics initialization failure")
+                    });
+                    return;
+                }
+            };
+            let more_heads: Vec<_> = (1..).map_while(|n| machine.display(n)).collect();
+            for head in more_heads {
+                if let Err(error) = ui.add_head(head, &event_loop) {
+                    eprintln!("iris: cannot initialize the secondary graphics window: {error}");
+                    iris::workstation::exit_process("secondary graphics initialization failure", 1, || {
+                        iris::workstation::stop_and_flush(&mut *machine, "secondary graphics initialization failure")
+                    });
+                    return;
+                }
+            }
+            ui.run(event_loop);
+        }
     }
 
     let _ = iris::workstation::stop_and_flush(&mut *machine, "exit");
     #[cfg(feature = "perfetto")]
     iris::perfetto::shutdown();
+    // The window closed: the console's line editor is still waiting for input
+    // on its own thread, with the terminal in raw mode, and returning from
+    // main does not drop it.
+    iris::console_edit::restore_terminal();
 }
 
 /// `--perfetto FILE [--perfetto-cats LIST] [--perfetto-clock CLOCK]`.
@@ -237,4 +278,3 @@ fn start_perfetto((path, cats, clock): (Option<String>, Option<String>, Option<S
 fn print_build_features() {
     eprintln!("iris: build features: {}", iris::build_features::banner());
 }
-

@@ -14,7 +14,9 @@ nvram.bin
 # Runtime files iris writes in the working directory.
 nvram.bin.*.tmp
 /.iris/
-Cargo.lock
+# Cargo.lock is tracked (iris is an application): a crates.io release must not
+# change what CI builds. iris-audio's own lock is for standalone builds only.
+/iris-audio/Cargo.lock
 iris.toml
 screenshot_*.png
 IRIS.app/
@@ -33,3 +35,13 @@ bench/build/
 jitv2_corpus/
 *.pcp
 pcp_dump_pfn_*.bin
+
+# Host baselines built by test/*/*_linux.sh, next to the checked-in IRIX binaries.
+/test/dhrystone/dhrystone
+/test/whetstone/whetstone
+
+# SGI PROM images are never committed: only the compressed file and its catalog
+# in data/proms are. iris-prom reads extracted files from outside the repo.
+data/proms/*
+!data/proms/*.deflate
+!data/proms/proms.toml

@@ -46,6 +46,7 @@ use gdbstub_arch::mips::reg::{MipsCoreRegs, MipsCp0Regs, MipsFpuRegs};
 use gdbstub_arch::mips::MipsBreakpointKind;
 
 use crate::cpu::mips_exec::BpType;
+pub use crate::cpu::cpu_debug::{CpuDebug, StopReason};
 
 // ── Custom MIPS64 arch — 72-register g packet ────────────────────────────────
 //
@@ -160,16 +161,11 @@ impl gdbstub::arch::Arch for IrisMips64 {
 
 // ── Stop reason ──────────────────────────────────────────────────────────────
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StopReason {
-    SwBreakpoint,
-    HwBreakpoint,
-    Watchpoint { addr: u64, kind: WatchKind },
-    DoneStep,
-    Interrupted,
+trait ToGdb {
+    fn to_gdb(&self) -> SingleThreadStopReason<u64>;
 }
 
-impl StopReason {
+impl ToGdb for StopReason {
     fn to_gdb(&self) -> SingleThreadStopReason<u64> {
         match self {
             StopReason::SwBreakpoint | StopReason::HwBreakpoint => {
@@ -187,47 +183,6 @@ impl StopReason {
 }
 
 // ── CpuDebug trait — erases MipsCpu<T,C> generics ────────────────────────────
-
-/// Type-erased interface to MipsCpu for the GDB stub.
-pub trait CpuDebug: Send + Sync {
-    /// Stop the CPU execution thread and wait for it to exit.
-    fn stop(&self);
-    /// Start the normal (fast) CPU execution thread.
-    fn start(&self);
-    /// True if a CPU thread (debug or normal) is running.
-    fn is_running(&self) -> bool;
-
-    /// Execute exactly one logical MIPS instruction (branch + delay slot as a unit),
-    /// blocking until done. Used for GDB single-step (si).
-    fn step_one(&self) -> StopReason;
-
-    /// Execute up to `count` instructions (None = forever), blocking until stopped.
-    /// This uses run_debug_loop internally so breakpoints work correctly.
-    fn run_blocking(&self, count: Option<usize>) -> StopReason;
-
-    /// Read all core registers.
-    fn read_regs(&self) -> MipsCoreRegs<u64>;
-    /// Write all core registers.
-    fn write_regs(&self, regs: &MipsCoreRegs<u64>);
-    /// Read one register by GDB register ID. Returns None if unknown.
-    fn read_reg(&self, id: MipsRegId<u64>) -> Option<u64>;
-    /// Write one register by GDB register ID.
-    fn write_reg(&self, id: MipsRegId<u64>, val: u64);
-
-    /// Read `buf.len()` bytes starting at virtual address `addr`.
-    /// Handles unaligned accesses by reading aligned words and extracting bytes.
-    fn read_mem(&self, addr: u64, buf: &mut [u8]) -> Result<(), ()>;
-    /// Write `data.len()` bytes to virtual address `addr`.
-    fn write_mem(&self, addr: u64, data: &[u8]) -> Result<(), ()>;
-
-    /// Add a breakpoint of `kind` at `addr`. Returns the internal BP id.
-    fn add_bp(&self, addr: u64, kind: BpType) -> usize;
-    /// Remove a breakpoint by internal id.
-    fn remove_bp(&self, id: usize);
-
-    /// Return the stop reason from the last `run_blocking` call.
-    fn last_stop_reason(&self) -> StopReason;
-}
 
 // ── CpuDebug adapter impl lives in mips_exec.rs (see MipsCpuDebugAdapter) ───
 // The adapter is implemented in mips_exec.rs to avoid importing generic bounds here.
@@ -338,7 +293,6 @@ impl Target for IrisTarget {
 impl SingleThreadBase for IrisTarget {
     fn read_registers(&mut self, regs: &mut IrisMipsRegs) -> TargetResult<(), Self> {
         regs.0 = self.cpu.read_regs();
-        //eprintln!("GDB: read_registers PC={:#018x}", regs.0.pc);
         Ok(())
     }
 
@@ -413,7 +367,6 @@ impl SingleRegisterAccess<()> for IrisTarget {
 
 impl SingleThreadResume for IrisTarget {
     fn resume(&mut self, _signal: Option<Signal>) -> Result<(), Self::Error> {
-        //eprintln!("GDB: resume() called (continue)");
         // Mark as running; the event loop (IrisEventLoop::wait_for_stop_reason)
         // will spawn the debug thread and poll for completion.
         self.exec_state = ExecState::Running;
@@ -428,10 +381,8 @@ impl SingleThreadResume for IrisTarget {
 
 impl SingleThreadSingleStep for IrisTarget {
     fn step(&mut self, _signal: Option<Signal>) -> Result<(), Self::Error> {
-        //eprintln!("GDB: step() called");
         // Execute one logical MIPS instruction (branch + delay slot as a unit).
         let reason = self.cpu.step_one();
-        //eprintln!("GDB: step() done, reason={:?}, exec_state->StepDone", reason);
         self.last_stop = reason;
         self.exec_state = ExecState::StepDone;
         Ok(())
@@ -452,7 +403,7 @@ impl Breakpoints for IrisTarget {
     }
 }
 
-/// Sign-extend a MIPS virtual address: if bits[63:32] are zero and bit 31 is set,
+/// Sign-extend a MIPS virtual address: if bits\[63:32\] are zero and bit 31 is set,
 /// extend to 0xffffffff_xxxxxxxx. GDB sends 32-bit MIPS addresses without the upper half.
 fn mips_sign_extend(addr: u64) -> u64 {
     if addr >> 32 == 0 && addr & 0x8000_0000 != 0 {
@@ -656,18 +607,15 @@ impl BlockingEventLoop for IrisEventLoop {
         >,
     > {
         use run_blocking::Event;
-        //eprintln!("GDB: wait_for_stop_reason entered, exec_state={}", target.exec_state as u8);
 
         // If a single-step just completed synchronously, report it immediately.
         if target.exec_state == ExecState::StepDone {
-            //eprintln!("GDB: wait_for_stop_reason: StepDone -> TargetStopped({:?})", target.last_stop);
             target.exec_state = ExecState::Stopped;
             return Ok(Event::TargetStopped(target.last_stop.to_gdb()));
         }
 
         // Launch the CPU in a background thread so we can poll for Ctrl-C.
         if target.exec_state == ExecState::Running {
-            //eprintln!("GDB: launching gdb-continue thread");
             let cpu = target.cpu.clone();
             thread::Builder::new()
                 .name("gdb-continue".to_string())
@@ -688,13 +636,11 @@ impl BlockingEventLoop for IrisEventLoop {
                 target.exec_state = ExecState::Stopped;
                 let reason = target.cpu.last_stop_reason();
                 target.last_stop = reason;
-                //eprintln!("GDB: continue stopped, reason={:?}", reason);
                 return Ok(Event::TargetStopped(reason.to_gdb()));
             }
 
             match conn.peek() {
                 Ok(Some(byte)) => {
-                    //eprintln!("GDB: incoming 0x{:02x} during run", byte);
                     // Only 0x03 (Ctrl-C) is valid while running — pass it to gdbstub
                     // which will call on_interrupt. Any other byte (e.g. stray '+' ACK)
                     // is ignored here; gdbstub shouldn't send packets mid-execution.
@@ -713,19 +659,15 @@ impl BlockingEventLoop for IrisEventLoop {
     fn on_interrupt(
         target: &mut IrisTarget,
     ) -> Result<Option<Self::StopReason>, <Self::Target as Target>::Error> {
-        //eprintln!("GDB: on_interrupt called, exec_state={:?}, is_running={}",
-        //    target.exec_state as u8, target.cpu.is_running());
         // Spurious 0x03 from GDB's stack-frame heuristic. It fires before the step
         // packet is sent, while we are either Stopped (idle, from_idle=true) or
         // Polling (inside wait_for_stop_reason, from_idle=false but CPU not running).
         // In both cases the CPU is stopped and the interrupt is noise.
         // Return DoneStep so gdbstub sends a stop reply and GDB can then send si again.
         if !target.cpu.is_running() {
-            //eprintln!("GDB: on_interrupt: CPU not running (spurious), returning DoneStep");
             target.exec_state = ExecState::Stopped;
             return Ok(Some(SingleThreadStopReason::DoneStep));
         }
-        //eprintln!("GDB: on_interrupt: real interrupt, stopping CPU");
         target.cpu.stop();
         target.exec_state = ExecState::Stopped;
         target.last_stop = StopReason::Interrupted;
@@ -762,7 +704,6 @@ impl gdbstub::conn::ConnectionExt for LoggingStream {
         self.0.set_nonblocking(false)?;
         let mut buf = [0u8; 1];
         Read::read_exact(&mut self.0, &mut buf)?;
-        //eprintln!("GDB <<< 0x{:02x} {:?}", buf[0], char::from(buf[0]));
         Ok(buf[0])
     }
     fn peek(&mut self) -> Result<Option<u8>, Self::Error> {
@@ -798,6 +739,7 @@ pub fn start_gdb_server(port: u16, cpu: Arc<dyn CpuDebug>) {
                 "GDB stub: listening on {} (GDB: target remote {})",
                 addr, addr
             );
+            let _port = crate::ports::register("tcp", &addr, "GDB stub");
 
             for stream in listener.incoming() {
                 match stream {

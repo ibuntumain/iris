@@ -1,6 +1,6 @@
 # iris-gui
 
-An optional egui front-end for the IRIS SGI Indy / Indigo2 / Octane emulator. It runs the
+An optional egui front-end for the IRIS SGI workstation and server emulator. It runs the
 emulator in-process, draws the framebuffer in its own window, and adds
 named-machine storage with autosave, a configuration editor, disk and CD-ROM
 management, networking diagnostics, an in-app serial console, and the benchmark.
@@ -11,13 +11,29 @@ still builds only the standalone `iris` CLI — the GUI's dependencies
 build when you ask for `-p iris-gui`.
 
 Pre-built installers (Windows, macOS, Linux AppImage/deb/rpm) come out of the
-Release workflow, and a sandboxed build ships on the Mac App Store.
+Release workflow. None of them carries the egui app any more: macOS ships the
+native Mac app (see [The macOS app](#the-macos-app)), Linux the native GTK
+app (see [The Linux app](#the-linux-app)) and Windows the native Windows app
+(see [The Windows app](#the-windows-app)). The egui app still builds from a
+checkout. The Mac App Store build is the Mac
+app, sandboxed.
 
-The platform list has the Indy, Indigo2 (IP22), Indigo2 IMPACT (IP28) and Octane
-(IP30). The Octane needs the IP30 PROM image (no built-in PROM), is fixed to the
-R10000, takes Solid IMPACT or no graphics board and 64 to 512 MB banks from
-bank 0, and keeps its PROM records in an optional flash file; see
-[docs/octane-ip30.md](docs/octane-ip30.md). The O2 is not selectable here yet.
+On Linux the file choosers (every 📁 and "Browse…" button) come from the
+desktop: IRIS asks the XDG desktop portal (`xdg-desktop-portal` plus a backend
+such as `xdg-desktop-portal-gtk`, `-kde` or `-gnome`) and, when there is no
+portal, runs `zenity`. GNOME, KDE and most other full desktops have a portal
+already. On a system with neither, IRIS says so in a window instead of opening
+a chooser: install one of them, or type the path into the field next to the
+📁 button. The GTK app uses GTK's own file chooser, which reaches the portal
+through GIO. The AppImage carries `libdbus` as well, so the portal is reachable
+on hosts whose own `libdbus` is missing or 32-bit, and it carries the Adwaita
+icon theme, so GTK's own controls draw on a host that has no Adwaita.
+
+The platform list includes every core profile: Indy, Indigo2 (IP22 and IP28),
+O2, Octane, Origin 200, Origin 2000, Onyx2, Fuel, Tezro, Origin 3200 and
+Onyx 3000. Graphics choices follow each machine: Newport, GR2, IMPACT, VPro,
+InfiniteReality or a serial console. The O2 has its integrated GBE display.
+Every profile runs its built-in PROM unless you pick an image.
 
 ---
 
@@ -49,13 +65,13 @@ emulation will be noticeably slow.
 | `hostgl` | Host OpenGL for IRIX programs (implies `hostcall`); IRIX's replacement libGL replays its GL calls on the host GPU. macOS (CGL) and Linux (EGL; needs libGL to build, libEGL and Mesa's EGL/DRI drivers at run time; see CHANGELOG) — builds elsewhere but registers no backend |
 | `premiere` | `iris/lightning` + `iris/idle-pause` for maximum in-process speed |
 | `perfetto` | Perfetto trace recording; the Debug tab gains Start/Stop for a `.pftrace` (see `docs/perfetto.md`) |
+| `wgpu` | Experimental GPU-authoritative raster backends in the embedded core. Newport, IMPACT and VPro with `raster = "wgpu"` require explicit `gpu_present = "readback"` because iris-gui has no same-device direct presenter yet |
 | `bundled` | Distributed build: hides source-checkout tools such as premiere preparation. Machine TOML storage is shared by source, Release, and App Store builds. Set by the Release workflow |
-| `appstore` | Mac App Store build: implies `bundled`, hides the CI tab, enables security-scoped bookmarks and folder grants |
 
 DaynaPort, Ultra64, IP28/R10000, and the graphics board models are built in.
 The `chd`, `camera`, `daynaport`, `ultra64`, `ip28`, `ppmem`, `mips4`, and
 `r5k` features have been removed. Ultra64 needs the external gopher64 emulator
-and is hidden in App Store builds.
+and is not in the Mac App Store build.
 
 Core features that change how the executor is built pass straight through to
 iris:
@@ -70,11 +86,21 @@ cargo build -p iris-gui --release --features iris/jitv2
   (`iris::build_features::LIGHTNING`), since the paths it drives are compiled
   out.
 - `iris/jitv2` — the experimental MIPS JIT; nothing in the GUI needs to change.
-- `iris/idle-pause`, `iris/tlbstats`, `iris/ci_clock`, `iris/developer*`,
-  `iris/debug_cache` — various core tweaks. `iris/r5ksc` and
+- `iris/idle-pause`, `iris/tlbstats`, `iris/ci_clock`, `iris/developer`
+  — various core tweaks. `iris/r5ksc` and
   `iris/r5ksc_triton` refuse to build.
 
 **Help → Diagnostics** lists what's compiled in.
+
+Packaging iris-gui for a distribution, without network access: see
+[Offline and distribution builds](FEATURES.md#offline-and-distribution-builds).
+
+To exercise a GPU raster (Newport, IMPACT or VPro) through iris-gui, build
+with `--features wgpu` and set `[graphics] raster = "wgpu"` plus
+`gpu_present = "readback"` in the
+machine TOML. The capture renderer accepts the synchronized compatibility
+frames. The default resident direct mode
+remains available only in the standalone `iris` frontend.
 
 ### Verify that the default iris build is unaffected
 
@@ -90,28 +116,28 @@ cargo tree -p iris | grep -E 'egui|eframe|rfd'   # should print nothing
 When no machine TOML files exist, the **New machine** dialog opens
 automatically. You'll be asked for:
 
-- **Name** — names the machine folder and its TOML file. Conflicts get a
+- **Name** — names the machine folder and its TOML file. Until you type
+  one it follows the model (`indy`, `o2`, `octane`, …). Conflicts get a
   numeric suffix (`indy`, `indy-2`, …). Names cannot contain path separators
   or reserved filename characters.
-- **Machine model** — Indy (IP24), Indigo2 (IP22), Indigo2 IMPACT (IP28),
-  O2 (IP32) or Octane (IP30). **Processor** offers the CPUs that machine
-  takes: R4400, R5000 and R10000 on the Indy and the Indigo2, R5000 and
-  R10000 on the O2, R10000 on the Octane. Selecting IP28 defaults to R10000
-  and IMPACT Solid graphics.
+- **Machine model** — any of the twelve profiles listed below. **Processor**
+  offers the modules the selected machine takes. **Graphics board** offers
+  its compatible boards; IP28 starts with IMPACT Solid.
 - **PROM image** — defaults to "Use embedded PROM (bundled with iris)",
-  which lets iris fall back to its built-in PROM blob with no disk file
-  needed for IP24, IP22, or IP28. Each profile selects its own embedded image.
-  The O2 and the Octane have no embedded PROM: pick an image (IP32 and IP30
-  respectively) or the machine will not boot.
+  which lets iris fall back to its built-in PROM with no disk file
+  needed. Each profile selects its own embedded image (the IRIX 6.5.30
+  media's for the O2, Octane, Origin and Fuel/Tezro machines); pick a file to
+  override it.
 - **NVRAM file** — defaults to `nvram.bin` in the machine folder (see Storage) and is
-  seeded with a default NVRAM on first use. Indigo2 profiles also have a
+  seeded with default NVRAM on first use for Indy/Indigo2. Other platforms
+  use their own flash or RTC layouts. Indigo2 profiles also have a
   **NVRAM EEPROM file**, which stores their PROM environment and MAC.
-- **Total RAM** — preset totals. Tick **Advanced: configure individual banks**
-  to set each of the four banks yourself (0, 8, 16, 32, 64, 128 MB; IP28
-  also allows 256 and 512 MB; the Octane starts at 64 MB and reaches 2 GB a
-  bank). On the O2 a bank is a DIMM pair's kit — 32, 64, 128 or 256 MB,
-  filled from pair A. IP28 presets extend to 1024 MB.
-- **Boot disk (SCSI #1)** — optional path. For a fresh install, create a blank
+- **Total RAM** — presets appropriate to the profile. Tick **Advanced:
+  configure individual banks** to edit all its banks: two on Fuel, eight on
+  Tezro and IP35 brick machines, four elsewhere. Only sizes that profile
+  accepts are enabled. O2 kits must be filled from pair A, largest first.
+- **Boot disk** — optional path (SCSI #1, or Fibre Channel loop ID 1 on
+  Origin 3200 and Onyx 3000). For a fresh install, create a blank
   image afterwards from the SCSI menu (**Create blank HDD image…**).
 - **CD-ROM (SCSI #4)** — optional install media.
 
@@ -131,7 +157,14 @@ work.
 
 The window is split into a **control column** on the left and the **emulator
 screen** on the right. The screen shows the live framebuffer once a machine is
-running (with an overlay while it is powered off). The **VM screen** scale in
+running (with an overlay while it is powered off); while the machine is
+stopped it shows a summary of the selected machine: its folder, platform,
+processor, PROM, NVRAM, memory, drives and network. Paths in the machine
+folder are shown relative to it; a path too long for the panel is cut short,
+and its tooltip shows it whole. The drives are the ones that machine starts
+with: SCSI targets by controller and ID (`1:3` is ID 3 on the second bus, such
+as the O2's external connector), the NVMe card and Fibre Channel disks. The
+Origin 3200 and Onyx 3000 show no SCSI targets, as they take none. The **VM screen** scale in
 the View menu is the maximum draw scale: a larger window (fullscreen, maximised,
 resized) centres the picture at that scale, and only a smaller window shrinks it
 to fit.
@@ -139,16 +172,17 @@ to fit.
 The control column holds, top to bottom: the drop-down menus, the capture
 button and hint, the configuration editor, and a status footer (run state,
 machine name, MIPS, kernel tick **Hz**, graphics FIFO depth, and the **NET**
-light for the internal network).
+light for the internal network, or "No network" on a machine with
+a `none` device at `ethernet`).
 
 ### Menus
 
 | Menu | Contents |
 | --- | --- |
-| **File** | New machine… / Switch to machine / Rename current… / Delete current machine / Prepare for premiere… (source builds) / Disk folder access (App Store) / Quit |
-| **Machine** | Start / Stop / Reset / Reset NVRAM (fresh PRAM) / Processor (R4400, R5000, or R10000, applies at next Start) / Save and Restore state / Screenshot… / Serial console… |
+| **File** | New machine… / Switch to machine / Rename current… / Delete current machine / Prepare for premiere… (source builds) / Quit |
+| **Machine** | Start / Stop / Reset / Reset NVRAM (fresh PRAM) / Processor (modules supported by the selected profile, applies at next Start) / Save and Restore state / Screenshot… / Serial console… |
 | **Memory** | Total presets, plus per-bank submenus |
-| **SCSI** | Per-ID submenu (SCSI #1 … #7) with context-appropriate actions, plus per-disk **Commit changes to disk** / **Discard changes** for COW overlays and CHD diffs while stopped |
+| **SCSI** | Per-ID submenus for SCSI IDs 1–7 on the first controller (the drives a disc can be loaded into while the machine runs) with context-appropriate actions; other controllers and wide-bus IDs are in the Disks tab. Not shown on the Origin 3200 and Onyx 3000, whose disks are on Fibre Channel. Also per-disk **Commit changes to disk** / **Discard changes** for COW overlays and CHD diffs while stopped |
 | **View** | Fullscreen (F11), UI scale, VM screen scale |
 | **Help** | Version, Diagnostics (build features), Serial console…, How camera & networking work, Mount the shared folder in IRIX, N64 development board, Licenses, Privacy policy |
 
@@ -166,35 +200,51 @@ IRIX with a media-change Unit Attention, no restart needed.
 
 | Tab | What's there |
 | --- | --- |
-| **General** | Platform, CPU, cache model (auto/full/shadow), CP0 Count clock, RTC offset, graphics board (Newport, GR2 XZ/Extreme, IMPACT Solid/High/Maximum), Newport heads/resolution, PROM, NVRAM, motherboard EEPROM, ttyd1 serial log, monitor and serial ports, Ultra-64 test mode, O2 options (O2 only) |
-| **Disks** | SCSI devices: image paths, CD-ROM discs, COW overlay, scratch volume, DaynaPort, second controller (IP22) |
+| **General** | Platform, CPU, cache model (auto/full/shadow), CP0 Count clock, RTC offset, graphics board (Newport, GR2, IMPACT, VPro, InfiniteReality or none, according to the profile), Newport heads/resolution, PROM, NVRAM, motherboard EEPROM, console log (added to each run, or started over), monitor and serial ports, Ultra-64 test mode, O2 options (O2 only) |
+| **Disks** | SCSI devices on every controller the machine has (two on the Indigo2, O2, Octane, SN0, Fuel and Tezro; ids up to 15 on wide buses): image paths, CD-ROM discs, COW overlay, write cache, scratch volume, DaynaPort; Fibre Channel storage on IP35 brick machines |
 | **Networking** | Ethernet address (`eaddr`, written to NVRAM on Indy or the NVRAM EEPROM on Indigo2/IP28 while stopped), NAT subnet (applied live, with conflict checks against host interfaces), port forwards (added/removed live), TFTP boot folder and rsh install folder (NAT mode), NFS share, PCAP interface, **Check networking** diagnostics |
 | **Memory** | RAM banks and the resulting total |
-| **Display** | Display resolution, window scale, headless, audio on/off and buffering, keyboard shape (ANSI/ISO/JIS) |
+| **Display** | Display resolution, window scale, headless, audio on/off, host audio system and buffering, speaker count (Tezro), recording to a WAV file instead of the sound card, keyboard shape (ANSI/ISO/JIS) |
 | **Video-In** | VINO source: **off** (default), **test_pattern**, **camera** (with a Test Camera preview), **black**; standard; camera index |
-| **Performance** | Thread affinity and per-thread core pinning, processor count, jitv2 compile threads and persistent code cache, VNC server. See [Performance](#performance) |
+| **Performance** | Thread affinity and per-thread core pinning, processor count, jitv2 compile threads (automatic or fixed) and persistent code cache, VNC server and its password file. See [Performance](#performance) |
 | **Debug** | Build features (including the REX3, GR2 and IMPACT graphics JITs and jitv2), GDB stub port, Perfetto trace Start/Stop (`perfetto` builds), capture renderer, idle park, devlog spec. Hidden in lightning builds |
-| **CI / Automation** | CI socket, `--ci-display`, serial transcript, SCSI interrupt deferral. Hidden in App Store builds |
+| **CI / Automation** | CI socket, `--ci-display`, serial transcript, SCSI interrupt deferral |
+| **Advanced** | Platform flash files and console selection, node/C-brick counts, L1 settings, the Fuel's USB keyboard and mouse, the Tezro's audio card, and the expansion each machine has room for: XIO PCI boards (Octane), NVMe (O2, Octane), Fibre Channel disks (Octane, IP35), virtio serial ports and a virtio-9p host folder share (Indy, Indigo2, Octane, Tezro; the share needs a Unix host); renderer/raster settings, serial sockets/logs, stream Ethernet, JIT compile mode and diagnostics; a complete TOML editor with validation |
 | **Benchmark** | The bare-metal benchmark suite, run in-process on a headless machine (see `bench/README.md`) |
 
 ### Platforms
 
-Five machines, each with the PROM it needs:
+All twelve profiles share the configuration editor:
 
 | Platform | CPU | PROM |
 | --- | --- | --- |
-| **SGI Indy (IP24)** | R4400 / R5000 / R10000 | built-in, or your own image |
-| **SGI Indigo2 (IP22)** | R4400 / R5000 / R10000 | built-in, or your own image |
+| **SGI Indy (IP24)** | R4400 / R5000 | built-in, or your own image |
+| **SGI Indigo2 (IP22)** | R4400 / R5000 | built-in, or your own image |
 | **SGI Indigo2 IMPACT (IP28)** | R10000 | built-in, or your own image |
-| **SGI O2 (IP32)** | R5000 / R10000 | **your own IP32 image — no built-in PROM** |
-| **SGI Octane (IP30)** | R10000 | **your own IP30 flash image — no built-in PROM** |
+| **SGI O2 (IP32)** | R5000 / R10000 / R12000 | built-in, or your own image |
+| **SGI Octane (IP30)** | R10000 / R12000 / R14000 | built-in, or your own image |
+| **Origin 200 (IP29)** | R10000 / R12000 | built-in, or your own image |
+| **Origin 2000 (IP27)** | R10000 / R12000 | built-in, or your own image; optional BaseIO PROM |
+| **Onyx2 (IP27)** | R10000 / R12000 | built-in, or your own image; BaseIO PROM for graphics console |
+| **Fuel (IP34)** | R14000 | built-in, or your own image |
+| **Tezro (IP53)** | R16000 | built-in, or your own image |
+| **Origin 3200 (IP35)** | R12000 | built-in, or your own image |
+| **Onyx 3000 (IP35)** | R12000 | built-in, or your own image |
 
-The O2 and the Octane have no embedded PROM, so both need a real image before
-the machine will boot; the dialog and the General tab say so rather than letting
-the machine fail at Start. An O2's memory is also DIMM-pair kits (32, 64, 128 or
-256 MB, filled from pair A) rather than free-form banks, and the pickers only
-offer those sizes. Switching a saved machine to the O2 re-fits its RAM to kits
-and drops an R4400 the machine would refuse.
+An O2's memory is DIMM-pair kits (32, 64, 128 or 256 MB, filled from pair
+A) rather than free-form banks, and the pickers only offer those sizes.
+
+Switching profiles selects the new machine's default processor, graphics and
+RAM preset. Review attached disks and expansion boards before starting; a board
+that does not fit the new machine is reported by configuration validation.
+
+Use **Advanced** for platform flash stores and serial-console selection.
+Optional or diagnostic keys can also be edited in **Complete configuration
+(TOML)**. **Validate and apply** checks the draft before replacing the saved
+settings. A draft cannot be applied while the guest runs or after another
+control changed the current settings; reload it first. Changes take effect on
+the next start. Hardware availability still depends on the core build features
+(for example, GPU rasterisation needs `iris/wgpu`).
 
 ### Performance
 
@@ -205,8 +255,8 @@ are not always the right trade:
 | Setting | Effect |
 | --- | --- |
 | **Pin threads to cores** | Keep the CPU, graphics and refresh threads on separate host cores. Helps when there are cores to spare; on a two-core machine it costs more than it saves, so leave it off |
-| **Processors** | Emulated CPUs. Only the Octane takes more than one |
-| **JIT compile threads** | How many threads jitv2 builds pages with. One is enough on a small host, where extra threads only compete with the emulated CPU |
+| **Processors** | Emulated CPUs. Octane supports one or two; Tezro supports one, two or four, subject to the chosen module |
+| **JIT compile threads** | How many threads jitv2 builds pages with. **Automatic** (the default) gives one per emulated CPU, at most four, and follows the processor count; untick it to fix a number. The automatic size is capped by the host's usable CPUs, one of which is kept for the emulator's device threads |
 | **Keep compiled code between runs** | jitv2's persistent page cache, and its folder |
 
 The frame path is built for the same reason. The renderer publishes only the
@@ -219,10 +269,13 @@ costs no texture upload at all, and a blinking cursor costs one row.
 Set **Serve on** in the Performance tab (a port for `127.0.0.1`, or
 `host:port`) and the machine's screen is served over the network with keyboard
 and mouse, for as long as the machine runs. Anyone who can reach the port
-controls the guest, so keep it on the loopback. **Frame rate** caps how often a
-connected viewer is sent a frame; lower costs less host CPU. The server starts
-with the machine and stops with it, and a port that is already in use is
-reported rather than failing the start.
+controls the guest unless **Password file** names a file holding a password
+(only its first 8 bytes count; with no file set, the `IRIS_VNC_PASSWORD_FILE`
+and `IRIS_VNC_PASSWORD` environment variables are tried). The password does
+not encrypt the session, so keep the server on the loopback or tunnel it.
+**Frame rate** caps how often a connected viewer is sent a frame; lower costs
+less host CPU. The server starts with the machine and stops with it, and a
+port that is already in use is reported rather than failing the start.
 
 ### Input and shortcuts
 
@@ -233,7 +286,7 @@ position**, so IRIX's own `keybd` layout applies on top.
 | --- | --- |
 | **Ctrl+Alt** (macOS: **Option+Command**) | Release capture |
 | **Ctrl+Alt+Esc** | Release capture (fallback) |
-| **F11** | Toggle fullscreen |
+| **F11** (the Mac app: **Ctrl+Cmd+F**) | Toggle fullscreen |
 | **Ctrl+Alt+F11** | Send F11 to IRIX |
 | **Ctrl/Cmd+F12** | Pick a disc and load it into the first CD-ROM drive |
 | **Ctrl/Cmd + =**, **−**, **0** | Zoom UI in / out / reset |
@@ -245,12 +298,305 @@ capture after a short grace period.
 ### Serial console and networking help
 
 **Serial console…** (Machine and Help menus) opens an in-app IRIX serial console
-(a client of the machine's `serial_port_b`, default `127.0.0.1:8881`). Networking has a "check / fix guest networking" flow that compares `ec0`
+connected to the selected platform console: channel B on Indy/Indigo2,
+channel A on O2/Octane/SN0, or the selected L1/IOC3/IOC4 connection on IP35.
+The default L1 port is `127.0.0.1:8882`; serial A and B default to 8880 and 8881.
+Networking has a "check / fix guest networking" flow that compares `ec0`
 against the NAT subnet and can issue the IRIX commands to fix it, and a mount
 helper that shows the exact `mount` command for the NFS share (including the
 PCAP-mode NFS IP).
 
 ---
+
+### The Windows app
+
+`iris-win32` is the native Windows front end, written against Win32 with
+Direct2D instead of egui. Build and run it from a checkout with
+`cargo run -p iris-gui-win32 --release`. It is what the Windows installer
+and portable zip carry, on x64 and arm64; installing over an older IRIS
+replaces `iris-gui.exe` with `iris-win32.exe`.
+
+It has a menu bar (File, View, Machine, Devices, Tools, Help), a command bar
+whose buttons follow what the machine is doing, the library on the left, the
+machine's page or its screen on the right, and a status bar with a light for
+each device. It follows the system's light or dark setting and accent colour.
+A click on the guest's screen captures the mouse and keyboard and Ctrl+Alt
+releases them; Settings can switch the pointer to Follow mode instead, and
+the status bar says in its quiet colour how to give the mouse back. F11 is
+full screen: it gives the whole screen to the guest, the pointer at the left
+edge slides the library in over it and at the bottom edge brings the status
+bar back, and Show Library (Ctrl+Shift+L, once the guest has let the keyboard
+go) puts the library beside the guest for good, as it sits in a window.
+[docs/gui-shell-win32.md](docs/gui-shell-win32.md) describes how
+it is built and what it does not do yet.
+
+---
+
+### The Linux app
+
+`iris-gtk` is the native Linux front end, written with GTK 4 and libadwaita
+instead of egui. It needs GTK 4.12 and libadwaita 1.5 or newer. Build and run
+it from a checkout with `cargo run -p iris-gui-gtk --release`.
+
+It is what the Linux downloads carry: the AppImage, the deb, the rpm, the Arch
+package and the tarball, on x64, arm64 and riscv64. Their names did not change
+(`IRIS-gui-linux-<arch>-<version>`), and neither did the deb's and rpm's
+package name, so installing one upgrades an older IRIS in place; what changed
+is the program inside, `/usr/bin/iris-gui` becoming `/usr/bin/iris-gtk`.
+
+It has the library as a sidebar, with the machines grouped by family and by
+the folders you make, each row showing the machine's picture, its model and
+its own Start button; the header bar follows the machine, as the Mac app's
+toolbar does, with the machine's name and model in the middle and the list of
+machines under it. A stopped machine's page shows its last screen with Power
+On over it, then Details (the hardware, with Browse Files beside a disk) or
+Saved States. The status bar under it has the run state, the executor, and a
+light for every disk, CD-ROM, the network and audio, each opening what it
+stands for. Everything else is in the header bar's menu, as GNOME has no menu
+bar: the machine's power actions, the view, the library, the tools and the
+help pages, with the same shortcuts as elsewhere (Ctrl instead of Command).
+
+The machine settings, the New Machine wizard and Preferences are the same
+forms the Mac app draws, in libadwaita's rows. The guest's display is drawn
+at Actual Size, Scale to Fit or Stretch, sharp at whole multiples, and a
+dual-head Newport draws both heads side by side, head 0 taking the input.
+Full screen hands the window to the guest and puts the library away; the
+library button brings it back beside the display, and leaving full screen
+restores what the window had. While the display holds the mouse, the status
+bar says which keys give it back.
+
+The settings also carry what only the egui app used to offer, as the Mac
+app's do: **New disk image** beside a
+SCSI target makes a blank raw or CHD image in the background, with progress
+and cancel, and never replaces a file; a disk can be a **scratch volume**
+with a size, or have its **write cache** turned off; a CD-ROM keeps a
+**changer** of further discs; a DaynaPort has its own **Ethernet address and
+subnet**; **Guest clock starts at**, on the Machine page, sets the moment
+the guest's clock begins (in UTC, with the host's own clock a button away);
+the Network page serves a folder over **TFTP** or
+**rsh** beside the NFS share; and **Tools > Set MAC Address** writes the
+address the PROM reports into the machine's NVRAM or EEPROM. The benchmark
+window shows DMIPS, guest MIPS and accuracy as figures, each category's rate
+against the reference, and the machine the run was made on.
+
+**The mouse** is captured by a click on the display, as on the other apps, and
+Ctrl+Alt gives it back; the hint appears the first time. GTK 4 has no pointer
+lock of its own, so the capture is made below it: on Wayland through the
+`pointer-constraints` and `relative-pointer` protocols, bound on GDK's own
+connection, and on X11 through a confining `XGrabPointer` with the pointer
+warped back to the middle of the display. A desktop that will not allow either
+is not left without a mouse — the pointer mode falls back to Follow, which
+steers the guest's pointer to wherever yours is, and a message says so.
+Preferences > Mouse chooses between the two deliberately; Follow also suits
+remote desktops such as RustDesk, which move the pointer without reporting
+motion. The keyboard reaches the guest while the display is focused, and the
+keys are sent by position, so the guest's own keyboard layout applies.
+
+### The macOS app
+
+`IRIS.app` in the macOS downloads is the native front end, written with
+AppKit instead of egui. It needs macOS 11 or later. It is what the macOS
+packages ship (the dmg and zip of each release and nightly). Dragged into
+Applications, it replaces an older download's egui IRIS.app and finds the
+same machines. The egui app still builds from source on macOS
+(`scripts/dist/macos-bundle.sh`) and shares the same machines, settings and
+preferences, so use one or the other at a time. The Mac app has the library, the summary
+page, the guest display (Metal), the machine settings, the new-machine
+window, saved states, the serial console, Check Networking, the benchmark,
+the camera test and Preferences, with SF Symbols and the system's light and
+dark appearance. The machine settings include Video In (the Indy's camera)
+and Performance (thread pinning, the JIT, the VNC server), and the rows the
+Linux app's section lists: blank disk images, scratch volumes, the write
+cache, CD changers, DaynaPort addresses, the guest clock, TFTP and
+rsh, and **Tools > Set MAC Address**. A dual-head Newport draws both heads
+side by side, head 0 taking the input, and the benchmark shows its figures
+rather than a text report.
+
+The library is a sidebar, as in Finder, with its button next to the window
+buttons and **New Machine** at its foot. After it, the machine capsule shows
+the selected machine's picture, name and model; the library switches
+machines. The toolbar follows the machine: a stopped machine offers
+Duplicate, Delete, Browse Files, Settings and Start; a running one Save
+State, Screenshot, Discs (only with a CD-ROM drive), the serial console, and
+the power buttons as VMware has them: **Shut Down** with **Power Off** in its
+menu, **Restart** with **Reset** in its menu. Shut Down and Restart type
+IRIX's `shutdown` on the serial console, so a shell must be logged in there.
+Power Off stops the machine at once and Reset stops it and starts it again;
+both ask first while IRIX is busy. When IRIX powers off, the machine stops by
+itself a moment later.
+
+The menu shortcuts follow the Mac's own: **Ctrl+Cmd+S** shows or hides the
+library, **Ctrl+Cmd+F** enters full screen (F11 is Show Desktop on a Mac),
+and **Option+Cmd+C** opens the serial console. Shut Down and Detach Display
+have no shortcut, so neither happens by accident.
+
+A stopped machine's page shows its last screen with a large Start button,
+sized so the whole page fits the window, then **Details** (the hardware, with **Edit
+Settings…**) or **Saved States**: a timeline of the machine's saved states,
+each with the screen it was saved at. Each library row has its own Start
+button, and a right-click on a row offers Start, Settings, Browse Files,
+Duplicate, Rename, Delete and Show in Finder. The status bar shows the speed
+and the disk and network lights; it says when a machine is stopping or
+applying disk changes, and how to release the mouse while it is captured.
+
+The **Display Size** button in the toolbar (also the View menu and
+Preferences) picks how the guest display is sized. **Windowed Actual Size**,
+the default, is one guest pixel to a point, sharp: the window takes the
+guest's size, and has scroll bars when the screen has no room for all of it or
+you make the window smaller (the scroll wheel scrolls it while the mouse is not
+captured); it can't be dragged larger than the guest's screen. **Scale to Fit**
+keeps the aspect ratio, and so does the window while you drag its edge, so
+there is never black around the picture. **Stretch** fills the window whatever its shape; scaled,
+the picture is smoothed only at fractional sizes. The window snaps to the
+picture when you pick a size, when the guest changes resolution, and when you
+let go of the window's edge. **View > Size Window to Display** does it at any
+other time. **Full Screen** (also the window's green button) gives the display
+the whole screen, scaled to fit even if its size in a window is Actual Size: it
+hides the
+toolbar and menu bar until the pointer reaches the top, puts the library away
+(the pointer at the left edge slides it in over the display; the library
+button brings back the sidebar) and slides the
+status bar down to a thin line, bringing it back when the pointer comes near
+the bottom edge. In a window, with the library hidden, the pointer at the
+window's left edge slides it in as a floating panel. A disk's or CD-ROM's
+icon in the status bar opens that device's menu.
+
+Settings pages have no subtitles; a field's help is its tooltip. Memory is
+one amount on the Machine page, offering only what the machine can hold (the
+banks are under Advanced), and the machine types are grouped as Workstations
+and Servers. **New Machine** is a wizard: the machine type, name and
+hardware, disks, then a summary before Create. A hard disk named inside the
+new machine's folder (`disks/scsi1.raw` unless changed) is made as a blank
+4 GB raw image when the machine is created; a `.chd` name, or a disk elsewhere,
+must already exist (make a blank CHD from Settings → Disks).
+
+It also has a **disk browser**: the Browse Files button next to a disk on the
+summary page, Browse Files in the toolbar, the library row's right-click menu,
+or a click on a disk's status light opens the disk. It shows the partitions
+and their files, exports files, folders and `.tar`/`.tar.gz` archives,
+imports files and folders (unpacking `.tardist` and tar archives unless told
+not to; optionally converting DOS line endings to Unix ones), and edits text
+files, names, permissions and owners on EFS and XFS. Files dragged from the
+Finder onto the list are imported. Moving files between folders is not there
+yet.
+
+- **While the machine runs** the disk is read through the machine, as IRIX
+  sees it, and opens read-only;
+  what it shows can be a few seconds behind what IRIX has written. Stop the
+  machine to change files; the browser closes when the machine stops.
+- **CD-ROMs** open read-only.
+- **XFS** that IRIX did not shut down cleanly opens read-only, with **Replay
+  Log** to apply the log as IRIX would at its next mount; after that it can
+  be edited.
+
+Over a remote desktop (RustDesk, Screen Sharing) a captured mouse does not
+move the guest's pointer, because those tools move the Mac's pointer without
+reporting motion. Set **Preferences > Mouse** to *Follow the Mac pointer*:
+nothing is captured, the guest's pointer is steered to wherever yours is over
+the display (it trails fast moves a little), clicks and the wheel go with
+it, and the keyboard reaches the guest while the display is focused (Command
+shortcuts stay with the Mac).
+
+Closing the window (File > Close) leaves the app and its machine running;
+the Dock icon brings it back. Quit (Command-Q) asks first while a machine
+runs. Only one copy of IRIS runs at a time: opening it again brings the
+running one forward.
+
+The **Devices** menu lists each disk and CD-ROM with what it can do now:
+change or eject a disc, mount it in IRIX, browse it, and commit or discard a
+disk's copy-on-write changes. The Help menu has the guide to mounting the
+shared folder (with the command for this machine), camera and networking,
+the Ultra64 board, the licenses and the privacy policy.
+
+Build and run it from a checkout with `cargo run -p iris-gui-appkit`, or
+make the app with `iris-gui/frontends/appkit/scripts/bundle.sh` (see the
+script's `--help`).
+
+### The iPad app
+
+The iPad app (`iris-gui/frontends/uikit`, UIKit over the same controllers as
+the Mac app) needs iPadOS 17 or later, on any iPad: an A-series chip is
+enough, since the CPU always runs interpreted (iPadOS allows no JIT). It has
+what the Mac app has, laid out for an iPad:
+
+- **The library** is the sidebar: folders and families, a long press for a
+  machine's commands, **New Machine** and **New Folder** at its top. In a
+  wide window (landscape) it sits beside the machine; in a narrow one
+  (portrait, Split View) it slides over on demand and closes once a machine
+  is picked. It steps aside when a machine starts, so the guest's screen
+  has the whole width, and comes back when the machine stops if the window
+  is wide. The sidebar button shows and hides it.
+- **The machine side** shows the summary page while the machine is stopped
+  (its last screen, Details and Saved States, side by side when there is
+  room) and the guest's screen while it runs. The navigation bar has the Mac toolbar's buttons for the machine's
+  state, and **More** holds what the Mac's menu bar has: Machine, Devices
+  (discs, copy-on-write commit and discard), View (actual size, fit,
+  stretch, full screen, the serial console), File, Tools (Check Networking,
+  the benchmark, diagnostics, NVRAM, MAC address) and Help.
+- **The status bar** has the run state, the speed and the device lights; a
+  light opens its device's menu.
+- **Sheets** take the place of the Mac's windows: machine settings, the New
+  Machine wizard, blank disk images, the disk browser, Preferences, Check
+  Networking, the serial console, the benchmark and the help pages.
+- **Display size** (More › View, or Preferences): **Actual Size** is one
+  guest pixel to a point when that fits, as on the Mac. An Indy's 1280 x 1024
+  never does on an iPad, so it is then one guest pixel to one screen pixel:
+  640 x 512 points on a 2x screen, pixel-exact and sharp. **Fit** fills the
+  space (sharp only at whole multiples, or always with **Whole multiples
+  only**), **Stretch** fills it whatever the shape.
+- **Pointer.** The guest's pointer follows the finger, as Follow mode does on
+  the Mac. A tap clicks, a drag holds the left button, a two-finger tap is
+  the right button and a three-finger tap the middle one; two fingers
+  dragged scroll. A trackpad or mouse moves the pointer, clicks with its
+  own buttons and scrolls; the iPad's own pointer hides over the guest's
+  screen, so only the guest's is seen.
+- **Capture.** With a mouse or trackpad connected, the capture button in the
+  keys bar (or Capture in the More menu) locks the iPad's pointer and sends
+  the mouse's own movement to the guest, as a captured mouse does on the
+  Mac: nothing is lost at the screen's edges, and IRIX's acceleration
+  applies. Tap the button again, or press Ctrl+Alt, to give it back. iPadOS
+  grants the lock only to a full-screen app in front, not in Split View or
+  Slide Over; there the pointer keeps following.
+- **Keyboard.** A hardware keyboard's keys go to the guest by position. The
+  keys bar above the status bar has Esc, Ctrl, Alt, Shift and the Windows/
+  Command key as latches (tap to hold, tap again to let go), Ctrl+Alt+Del,
+  F1 to F12, and the on-screen keyboard, which types US keys.
+- **Files.** Machines and disks live in the app's Documents folder, which the
+  Files app shows as *On My iPad › IRIS* and Finder shows under the iPad's
+  Files tab: copy a machine's folder from a Mac into `machines/`. Disk
+  images, discs and ROMs can also be picked anywhere the Files app reaches
+  (iCloud Drive, a USB drive); IRIS keeps access to them across launches.
+- **Going to the background.** iPadOS stops an app in the background and
+  may end it, which a running guest would take as a power cut. So when IRIS
+  leaves the screen with a machine running, it saves the machine's state as
+  `suspended` and stops it, the guest kept still in between so the state and
+  the disks agree. Back in IRIS (or after iPadOS ended it), it offers to
+  resume the machine from that state.
+
+Not on the iPad: the JITs, the camera test and the IndyCam (no camera
+backend yet), PCAP networking, host OpenGL, the Ultra64 board, the detached
+display window, and Show in Finder.
+
+Build and install with `iris-gui/frontends/uikit/scripts/bundle.sh` (it needs
+`rustup target add aarch64-apple-ios aarch64-apple-ios-sim`). `--sim
+--install` puts it on the booted simulator. For an iPad, sign in to Xcode
+with your Apple ID, let Xcode make a development provisioning profile for
+the bundle id (`io.github.danifunker.iris`, the App Store app's, which only
+its team can sign; anyone else passes their own with `--bundle-id`),
+turn on Developer Mode on the iPad, and run
+
+```sh
+iris-gui/frontends/uikit/scripts/bundle.sh --sign "Apple Development: ..." \
+    --provisioning-profile PROFILE.mobileprovision --install "iPad name"
+```
+
+For App Store Connect, sign with an Apple Distribution identity and an App
+Store profile and add `--ipa`; the App ID wants the Increased Memory Limit
+and Extended Virtual Addressing capabilities. The App Store workflow
+(`.github/workflows/appstore.yml`, platform *iPad* or *both*) does this and
+uploads the build to TestFlight; the iPad and the Mac app are one App Store
+app with one bundle id, each platform with its own version (the iPad's is in
+`scripts/dist/appstore-ipad-version`).
 
 ## 4. Storage model
 
@@ -261,6 +607,7 @@ on macOS, `$XDG_CONFIG_HOME/iris` (default `~/.config/iris`) on Linux, including
 AppImage builds, and `%APPDATA%/iris` on Windows. Mac App Store builds use
 Foundation's container home, so the root is inside
 `~/Library/Containers/<bundle id>/Data/Library/Application Support/iris`.
+The iPad app's root is its Documents folder.
 
 ```text
 iris/
@@ -293,7 +640,9 @@ prom = "(embedded)"
 nvram = "nvram.bin"
 nveeprom = "nveeprom.bin"
 
-[scsi.1]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t1"
 path = "disks/scsi1.raw"
 ```
 
@@ -381,8 +730,8 @@ guards every reachable exit:
 
 | Exit site | When | iris-gui guard |
 | --- | --- | --- |
-| SCSI attach failure in `Machine::new` | configured image file missing | **Pre-flight**: `App::missing_disks()` runs before sending `Cmd::Start`. If any image is missing, a modal lists them with **Cancel / Edit Disks tab / Detach missing & start**. |
-| PowerOff handler (`machine.rs`) | IRIX `halt` finishes | iris-gui sets **`IRIS_NO_EXIT_ON_POWEROFF=1`** in `main()`. iris skips the `exit(0)`; the machine is still stopped cleanly. |
+| SCSI attach failure in `Machine::new` | configured image file missing | **Pre-flight**: `summary::missing_disks()` runs before sending `Cmd::Start`, on the selected machine's SCSI targets (none on the IP35 bricks). If any image is missing, a modal lists them by controller and ID with **Cancel / Edit Disks tab / Detach missing & start**. An unreadable NVMe or Fibre Channel image stops the start with a message instead. |
+| PowerOff handler (`machine.rs`) | IRIX `halt` finishes | iris-gui sets **`IRIS_EXIT_ON_POWEROFF=0`** in `main()`. iris skips the `exit(0)`; the machine is still stopped cleanly. |
 | CI socket `quit` (`ci.rs`) | CI tab enabled | Same env-var guard. |
 | Anywhere a `Machine` method panics | such as a bad image or a parse failure | **Worker thread `catch_unwind`** in `handle.rs` around `Machine::new`/`start`/`stop`. The worker stays alive and emits `Evt::Error` instead. |
 
@@ -394,10 +743,11 @@ On Windows, `iris::crash_diag` records otherwise-silent deaths (e.g.
 
 ### Single instance and TCP ports
 
-iris binds the monitor (`8888`) and two serial listeners (`8880` channel A,
-`8881` channel B / ttyd1) on loopback, so two emulators can't share a host
-unless their configs give them other ports (`monitor_port`, `serial_port_a`,
-`serial_port_b`; the serial console window follows `serial_port_b`). On
+iris binds the monitor (`8888`) and the serial listeners (`8880` and `8881`, the
+L1 on `8882` where there is one) on loopback, so two emulators can't share a host
+unless their configs give them other ports (`monitor_port` and the `serial`
+devices' `tcp:` backends, which the Host ports settings edit; the serial console
+window follows `machine.console`). On
 startup iris-gui terminates a still-running previous instance (Unix; tracked
 with a pidfile) to reclaim those ports. A crashed instance needs no cleanup —
 the OS frees its ports.
@@ -423,8 +773,7 @@ These cases are treated as safe:
 - **CHD** (`*.chd`) — writes go to a `.diff.chd` sidecar; the base CHD is
   never modified.
 
-"Send IRIX halt" uses the machine's channel B port (`serial_port_b`, default
-`8881`) and writes `halt\n`. This requires a guest shell ready to accept it.
+"Send IRIX halt" uses the machine's console port and writes `halt\n`. This requires a guest shell ready to accept it.
 
 ### NVRAM persistence
 
@@ -440,6 +789,29 @@ CHD diffs are folded back into their base images when you quit ("Synchronizing
 disks…", with per-disk progress). Under the macOS App Sandbox the fold needs
 write access to the *folder* holding the CHD, which is why the App Store build
 asks for folder grants (`clanker/macos/chd-fold-needs-folder-grant-not-file-grant.md`).
+
+A compressed CHD is rebuilt in full every time the machine stops, so the wait
+depends on the codecs, not on how much the guest wrote. chdman's default for
+hard disks (lzma first) is the slowest: about 2.5 minutes for a 4 GB IRIX disk
+on an Apple M1. The Mac app points such disks out on the machine page and
+offers **Convert…** there and in the Devices menu (**Convert for Quicker
+Stops…**), with the machine stopped:
+
+- **zlib** (offered first) keeps the file about the same size. Each stop still
+  rebuilds the disk, but faster (about 100 s against 167 s for that disk), and
+  every version of chdman and MAME reads it.
+- **Uncompressed** never rebuilds: the CHD is written in place. The file grows
+  to the space the disk uses (2.9 GB for that 4.3 GB disk), up to its full size.
+
+The Mac app asks when such a disk is attached in Settings or New Machine,
+and again before the machine starts (Start Without Converting keeps it as it
+is; choosing a format converts it and then starts the machine). The machine
+page keeps pointing it out until it is converted or kept with **Keep As Is**. A kept disk is remembered (`convert_declined` in
+`gui.json`) and never suggested again; the Devices menu still converts it.
+
+The file keeps its name, so the machine's settings do not change. Pending
+changes in a `.diff.chd` are folded in, and a cancelled or failed conversion
+leaves the disk as it was.
 
 ### Stop timeout for a wedged machine
 
@@ -459,36 +831,69 @@ reclaims them at exit). The same bound is applied on **Quit**.
 
 ```
 iris/
-├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall; iris-hostgl excluded
+├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall, iris-checks, iris-prom, iris-gui/frontends/{appkit,uikit,gtk4,win32}; iris-hostgl and iris-audio excluded
 ├── src/               iris library + CLI
 └── iris-gui/
-    ├── Cargo.toml     depends on iris with gpujit; CHD/camera built into core
+    ├── Cargo.toml     the egui app; depends on iris with gpujit and on iris-gui-core
     ├── build.rs       APP_VERSION (from RELEASE_VERSION or the crate version)
     ├── assets/        icons, default NVRAM
-    └── src/
+    ├── locales/       Fluent text catalogs, shared by every front end
+    ├── scripts/check-boundaries.sh   layer rules (see below)
+    ├── core/          iris-gui-core: the model and controllers, no UI toolkit
+    │   └── src/
+    │       ├── controller/    Controller trait, Effect, widget ids, shortcuts, icons,
+    │       │                  and one controller per task: app, session, display,
+    │       │                  settings, preferences, new machine, disk browser,
+    │       │                  network, serial, bench, camera, debug
+    │       └── model/
+    │           ├── handle.rs          EmulatorHandle: worker thread, Cmd/Evt channels
+    │           ├── framebuffer.rs     CaptureRenderer + FrameSink (GfxDisplay → shell texture)
+    │           ├── job.rs             slow work with progress and cancel
+    │           ├── i18n.rs            the catalogs and the t! macro
+    │           ├── hardware.rs        profile families, SCSI naming, profile refit
+    │           ├── safe_stop.rs       Stop-safety evaluator
+    │           ├── settings.rs        GUI preferences, migration, NVRAM seeding and MAC helpers
+    │           ├── machines.rs        TOML folders, relative paths, discovery, and rename
+    │           ├── summary.rs         stopped-machine summary and missing-disk preflight
+    │           ├── ram.rs             RAM presets shared by menus and tabs
+    │           ├── netplan.rs         subnet math for the Networking tab
+    │           ├── netfix.rs          "check / fix guest networking" logic
+    │           ├── capture_access.rs  per-OS packet-capture permission (PCAP)
+    │           ├── macos_sandbox.rs   security-scoped bookmarks (App Store)
+    │           └── single_instance.rs previous-instance reclaim
+    ├── frontends/appkit/   iris-gui-appkit: the native macOS shell (binary iris-appkit)
+    │   └── scripts/bundle.sh   builds the AppKit "IRIS.app" and its DMG
+    ├── frontends/gtk4/     iris-gui-gtk: the native Linux shell, GTK 4 and
+    │                       libadwaita (binary iris-gtk)
+    ├── frontends/win32/    iris-gui-win32: the native Windows shell, Win32 and
+    │                       Direct2D (binary iris-win32)
+    └── src/           the egui shell
         ├── main.rs            App: control column, menus, modals, update loop
-        ├── handle.rs          EmulatorHandle: worker thread, Cmd/Evt channels
-        ├── framebuffer.rs     CaptureRenderer + FrameSink (GfxDisplay → egui texture)
         ├── input.rs           capture, egui → PS/2 keyboard+mouse pump
         ├── config_ui.rs       configuration tabs
+        ├── extra_ui.rs        less common settings, the complete-config editor
         ├── bench_ui.rs        Benchmark tab
         ├── scsi_menu.rs       SCSI menu (per-ID actions, disc pickers)
-        ├── safe_stop.rs       Stop-safety evaluator
-        ├── settings.rs        GUI preferences, migration, NVRAM seeding and MAC helpers
-        ├── machines.rs        TOML folders, relative paths, discovery, and rename
-        ├── ram.rs             RAM presets shared by menus and tabs
-        ├── netplan.rs         subnet math for the Networking tab
-        ├── netfix.rs          "check / fix guest networking" logic
-        ├── capture_access.rs  per-OS packet-capture permission (PCAP)
         ├── camera_test.rs     Test Camera preview
         ├── serial_console.rs  in-app ttyd1 console
         ├── filedialog.rs      where file dialogs open
-        ├── macos_sandbox.rs   security-scoped bookmarks (App Store)
-        ├── single_instance.rs previous-instance reclaim
+        ├── host.rs            host services (reveal in Finder)
         └── dialogs/
             ├── new_machine.rs Startup "New machine" dialog
             └── create_disk.rs Blank-HDD-image creator
 ```
+
+The front ends are moving onto shared controllers: `iris-gui-core` holds the
+model and one controller per task, and a shell (egui, and the native AppKit
+and GTK apps) only draws, turns input into controller actions and carries out the
+effects a controller asks for (file pickers, confirmations, the clipboard).
+Forms such as the machine settings, the new-machine dialog and the
+preferences are lists of fields the controller builds; a shell draws each
+field kind once and reports a control by its id.
+`iris-gui/scripts/check-boundaries.sh` fails when the core names a UI toolkit
+or a controller spawns a thread, and counts what the shells still reach past
+the controllers for. [docs/gui-architecture.md](docs/gui-architecture.md)
+explains the design and links to a page for each shell.
 
 ### Thread model
 
@@ -508,7 +913,7 @@ iris/
   iris's own `src/ui.rs` event loop is **not** used — iris-gui never
   calls `Ui::run`, so iris never opens its own window. The selected graphics
   board runs its display loop; iris-gui installs a custom `Renderer`
-  (`framebuffer.rs::CaptureRenderer`) through `Machine::get_display()`
+  (`model/framebuffer.rs::CaptureRenderer`) through `Machine::get_display()`
   and the `GfxDisplay` trait before the CPU starts, then uploads frames to an
   `egui::TextureHandle`.
 - Window operations (resize, fullscreen, surface creation) must run on the
@@ -554,10 +959,10 @@ a build feature — read `MachineConfig::machine.cpu`.
 ### Conventions
 
 - Every user-visible string is a Fluent message in `iris-gui/locales/<lang>/*.ftl`,
-  looked up with `t!("id")` (`src/i18n.rs`). Optional captions and tooltips go
+  looked up with `t!("id")` (`core/src/model/i18n.rs`). Optional captions and tooltips go
   through `subtitle()` and `.tip()`, which draw nothing when the catalog value
   is empty. `locales/README.md` covers the writing style and adding a language;
-  `cargo test -p iris-gui i18n` checks ids and arguments against the code.
+  `cargo test -p iris-gui-core i18n` checks ids and arguments against the code of every front end.
 - `Result<T, String>` for fallible APIs (matches in-tree iris style; no
   anyhow / thiserror).
 - `log` macros for diagnostics; the existing iris `devlog` module

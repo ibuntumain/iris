@@ -16,14 +16,12 @@
 //! `transmitq`.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
 use super::backend::PortBackend;
+use crate::net::wake::{host_io, HostPump};
 use super::{Cx, VirtioDevice, Waker};
 
 pub const DEVICE_ID: u32 = 3;
@@ -80,8 +78,7 @@ pub struct Console {
     /// Control messages for the guest, waiting for a control receive buffer.
     ctrl_out: VecDeque<Vec<u8>>,
     waker: Arc<Waker>,
-    stop: Arc<AtomicBool>,
-    pump: Option<JoinHandle<()>>,
+    pump: Option<HostPump>,
 }
 
 fn ctrl(id: u32, event: u16, value: u16) -> Vec<u8> {
@@ -114,58 +111,46 @@ impl Console {
                 host_open_sent: false,
             })
             .collect();
-        Self { ports, multiport: false, ctrl_out: VecDeque::new(), waker, stop: Arc::new(AtomicBool::new(false)), pump: None }
+        Self { ports, multiport: false, ctrl_out: VecDeque::new(), waker, pump: None }
     }
 
-    /// Start the thread that reads the ports' host ends and wakes the
-    /// service thread when input arrives. It polls every 5 ms while there is
-    /// traffic and backs off to 50 ms when idle: the backends are
-    /// non-blocking sockets with nothing to wait on.
+    /// Have the host-IO thread read the ports' host ends and wake the service
+    /// thread when input arrives or a client comes or goes.
     pub fn start_pump(&mut self) {
         if self.pump.is_some() {
             return;
         }
         let ios: Vec<_> = self.ports.iter().map(|p| p.io.clone()).collect();
         let waker = self.waker.clone();
-        let stop = self.stop.clone();
-        self.pump = Some(
-            std::thread::Builder::new()
-                .name("virtio-console".into())
-                .spawn(move || {
-                    let mut busy_until = Instant::now();
-                    let mut connected: Vec<bool> = ios.iter().map(|_| false).collect();
-                    while !stop.load(Ordering::Acquire) {
-                        let mut activity = false;
-                        for (i, io) in ios.iter().enumerate() {
-                            activity |= Self::pump_port(io);
-                            let c = io.backend.connected();
-                            if c != connected[i] {
-                                connected[i] = c;
-                                activity = true;
-                            }
-                        }
-                        if activity {
-                            busy_until = Instant::now() + Duration::from_secs(2);
-                            waker.wake();
-                        }
-                        let nap = if Instant::now() < busy_until { 5 } else { 50 };
-                        std::thread::sleep(Duration::from_millis(nap));
-                    }
-                })
-                .expect("spawn virtio-console pump"),
-        );
+        let mut connected = vec![false; ios.len()];
+        self.pump = Some(host_io().add(move || {
+            let mut activity = false;
+            for (io, was) in ios.iter().zip(&mut connected) {
+                activity |= Self::pump_port(io);
+                let now = io.backend.connected();
+                activity |= std::mem::replace(was, now) != now;
+            }
+            if activity {
+                waker.wake();
+            }
+            activity
+        }));
     }
 
     /// Move whatever the backend has into the staging queue. True if any.
+    /// This runs on the host-IO thread and in `poll`, so the lock is held across
+    /// the read and the append: chunks stay in order, and a backend that has
+    /// reported the end of its input has nothing left on the way to the queue.
     fn pump_port(io: &PortIo) -> bool {
         let mut got = false;
         let mut buf = [0u8; 4096];
-        while io.staged.lock().len() < STAGE_CAP {
+        let mut staged = io.staged.lock();
+        while staged.len() < STAGE_CAP {
             let n = io.backend.read(&mut buf);
             if n == 0 {
                 break;
             }
-            io.staged.lock().extend(buf[..n].iter().copied());
+            staged.extend(buf[..n].iter().copied());
             got = true;
         }
         got
@@ -248,15 +233,6 @@ impl Console {
     }
 }
 
-impl Drop for Console {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(h) = self.pump.take() {
-            let _ = h.join();
-        }
-    }
-}
-
 impl VirtioDevice for Console {
     fn device_id(&self) -> u32 {
         DEVICE_ID
@@ -299,6 +275,16 @@ impl VirtioDevice for Console {
         }
     }
 
+    fn save_state(&self) -> Vec<u64> {
+        self.ports.iter().map(|p| p.ready as u64 | (p.guest_open as u64) << 1 | (p.host_open_sent as u64) << 2).collect()
+    }
+
+    fn load_state(&mut self, words: &[u64]) {
+        for (p, w) in self.ports.iter_mut().zip(words) {
+            (p.ready, p.guest_open, p.host_open_sent) = (w & 1 != 0, w & 2 != 0, w & 4 != 0);
+        }
+    }
+
     fn activate(&mut self, features: u64) {
         self.multiport = features & F_MULTIPORT != 0;
         // A plain console has no control channel to say the guest opened it.
@@ -330,30 +316,36 @@ impl VirtioDevice for Console {
             let io = self.ports[p].io.clone();
             Self::pump_port(&io);
 
-            // Tell the guest when the host end appeared or went away.
-            if self.multiport && self.ports[p].ready {
-                let c = io.backend.connected();
-                if c != self.ports[p].host_open_sent {
-                    self.ports[p].host_open_sent = c;
-                    self.ctrl_out.push_back(ctrl(p as u32, EV_PORT_OPEN, c as u16));
-                }
+            // Tell the guest when the host end appeared: before its input, or
+            // the guest reads that input and then finds no host there.
+            let connected = io.backend.connected();
+            let report = self.multiport && self.ports[p].ready && connected != self.ports[p].host_open_sent;
+            if report && connected {
+                self.ports[p].host_open_sent = true;
+                self.ctrl_out.push_back(ctrl(p as u32, EV_PORT_OPEN, 1));
             }
 
             // Host input into the guest's receive buffers.
-            if !self.ports[p].guest_open {
-                continue;
+            if self.ports[p].guest_open {
+                let q = Self::rx_queue(p);
+                while !io.staged.lock().is_empty() {
+                    let Some(chain) = cx.queues[q].pop(cx.mem) else { break };
+                    let take = chain.writable_len();
+                    let data: Vec<u8> = {
+                        let mut s = io.staged.lock();
+                        let n = take.min(s.len());
+                        s.drain(..n).collect()
+                    };
+                    let written = chain.write_all(cx.mem, &data).unwrap_or(0);
+                    cx.used(q, chain.head, written as u32);
+                }
             }
-            let q = Self::rx_queue(p);
-            while !io.staged.lock().is_empty() {
-                let Some(chain) = cx.queues[q].pop(cx.mem) else { break };
-                let take = chain.writable_len();
-                let data: Vec<u8> = {
-                    let mut s = io.staged.lock();
-                    let n = take.min(s.len());
-                    s.drain(..n).collect()
-                };
-                let written = chain.write_all(cx.mem, &data).unwrap_or(0);
-                cx.used(q, chain.head, written as u32);
+
+            // Tell the guest when the host end went away, once the guest has
+            // everything it sent: a guest reads end of file on hearing this.
+            if report && !connected && io.staged.lock().is_empty() {
+                self.ports[p].host_open_sent = false;
+                self.ctrl_out.push_back(ctrl(p as u32, EV_PORT_OPEN, 0));
             }
         }
 
@@ -429,6 +421,26 @@ mod tests {
     use crate::dev::virtio::{
         GuestMemory, VecMemory, VirtioCore, F_VERSION_1, STATUS_ACKNOWLEDGE, STATUS_DRIVER, STATUS_DRIVER_OK, STATUS_FEATURES_OK,
     };
+
+    /// Host input is staged as the socket becomes readable. Nothing ticks for a port, so a
+    /// socket the host-IO thread was not watching would never be read.
+    #[test]
+    fn a_byte_typed_at_a_tcp_port_is_staged_at_once() {
+        use std::io::Write;
+        use std::time::Duration;
+        let (backend, port) = crate::dev::virtio::backend::tcp_port(0).unwrap();
+        let waker = Waker::new();
+        let mut console = Console::new(vec![PortConfig { name: None, console: true, backend }], waker.clone());
+        console.start_pump();
+        let mut client = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+        assert!(waker.wait(Duration::from_secs(10)), "the client's arrival");
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(70));
+            client.write_all(b"x").unwrap();
+            assert!(waker.wait(Duration::from_secs(10)), "the byte");
+            assert_eq!(console.ports[0].io.staged.lock().pop_front(), Some(b'x'));
+        }
+    }
 
     const RING: u16 = 8;
     /// Each queue gets 0x4000 bytes: descriptors, avail, used, then buffers.
@@ -610,6 +622,48 @@ mod tests {
         r.kick(5);
         assert_eq!(r.ports[1].take_tx(), b"reply");
         assert!(r.ports[0].take_tx().is_empty());
+    }
+
+    #[test]
+    fn host_going_away_waits_for_its_input() {
+        let mut r = Rig::new(&[(None, true), (Some("agent"), false)], F_MULTIPORT);
+        let c: Vec<u64> = (0..4).map(|_| r.give(2, None, 64)).collect();
+        r.kick(2);
+        r.give(3, Some(&ctrl(1, EV_PORT_READY, 1)), 0);
+        r.kick(3);
+        r.give(3, Some(&ctrl(1, EV_PORT_OPEN, 1)), 0);
+        r.kick(3);
+        assert_eq!(r.used(2).len(), 2, "the port's name and the host end");
+        assert_eq!(r.read(c[1], 8), ctrl(1, EV_PORT_OPEN, 1));
+
+        // The host sends and hangs up, with no receive buffer waiting.
+        r.ports[1].push_rx(b"last words");
+        r.ports[1].set_connected(false);
+        r.kick(4);
+        assert!(r.used(2).is_empty(), "the guest has none of the input");
+
+        let a = r.give(4, None, 4);
+        r.kick(4);
+        assert_eq!(r.used(4), vec![(0, 4)]);
+        assert!(r.used(2).is_empty(), "the guest has some of the input");
+
+        let b = r.give(4, None, 32);
+        r.kick(4);
+        assert_eq!(r.used(4), vec![(1, 6)]);
+        assert_eq!(r.read(a, 4), b"last");
+        assert_eq!(r.read(b, 6), b" words");
+        assert_eq!(r.used(2).len(), 1, "now the guest hears");
+        assert_eq!(r.read(c[2], 8), ctrl(1, EV_PORT_OPEN, 0));
+
+        // A host that comes back is reported before its input.
+        r.ports[1].set_connected(true);
+        r.ports[1].push_rx(b"hi");
+        let d = r.give(4, None, 32);
+        r.kick(4);
+        assert_eq!(r.used(2).len(), 1);
+        assert_eq!(r.read(c[3], 8), ctrl(1, EV_PORT_OPEN, 1));
+        assert_eq!(r.used(4), vec![(2, 2)]);
+        assert_eq!(r.read(d, 2), b"hi");
     }
 
     #[test]

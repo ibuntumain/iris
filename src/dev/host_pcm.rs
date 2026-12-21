@@ -1,0 +1,490 @@
+//! What a PCI audio card with a host-timed sample clock shares with the
+//! others: the host output (a stereo [`Sink`] with its recorder, and
+//! the multichannel [`PcmOut`] with its [`Downmix`]), and the clock that
+//! stands still while the machine is stopped. The host streams themselves
+//! are opened by [`crate::host_audio`].
+//!
+//! RAD1 was the first such card; a second one can use the same parts so the
+//! two do not drift apart.
+
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+use parking_lot::Mutex;
+
+use iris_audio::MAX_CHANNELS;
+
+use crate::clock::Clock;
+use crate::dev::audio_dump::AudioDump;
+use crate::host_audio::Output;
+use crate::hptimer::TimerManager;
+
+/// Words a host frame carries: the mixer takes two channels.
+pub const PCM_CHANNELS: usize = 2;
+/// Most of the card's clock held back for hold-ups, and the share of an
+/// interval won back per on-time completion (see [`CardClock::absorb_stall`]).
+const STALL_MAX_NS: i64 = 200_000_000;
+const STALL_REPAY_DIV: i64 = 32;
+
+/// Where decoded output goes: the host stream, the recorder
+/// (`IRIS_AUDIO_DUMP`) and for tests a plain buffer of the card's own frames.
+pub struct Sink {
+    pub host: Option<Output>,
+    pub dump: Option<Arc<AudioDump>>,
+    pub tap: Option<Arc<Mutex<Vec<i16>>>>,
+}
+
+impl Sink {
+    /// Play stereo frames the card produced at `rate` Hz. A muted output
+    /// still moves the stream; the host and the WAV get silence. Returns
+    /// whether the host stream took every frame, or `None` without one.
+    pub fn play(&mut self, pcm: &[i16], rate: u32, muted: bool) -> Option<bool> {
+        let silence;
+        let host_pcm = if muted {
+            silence = vec![0i16; pcm.len()];
+            &silence[..]
+        } else {
+            pcm
+        };
+        let took = self.host.as_mut().map(|out| {
+            if out.rate() != rate {
+                let _ = out.set_rate(rate);
+            }
+            out.write(host_pcm) == host_pcm.len() / PCM_CHANNELS
+        });
+        if let Some(d) = self.dump.as_ref() {
+            d.record(0, rate, host_pcm.as_chunks::<PCM_CHANNELS>().0.iter().map(|f| (f[0], f[1])));
+        }
+        if let Some(t) = self.tap.as_ref() {
+            t.lock().extend_from_slice(pcm);
+        }
+        took
+    }
+}
+
+// ---- multichannel output ----
+
+// Speaker positions, numbered in the order of the usual host layouts.
+const FL: u8 = 0;
+const FR: u8 = 1;
+const FC: u8 = 2;
+const LFE: u8 = 3;
+const BL: u8 = 4;
+const BR: u8 = 5;
+const SL: u8 = 6;
+const SR: u8 = 7;
+/// Gain of 1.0 and of -3 dB in Q15.
+const UNITY: i32 = 1 << 15;
+const MINUS_3DB: i32 = 23170;
+
+/// The speakers fed by the channels of a frame of `n` channels, in channel
+/// order: stereo, quad, 5.1 and 7.1, the usual host layouts.
+fn speakers(n: usize) -> &'static [u8] {
+    match n {
+        4 => &[FL, FR, BL, BR],
+        6 => &[FL, FR, FC, LFE, BL, BR],
+        8 => &[FL, FR, FC, LFE, BL, BR, SL, SR],
+        _ => &[FL, FR],
+    }
+}
+
+/// How a frame of `src` channels becomes a frame of `dst` channels: a
+/// speaker the destination has plays there, and one it lacks folds into the
+/// ones it has by the ITU-R BS.775 stereo matrix (centre and surrounds at
+/// -3 dB, the low-frequency channel dropped). A destination wider than the
+/// source leaves its extra speakers silent. Nothing is scaled down: a
+/// speaker plays its own channel at unity, so stereo carried in the first
+/// two of eight slots keeps its level, and a fold that exceeds full scale
+/// saturates.
+pub struct Downmix {
+    src: usize,
+    dst: usize,
+    /// (destination channel, source channel, Q15 gain).
+    terms: Vec<(u8, u8, i32)>,
+}
+
+impl Downmix {
+    pub fn new(src: usize, dst: usize) -> Self {
+        let (sr, dr) = (speakers(src), speakers(dst));
+        let has = |r: u8| dr.contains(&r);
+        let mut terms = Vec::new();
+        for (slot, &r) in sr.iter().enumerate() {
+            let to: Vec<(u8, i32)> = match r {
+                _ if has(r) => vec![(r, UNITY)],
+                FC => vec![(FL, MINUS_3DB), (FR, MINUS_3DB)],
+                BL => vec![(FL, MINUS_3DB)],
+                BR => vec![(FR, MINUS_3DB)],
+                SL if has(BL) => vec![(BL, UNITY)],
+                SR if has(BR) => vec![(BR, UNITY)],
+                SL => vec![(FL, MINUS_3DB)],
+                SR => vec![(FR, MINUS_3DB)],
+                _ => vec![],
+            };
+            for (role, gain) in to {
+                let d = dr.iter().position(|&x| x == role).unwrap_or(0);
+                terms.push((d as u8, slot as u8, gain));
+            }
+        }
+        Self { src, dst, terms }
+    }
+
+    /// Mix one source frame into one destination frame.
+    #[inline]
+    pub fn mix(&self, src: &[i16], dst: &mut [i16]) {
+        // Unscaled folds can sum past what 32 bits hold in Q15.
+        let mut acc = [1i64 << 14; MAX_CHANNELS];
+        for &(d, s, g) in &self.terms {
+            acc[d as usize] += i64::from(src[s as usize]) * i64::from(g);
+        }
+        for (o, a) in dst.iter_mut().zip(acc) {
+            *o = (a >> 15).clamp(i16::MIN as i64, i16::MAX as i64) as i16;
+        }
+    }
+}
+
+/// Where the ICE1724's output goes: the multichannel stream and the S/PDIF
+/// stream the card plays, mixed into one host stream.
+///
+/// The engines stage the frames they move here; [`PcmOut::flush`] mixes what
+/// both have made due, so the two streams, whose engines start at different
+/// moments, still sum sample for sample. The analog frames fold into the
+/// host's channel count ([`Downmix`]) and the S/PDIF pair adds to the front
+/// pair. Nothing allocates once the buffers have grown to a tick's worth.
+pub struct PcmOut {
+    pub host: Option<Output>,
+    /// `IRIS_AUDIO_DUMP`: the front pair of the mix, at the card's rate.
+    pub dump: Option<Arc<AudioDump>>,
+    /// For tests: the mixed frames at the card's rate, as the host stream
+    /// would get them, with `tap_channels` to a frame when there is no
+    /// host stream.
+    #[cfg(test)]
+    pub tap: Option<Arc<Mutex<Vec<i16>>>>,
+    #[cfg(test)]
+    pub tap_channels: usize,
+    analog: Vec<i16>,
+    analog_slots: usize,
+    spdif: Vec<i16>,
+    mix: Downmix,
+    mixed: Vec<i16>,
+}
+
+/// Most a stream may wait in staging for the other, in frames: the engines
+/// start a little apart, never a half second.
+const STAGE_MAX_FRAMES: usize = 1 << 14;
+
+impl PcmOut {
+    pub fn new(host: Option<Output>) -> Self {
+        Self {
+            host,
+            dump: None,
+            #[cfg(test)]
+            tap: None,
+            #[cfg(test)]
+            tap_channels: PCM_CHANNELS,
+            analog: Vec::new(),
+            analog_slots: 0,
+            spdif: Vec::new(),
+            mix: Downmix::new(2, 2),
+            mixed: Vec::new(),
+        }
+    }
+
+    /// Where the interleaved engine puts its samples, `slots` to a frame.
+    /// Frames staged at another width are dropped.
+    pub fn analog_stage(&mut self, slots: usize) -> &mut Vec<i16> {
+        if slots != self.analog_slots {
+            self.analog.clear();
+            self.analog_slots = slots;
+        }
+        &mut self.analog
+    }
+
+    /// Where the S/PDIF engine puts its left and right samples.
+    pub fn spdif_stage(&mut self) -> &mut Vec<i16> {
+        &mut self.spdif
+    }
+
+    /// Mix what is staged and play it at `rate` Hz. A stream whose engine is
+    /// not running contributes nothing and loses what it staged. Returns
+    /// the frames the host stream had no room for, or `None` without a host
+    /// stream.
+    pub fn flush(&mut self, rate: u32, analog_on: bool, spdif_on: bool) -> Option<u64> {
+        if !analog_on {
+            self.analog.clear();
+        }
+        if !spdif_on {
+            self.spdif.clear();
+        }
+        let slots = self.analog_slots.max(1);
+        let (a, s) = (self.analog.len() / slots, self.spdif.len() / 2);
+        let n = match (analog_on, spdif_on) {
+            (true, true) => a.min(s),
+            (true, false) => a,
+            (false, true) => s,
+            _ => 0,
+        };
+        #[cfg(test)]
+        let no_host_channels = self.tap_channels;
+        #[cfg(not(test))]
+        let no_host_channels = PCM_CHANNELS;
+        let chans = self.host.as_ref().map_or(no_host_channels, |out| out.channels());
+        let mut dropped = 0;
+        if n > 0 {
+            if self.mix.src != slots || self.mix.dst != chans {
+                self.mix = Downmix::new(slots, chans);
+            }
+            self.mixed.clear();
+            self.mixed.resize(n * chans, 0);
+            if analog_on {
+                for (f, o) in self.analog.chunks_exact(slots).zip(self.mixed.chunks_exact_mut(chans)) {
+                    self.mix.mix(f, o);
+                }
+            }
+            if spdif_on {
+                for (f, o) in self.spdif.as_chunks::<2>().0.iter().zip(self.mixed.chunks_exact_mut(chans)) {
+                    for (o, &v) in o.iter_mut().zip(f) {
+                        *o = o.saturating_add(v);
+                    }
+                }
+            }
+            if let Some(d) = self.dump.as_ref() {
+                // The front pair, as a stereo host stream gets it.
+                let front = |i: usize| {
+                    let (mut l, mut r) = (0i16, 0i16);
+                    if analog_on {
+                        let f = &self.analog[i * slots..][..slots];
+                        (l, r) = (f[0], f[slots.min(2) - 1]);
+                    }
+                    if spdif_on {
+                        l = l.saturating_add(self.spdif[2 * i]);
+                        r = r.saturating_add(self.spdif[2 * i + 1]);
+                    }
+                    (l, r)
+                };
+                d.record(0, rate, (0..n).map(front));
+            }
+            if analog_on {
+                self.analog.drain(..n * slots);
+            }
+            if spdif_on {
+                self.spdif.drain(..n * 2);
+            }
+            #[cfg(test)]
+            if let Some(t) = self.tap.as_ref() {
+                t.lock().extend_from_slice(&self.mixed);
+            }
+            if let Some(out) = self.host.as_mut() {
+                if out.rate() != rate {
+                    let _ = out.set_rate(rate);
+                }
+                // Frames the stream has no room for are dropped whole.
+                dropped = (n - out.write(&self.mixed)) as u64;
+            }
+        }
+        // Whatever one stream got ahead by stays for the other, but not
+        // without limit.
+        for (v, w) in [(&mut self.analog, slots), (&mut self.spdif, 2)] {
+            if v.len() > STAGE_MAX_FRAMES * w {
+                v.drain(..v.len() - STAGE_MAX_FRAMES * w);
+            }
+        }
+        self.host.is_some().then_some(dropped)
+    }
+}
+
+/// A card's sample clock: the machine clock less the time held back after a
+/// late timer. Lock order: `tick_pass`, then the state lock.
+pub struct CardClock {
+    clock: Clock,
+    /// Nanoseconds taken off the clock for timer hold-ups (see
+    /// [`CardClock::absorb_stall`]), and the latest time it has handed out.
+    pub stalled_ns: AtomicI64,
+    pub seen_ns: AtomicI64,
+    /// Held across each timer callback's work, so a stop can wait one out.
+    pub tick_pass: Mutex<()>,
+    /// Between `Device::start` and `Device::stop`: timers are armed only
+    /// then.
+    pub armed: AtomicBool,
+}
+
+impl CardClock {
+    pub fn new(clock: Clock) -> Self {
+        Self {
+            clock,
+            stalled_ns: AtomicI64::new(0),
+            seen_ns: AtomicI64::new(i64::MIN),
+            tick_pass: Mutex::new(()),
+            armed: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn clock(&self) -> &Clock {
+        &self.clock
+    }
+
+    pub fn now(&self) -> i64 {
+        let t = self.clock_ns();
+        self.seen_ns.fetch_max(t, Ordering::SeqCst);
+        t
+    }
+
+    pub fn clock_ns(&self) -> i64 {
+        self.clock().now() as i64 - self.stalled_ns.load(Ordering::SeqCst)
+    }
+
+    /// A restored card's clock has `stalled` held back, and nothing later
+    /// than `now` has been handed out; the machine restored the clock itself.
+    pub fn restore(&self, now: i64, stalled: i64) {
+        self.stalled_ns.store(stalled, Ordering::SeqCst);
+        self.seen_ns.store(now, Ordering::SeqCst);
+    }
+
+    /// The card's clock as a completion due at `due` sees it. One more than
+    /// `interval` late means the host held up the timer thread (and the
+    /// guest's clock interrupt with it); crediting that would replay the
+    /// time in one burst. So the clock goes back to `due`, at most
+    /// `STALL_MAX_NS` in all and never behind a time already handed out.
+    /// An on-time one wins back `interval / STALL_REPAY_DIV` of what is held
+    /// back. Emulator approximation; see the cards' module notes.
+    pub fn absorb_stall(&self, due: i64, interval: i64) -> i64 {
+        self.held_clock(due, interval, true)
+    }
+
+    /// The clock for reads that are not completions: held back like
+    /// [`Self::absorb_stall`] when the next completion is late, never wins time back.
+    pub fn look(&self, due: i64, interval: i64) -> i64 {
+        self.held_clock(due, interval, false)
+    }
+
+    fn held_clock(&self, due: i64, interval: i64, completes: bool) -> i64 {
+        let t = self.clock_ns();
+        let held = self.stalled_ns.load(Ordering::SeqCst);
+        let late = t - due;
+        if completes && late > interval {
+            crate::pf_instant!(crate::perfetto::events::RAD_LATE, late / 1000);
+        }
+        let shift = if late > interval {
+            let floor = self.seen_ns.load(Ordering::SeqCst);
+            -late.min(STALL_MAX_NS - held).min(t.saturating_sub(floor)).max(0)
+        } else if completes {
+            held.min(interval / STALL_REPAY_DIV)
+        } else {
+            0
+        };
+        self.stalled_ns.fetch_sub(shift, Ordering::SeqCst);
+        let t = t + shift;
+        self.seen_ns.fetch_max(t, Ordering::SeqCst);
+        t
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_time {
+    use super::*;
+
+    pub(crate) fn stepped() -> Arc<TimerManager> {
+        crate::test_board::Stepped::new().tm
+    }
+
+    pub(crate) trait Stepped {
+        fn test_clock(&self) -> Clock;
+        fn set_ns(&self, ns: i64) {
+            let c = self.test_clock();
+            c.step((ns - c.now() as i64).max(0) as u64);
+        }
+        fn add_ns(&self, ns: i64) {
+            self.test_clock().step(ns as u64);
+        }
+    }
+
+    impl Stepped for CardClock {
+        fn test_clock(&self) -> Clock {
+            self.clock().clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One frame through the matrix, as unit gains times `v` on `slot`.
+    fn mix_one(src: usize, dst: usize, slot: usize, v: i16) -> Vec<i16> {
+        let mut f = vec![0i16; src];
+        f[slot] = v;
+        let mut o = vec![0i16; dst];
+        Downmix::new(src, dst).mix(&f, &mut o);
+        o
+    }
+
+    #[test]
+    fn equal_layouts_pass_through_unchanged() {
+        for n in [2, 4, 6, 8] {
+            for slot in 0..n {
+                let o = mix_one(n, n, slot, -12345);
+                assert!(o.iter().enumerate().all(|(i, &v)| v == if i == slot { -12345 } else { 0 }), "{n} {slot} {o:?}");
+            }
+        }
+    }
+
+    /// IRIX plays stereo in the first two of eight slots and leaves the
+    /// rest silent; a stereo host plays it at the level it was written.
+    #[test]
+    fn stereo_in_eight_slots_reaches_a_stereo_host_at_unity() {
+        assert_eq!(mix_one(8, 2, 0, 12345), [12345, 0]);
+        assert_eq!(mix_one(8, 2, 1, -12345), [0, -12345]);
+    }
+
+    #[test]
+    fn five_one_folds_to_stereo_with_the_usual_matrix() {
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        let near = |a: i16, b: f64| (f64::from(a) - b).abs() <= 1.0;
+        // Centre feeds both sides at -3 dB.
+        let o = mix_one(6, 2, 2, 10000);
+        assert!(near(o[0], 10000.0 * k) && o[0] == o[1], "{o:?}");
+        // The low-frequency channel is dropped.
+        assert_eq!(mix_one(6, 2, 3, 10000), [0, 0]);
+        // Back left folds to the left only.
+        let o = mix_one(6, 2, 4, 10000);
+        assert!(near(o[0], 10000.0 * k) && o[1] == 0, "{o:?}");
+        // Front left plays at unity.
+        assert_eq!(mix_one(6, 2, 0, 10000), [10000, 0]);
+    }
+
+    #[test]
+    fn seven_one_folds_sides_into_the_back_of_a_five_one_host() {
+        // Each back speaker takes its side's channel as well as its own,
+        // both at unity; the front is untouched.
+        assert_eq!(mix_one(8, 6, 6, 8000), [0, 0, 0, 0, 8000, 0]);
+        assert_eq!(mix_one(8, 6, 7, 8000), [0, 0, 0, 0, 0, 8000]);
+        assert_eq!(mix_one(8, 6, 0, 8000), [8000, 0, 0, 0, 0, 0]);
+        // A quad host has no centre: it folds into the front pair.
+        let o = mix_one(8, 4, 2, 10000);
+        assert!(o[0] > 0 && o[0] == o[1] && o[2] == 0 && o[3] == 0, "{o:?}");
+    }
+
+    /// A fold past full scale saturates at the rail; it does not wrap.
+    #[test]
+    fn a_full_scale_fold_saturates() {
+        for (src, dst) in [(8, 2), (6, 2), (8, 4), (4, 2)] {
+            let mut o = vec![0i16; dst];
+            Downmix::new(src, dst).mix(&vec![i16::MAX; src], &mut o);
+            assert!(o.iter().all(|&v| v == i16::MAX), "{src}->{dst} {o:?}");
+            Downmix::new(src, dst).mix(&vec![i16::MIN; src], &mut o);
+            assert!(o.iter().all(|&v| v == i16::MIN), "{src}->{dst} {o:?}");
+        }
+    }
+
+    #[test]
+    fn spdif_on_top_of_the_analog_pair_saturates() {
+        let tap = Arc::new(Mutex::new(Vec::new()));
+        let mut out = PcmOut::new(None);
+        out.tap = Some(tap.clone());
+        out.analog_stage(2).extend([0x6000, -0x6000]);
+        out.spdif_stage().extend([0x6000, -0x6000]);
+        out.flush(48000, true, true);
+        // 0xc000 is wider than 16 bits: it clips, it does not wrap.
+        assert_eq!(*tap.lock(), [0x7fff, i16::MIN]);
+    }
+}

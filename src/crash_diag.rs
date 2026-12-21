@@ -43,11 +43,11 @@ pub fn install() {
     install_panic_hook();
     #[cfg(windows)]
     {
-        // Escape hatch: `IRIS_CRASH_DIAG=off` skips the Windows exception
+        // Escape hatch: `IRIS_CRASH_DIAG=0` (or `off`) skips the Windows exception
         // handlers (the panic hook always stays). Only needed if some
         // dependency ever turns out to use first-chance access violations as
         // control flow and spams the log.
-        if std::env::var("IRIS_CRASH_DIAG").as_deref() != Ok("off") {
+        if iris_env::CRASH_DIAG.on() {
             windows::install_exception_handlers();
         }
     }
@@ -103,6 +103,11 @@ fn install_panic_hook() {
             return;
         }
 
+        // A release build aborts on panic, skipping every Drop: give the
+        // shell its terminal back from the console's raw mode first, which
+        // also keeps the report below readable.
+        crate::console_edit::restore_terminal();
+
         let thread = std::thread::current();
         let bt = std::backtrace::Backtrace::force_capture();
         let report = format!(
@@ -123,6 +128,7 @@ fn install_panic_hook() {
         eprint!("{report}");
         use std::io::Write;
         let _ = std::io::stderr().flush();
+        crate::devlog::DEVLOG.try_sync();
 
         IN_HOOK.store(false, Ordering::SeqCst);
         default_hook(info);

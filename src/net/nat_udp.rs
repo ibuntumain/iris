@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use super::engine::NatEngine;
 use super::packet::{MacAddr, Udp};
 use super::services::{BOOTP_SERVER_PORT, DNS_PORT};
+use super::wake::Watched;
 use crate::devlog::LogModule;
 
 const UDP_IDLE: Duration = Duration::from_secs(60);
@@ -31,7 +32,7 @@ pub(super) fn allow_large_datagrams(sock: &UdpSocket) {
 pub(super) type UdpKey = (u32, u16);
 
 pub(super) struct NatUdpEntry {
-    pub(super) sock: UdpSocket,
+    pub(super) sock: Watched<UdpSocket>,
     client_mac: MacAddr,
     /// Real peer address → the address the guest sent to.
     aliases: HashMap<SocketAddrV4, SocketAddrV4>,
@@ -70,8 +71,8 @@ impl NatEngine {
             _ => {
                 // A read request that is not ours: say where it goes, since
                 // "no TFTP trace" otherwise looks the same as "no request".
-                if dport == super::services::TFTP_PORT && payload.starts_with(&[0, 1]) && super::tftp::trace_enabled() {
-                    eprintln!("iris: tftp: guest {}:{} -> {}:{} read request {}",
+                if dport == super::services::TFTP_PORT && payload.starts_with(&[0, 1]) {
+                    dlog!(LogModule::Net, "tftp: guest {}:{} -> {}:{} read request {}",
                               src_ip, sport, dst_ip, dport,
                               if to_gw { "relayed to the host's port 69: tftp_dir is not set" }
                               else { "relayed to that address: it is not the gateway" });
@@ -95,6 +96,10 @@ impl NatEngine {
             let _ = sock.set_nonblocking(true);
             allow_large_datagrams(&sock);
             dlog_dev!(LogModule::Net, "NAT UDP new flow guest {}:{} via host {:?}", src_ip, sport, sock.local_addr());
+            let Ok(sock) = Watched::new(sock, &self.tx_wake, true, false) else {
+                dlog_dev!(LogModule::Net, "NAT UDP: cannot watch the host socket for guest :{}", sport);
+                return;
+            };
             self.udp_nat.insert(key, NatUdpEntry { sock, client_mac, aliases: HashMap::new(),
                                                    last_dst: visible, last_use: Instant::now() });
         }

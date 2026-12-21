@@ -2,8 +2,33 @@
 
 Disk images, overlays, snapshots, the CI control interface, and scratch-volume
 workflows. The full configuration inventory is in [FEATURES.md](FEATURES.md);
-[HELP.md](HELP.md) covers image preparation and [debug.md](debug.md) the monitor commands. The sections
-below retain the detailed material previously in README.md.
+[HELP.md](HELP.md) covers image preparation and [debug.md](debug.md) the monitor commands.
+
+## Disk images
+
+### CD-ROM images over HTTP
+
+A CD-ROM (`path`, `discs`, `--cdrom4`, `--cdrom4-extra`, the monitor's
+`scsi add`) can be an `http://` or `https://` URL instead of a
+file, as with QEMU's `-drive file=http://...`. The media is read-only and is
+fetched with HTTP `Range` requests in 512 KiB pieces, with the last 16 MiB
+kept in memory, so the image is never downloaded whole. The server must honour
+ranges (answer `206` with `Content-Range`); the attach fails with a clear
+message if it does not. Redirects are followed and HTTPS certificates are
+checked against the bundled Mozilla roots. A failed request is retried twice.
+Hard disks cannot be served this way, and CHD files must be local.
+
+```toml
+[[devices]]
+type = "cdrom"
+at   = "scsi0/t4"
+path = "https://example.org/irix-6.5.30-overlays-1.iso"
+discs = ["https://example.org/irix-6.5.30-overlays-2.iso"]
+```
+
+The client is the default Cargo feature `http-media`. A build without it
+(`--no-default-features` without adding it back) refuses such a URL when the
+disc is opened.
 
 ### CHD image support
 
@@ -15,21 +40,20 @@ The CHD backend (`libchdman-rs` >= 0.288.8) and the MAME CHD core it vendors
 are BSD-3-Clause licensed, so IRIS stays fully BSD-3-Clause (see
 `LICENSE-libchdman-rs.txt`).
 
-See [HELP.md](HELP.md) for the full rundown: serial ports, monitor console,
-NVRAM/MAC address setup, disk image prep, and more.
-
-**Windows 11:** full build/launch guide in [wsl/README.md](wsl/README.md).
-
 
 ## Disk write cache
 
-Each hard disk has a `write_cache` setting in its `[scsi.N]` table. It is the
+Each hard disk has a `write_cache` setting in its `hdd` device. It is the
 WCE bit of the SCSI caching page: whether the disk may tell the guest a write
-is done before the write is on the host's disk. `--no-write-cache` sets it to
-`false` for every disk.
+is done before the write is on the host's disk. An `nvme` device (as the
+volatile write cache feature) and a Fibre Channel loop disk (an `hdd` at
+`CARD/loopN`) take the same key. `--no-write-cache` sets it to `false` for every
+`hdd` and `nvme` device.
 
 ```toml
-[scsi.1]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t1"
 path = "irix.img"
 write_cache = false   # default true
 ```
@@ -105,7 +129,9 @@ image, so the extra cost falls on a fresh `.diff.chd` filling up.
   `ScsiDevice::with_write_cache` applies it; a bare `ScsiDevice` has no cache.
   `perform_write` in `src/scsi.rs` calls `flush_data` before GOOD for a
   WRITE(10) with FUA and, when WCE is 0, for every write. SYNCHRONIZE CACHE
-  (10) and (16) call `flush` on the whole disk and ignore the range and IMMED.
+  (10) and (16) call `flush_data` on the whole disk and ignore the range and
+  IMMED. They skip the housekeeping `flush` adds, which an overlay's record
+  needs only at a clean stop.
 
 What a `BlockNode` promises (the `block_node.rs` module docs say the same):
 
@@ -157,42 +183,89 @@ overlay that a newer iris left that way with a newer iris first.
 
 Enable in `iris.toml`:
 ```toml
-[scsi.1]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t1"
 path = "scsi1.raw"
-cdrom = false
 overlay = true
 ```
 
-Writes go to `scsi1.raw.overlay`. Monitor commands:
+Writes go to `scsi1.raw.overlay`. One emulator can use an overlay at a time: a
+second is refused at start-up, with `... is in use by another iris`, because two
+writers ruin the filesystem in it. The lock is on `scsi1.raw.overlay.lock`, an
+empty file that stays behind and can be ignored; the lock itself goes with the
+process, however it ends. A `--ci` run keeps its own overlay in the temporary
+directory (`$TMPDIR`, else `/tmp`), so any number can run beside an interactive
+iris.
+
+Monitor commands:
 - `cow status` - show dirty sector count
 - `cow commit [id]` - merge overlay into base image (permanent)
 - `cow reset [id]` - discard all overlay writes
 
-CHD images get the same protection automatically: writes go
-to a `.diff.chd` sidecar. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or
-the GUI's "Commit changes to disk") folds the diff back into the base.
+A compressed CHD gets the same protection automatically: writes go to a
+`.diff.chd` sidecar. `iris-ci chd-sync` (or `iris-ci quit --sync-chd`, or the
+GUI's "Commit changes to disk") folds the diff back into the base. An
+uncompressed CHD is written in place unless `overlay = true`, which puts its
+writes in a diff too; that diff is kept apart until `cow commit`, and the
+folds above leave it alone.
+
+While a fold runs, the guest must be stopped and each disk being folded
+answers as a drive with its tray empty. When the fold ends every disk is
+attached again, whether or not it was folded. A disk that was folded is
+reopened on its new base when the guest next uses it, and a compressed base
+gets its empty diff then, not before. One whose fold failed or was
+cancelled is reopened on its base and diff as they were, so a guest
+resumed afterwards still has its disks and its writes.
 
 
 ## Snapshots and rollback
 
-Graphics coverage is incomplete: GR2 saves register/microcode/display tables
-but omits VRAM and full drawing-engine state; IMPACT board state is not saved
-yet. A snapshot of either board cannot reproduce its complete graphics state.
-See [TODO.md](clanker/TODO.md) for remaining device and restore work.
+Graphics snapshots include Newport framebuffers, complete XZ/Extreme GR2
+command and drawing state, IMPACT, and VPro V6/V8/V10/V12. See
+[TODO.md](clanker/TODO.md) for remaining device and restore work.
 
 Capture RAM, supported device state, and the COW overlay into
 `saves/<name>/`, and restore it later. CPU, MC, IOC, HPC3, REX3, RTC, EEPROM,
-SCSI controller, and the Seeq Ethernet chip all round-trip. Current schema
-version is 3: postcard-encoded binary device state plus content-addressable
+SCSI controller, and the Seeq Ethernet chip all round-trip. The current schema
+version is 10: postcard-encoded binary device state plus content-addressable
 chunked RAM under `saves/.cas/`. A second snapshot taken from the same parent
 adds **zero bytes** to disk for any RAM region that didn't change — same
 storage model as Docker layers. A snapshot records which CPU it was taken on
 (R4400/R5000/R10000) and refuses to restore onto a different CPU model.
 
-The O2 and the Octane save in this format too. An Octane snapshot covers one
-processor and no graphics board: with two processors or an IMPACT or VPro board
-fitted, a save or load is refused with the reason. Neither board's state is
-saved.
+Snapshots work on the Indy, Indigo2 (IP22 and IP28), O2, Octane, Origin 200,
+Fuel, Tezro, Origin 2000 and Origin 3200 with one or two nodes, and an Onyx2
+or Onyx 3000 without an InfiniteReality pipe, and so does `iris-ci rollback`.
+An Onyx2 or Onyx 3000 with an InfiniteReality pipe refuses a save or load with
+the reason: the pipe has no saved state yet. The O2 and the Octane save in this format too.
+An Octane snapshot covers one or two processors and may include IMPACT or VPro
+V6/V8/V10/V12 graphics; it loads only into an Octane with the same number of
+processors. With virtio-serial, a save or load is refused with the reason.
+An Origin 200, Origin 2000 or Onyx2 snapshot covers one or two processors a
+node the same way, with each node's memory, Hub and node flash, the module
+controller and its store, the Timekeeper and the I/O devices (on the
+desksides also the Crossbow, the BaseIO flash and the Onyx2's MediaIO);
+loading it rewrites the configured `flash`, `controller_store` and NVRAM files
+with what it holds.
+A Fuel, Tezro, Origin 3200 or Onyx 3000 snapshot covers each node's processors
+(up to four on a Tezro), memory, Bedrock, 16 MB node flash and L1, and
+the clock/NVRAM chip and the I/O devices: the IOC3 or IOC4, the Ethernet, the
+SCSI or Fibre Channel controller, USB, the XBridge or PIC, and a VPro board.
+Loading it rewrites the configured `flash` and NVRAM files. A save is refused
+for a moment while the PROM holds a processor waiting for its partner during
+power-on, and while a USB frame is being processed; try again.
+
+A save is refused while a processor runs from its cache, as a PROM does early
+in power-on before it has started memory: a snapshot does not carry cache
+contents. Save again once the PROM has reached its menu or loaded the OS.
+
+Schema 10 stores XZ and Extreme as exact named `state`, `vram` and `zbuf`
+parts. The state includes partial HQ2/GL commands, RE3 continuation, FIN2
+waits and unread GEDMA output. Disk restore, CI rollback and live debugger
+checkpoints validate and restore the same parts; XZ/Extreme and board-presence
+mismatches are errors. Runtime threads, traces, JIT code and telemetry are
+rebuilt or reset rather than serialized.
 
 From the interactive monitor (`telnet 127.0.0.1 8888`):
 ```
@@ -237,11 +310,10 @@ directly. The default is the Unix socket `iris.sock` in the temporary
 directory (`$TMPDIR`, else `/tmp`); on Windows it is TCP `127.0.0.1:19851`.
 `iris` and `iris-ci` (and `tools/iris-test`) find each other through the
 default only when they run with the same `TMPDIR`; otherwise give both the
-path, `--ci-socket` to iris and `--socket` or `$IRIS_SOCKET` to iris-ci.
+path, `--ci-socket` to iris and `--socket` or `$IRIS_CI_SOCKET` to iris-ci.
 `--ci` hides the host window unless you add `--ci-display`, while keeping
-offscreen graphics alive for screenshots. Explicit `--headless`
-disables Newport graphics. Use `--serial-log FILE` to keep a transcript of the
-IRIX console.
+offscreen graphics alive for screenshots. Use `--serial-log FILE` to keep a
+transcript of the IRIX console.
 
 ```
 cargo run --release --features lightning -- --ci
@@ -257,7 +329,7 @@ debugging the wrapper itself.
 
 # In another terminal: drive it
 ./target/release/iris-ci status --wait-ready 60   # guest state + monitor readiness
-./target/release/iris-ci boot          # PROM menu → IRIS console login (one cmd)
+./target/release/iris-ci boot          # PROM menu (if shown) → login prompt (one cmd)
 ./target/release/iris-ci login         # send root + dismiss vt100 prompt + wait #
 ./target/release/iris-ci run 'ls /'    # send shell command, get stdout + exit code
 ./target/release/iris-ci save base/multiuser
@@ -266,7 +338,7 @@ debugging the wrapper itself.
 ./target/release/iris-ci diff base mutated   # per-device + chunk + cow-sector deltas
 ./target/release/iris-ci tree
 ./target/release/iris-ci script tests/scenario.iris   # batch-run a sequence of cmds
-./target/release/iris-ci cdrom-load 4 disc2.iso       # swap a CD at runtime
+./target/release/iris-ci cdrom-load scsi0/t4 disc2.iso # swap a CD at runtime
 ./target/release/iris-ci rtc-save                     # persist NVRAM
 ./target/release/iris-ci quit --sync-chd              # fold CHD diffs, then exit
 ```
@@ -308,9 +380,10 @@ SGI Volume Header on first run, and exposes it inside IRIX as
 
 Enable in `iris.toml`:
 ```toml
-[scsi.2]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t2"
 path    = "scratch.raw"
-cdrom   = false
 overlay = false
 scratch = true
 size_mb = 64
@@ -331,5 +404,3 @@ Manual/raw paths (if you want to drive `dd` yourself):
 - Reads MUST use `bs=512` (or any 512-multiple); `bs=64` returns "I/O error".
 - Writes must be padded to `bs`; add `conv=sync` for short inputs.
 - Inside IRIX: `dd if=/dev/rdsk/dks0d2s0 bs=512 | tar xf -`
-
-

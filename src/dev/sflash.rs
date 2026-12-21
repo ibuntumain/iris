@@ -4,7 +4,7 @@
 //! The Octane's boot flash: a 16-bit, big-endian part with the Intel/Sharp
 //! command set, for [`Bridge::attach_flash`], at physical 0x1fc0_0000.
 //!
-//! The fitted chip is not identified. This is a compatibility part chosen to
+//! The chip used is not identified. This is a compatibility part chosen to
 //! satisfy the stock PROM: a 1 MiB array of sixteen 64 KiB erase blocks, manufacturer
 //! `0x00b0` (Sharp) and device `0x66a8` as 16-bit identifier words, and the
 //! command subset the stock PROM drives (identify, read status, clear status,
@@ -30,8 +30,7 @@
 //! [`Bridge::attach_flash`]: crate::dev::bridge::Bridge::attach_flash
 
 use std::cell::Cell;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -39,6 +38,10 @@ use parking_lot::Mutex;
 
 use crate::snapshot::{field_u8, StateTable};
 use crate::traits::{BusDevice, BusRead16, Saveable, BUS_ERR, BUS_OK};
+
+pub(crate) mod storage;
+pub(crate) mod amd;
+use self::storage::FlashBacking;
 
 /// The Octane's part: 1 MiB.
 pub const FLASH_SIZE: usize = 1 << 20;
@@ -78,7 +81,7 @@ struct State {
     data: Vec<u8>,
     mode: Mode,
     status: u8,
-    file: Option<File>,
+    backing: Option<FlashBacking>,
 }
 
 pub struct CfiFlash {
@@ -86,6 +89,9 @@ pub struct CfiFlash {
     /// jitv2's code-generation counter for the whole part, bumped by every
     /// write cycle: a command changes what a read returns.
     gen: AtomicU64,
+    /// JIT v2: the part's identity in a page key.
+    #[cfg(feature = "jitv2")]
+    code_bank: crate::traits::CodeBank,
 }
 
 /// The name this part had when it was only a PROM store.
@@ -111,10 +117,14 @@ impl CfiFlash {
     /// holding `image` from offset 0 and erased (0xff) above it.
     pub fn new(image: &[u8], size: usize) -> Self {
         assert!(size.is_power_of_two() && size >= BLOCK_SIZE, "flash size must be a power of two of at least one block");
-        assert!(image.len() <= size, "image must fit the part");
+        assert!(image.len() <= size, "image must be within the part's size");
         let mut data = vec![0xff; size];
         data[..image.len()].copy_from_slice(image);
-        Self { st: Mutex::new(State { data, mode: Mode::Array, status: SR_READY, file: None }), gen: AtomicU64::new(0) }
+        Self { st: Mutex::new(State { data, mode: Mode::Array, status: SR_READY, backing: None }),
+            gen: AtomicU64::new(0),
+            #[cfg(feature = "jitv2")]
+            code_bank: crate::traits::CodeBank::new(),
+        }
     }
 
     /// A reset: back to read-array mode with the status clear. The array
@@ -132,23 +142,10 @@ impl CfiFlash {
     /// untouched, since it is probably some other file.
     pub fn with_file(image: &[u8], size: usize, path: impl AsRef<Path>) -> io::Result<Self> {
         let flash = Self::new(image, size);
-        let path = path.as_ref();
-        let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-        {
-            let mut st = flash.st.lock();
-            let len = file.metadata()?.len();
-            if len == size as u64 {
-                file.read_exact(&mut st.data)?;
-            } else if len == 0 {
-                file.write_all(&st.data)?;
-            } else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("flash file {} is {len} bytes, expected {size} (or empty); not overwriting it", path.display()),
-                ));
-            }
-            st.file = Some(file);
-        }
+        let mut st = flash.st.lock();
+        let backing = FlashBacking::open(path, &mut st.data)?;
+        st.backing = Some(backing);
+        drop(st);
         Ok(flash)
     }
 
@@ -157,8 +154,7 @@ impl CfiFlash {
     }
 
     pub fn register_locks(self: &Arc<Self>) {
-        let me = self.clone();
-        crate::locks::register_lock_fn("sflash::state", move || me.st.is_locked());
+        crate::locks::register_mutex_fn("sflash::state", self, |f| f.st.is_locked());
     }
 
     /// A copy of the array.
@@ -168,10 +164,9 @@ impl CfiFlash {
 }
 
 impl State {
-    fn sync(&self, off: usize, len: usize) {
-        if let Some(mut f) = self.file.as_ref() {
-            // `&File` seeks and writes without needing `&mut self`.
-            let res = f.seek(SeekFrom::Start(off as u64)).and_then(|_| f.write_all(&self.data[off..off + len]));
+    fn sync(&mut self, off: usize, len: usize) {
+        if let Some(backing) = self.backing.as_mut() {
+            let res = backing.write_range(off, &self.data[off..off + len]);
             if let Err(e) = res {
                 // The guest sees a completed cycle; the file is only the backing store.
                 log::warn!("flash: backing file write at {off:#x} failed: {e}");
@@ -261,6 +256,11 @@ impl BusDevice for CfiFlash {
     #[cfg(feature = "jitv2")]
     fn gen_ptr(&self, _addr: u64) -> *const AtomicU64 {
         &self.gen
+    }
+
+    #[cfg(feature = "jitv2")]
+    fn code_page(&self, addr: u64) -> Option<crate::traits::CodePage> {
+        (addr < self.st.lock().data.len() as u64).then(|| self.code_bank.page(addr, &self.gen))
     }
 }
 

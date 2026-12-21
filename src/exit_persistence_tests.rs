@@ -20,7 +20,7 @@
 //! | 4  | CHD with the copy-on-write flag                   |
 //! | 5  | scratch volume                                    |
 //!
-//! The process is not really ended: `IRIS_NO_EXIT_ON_POWEROFF` turns the final
+//! The process is not really ended: `IRIS_EXIT_ON_POWEROFF` off turns the final
 //! `process::exit` into a return, after the flush has run. A real exit then
 //! drops nothing, which a test cannot copy by leaking the machine (a leaked
 //! machine keeps its device tables, and a test process has 64), so the test
@@ -40,8 +40,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Mutex, MutexGuard};
 
-use crate::config::{CpuModel, MachineConfig, MachineProfile, ScsiDeviceConfig};
+use crate::config::{MachineConfig, MachineProfile, ScsiDeviceConfig};
 use crate::scsi::{scsi_cmd, ScsiBus, ScsiDataLength, ScsiRequest};
+use crate::test_temp::TempPath;
 use crate::workstation::{self, Workstation};
 
 const BLOCK: usize = 512;
@@ -77,8 +78,8 @@ static SERIAL: Mutex<()> = Mutex::new(());
 
 /// Hold this for the whole test.
 fn serial() -> MutexGuard<'static, ()> {
-    // The environment variable is the same for every test.
-    std::env::set_var("IRIS_NO_EXIT_ON_POWEROFF", "1");
+    // The switch is the same for every test.
+    iris_env::EXIT_ON_POWEROFF.set(false);
     SERIAL.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -96,6 +97,13 @@ fn ci_overlays() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// An overlay's lock file is held for as long as the machine lives, and
+/// holds no disk contents: Windows refuses to read a locked file, and the
+/// restore must not remove it from under the machine.
+fn is_overlay_lock(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e == "lock")
+}
+
 /// Every file the disks live in, as it was when taken.
 struct Snapshot(Vec<(PathBuf, Vec<u8>)>);
 
@@ -103,7 +111,7 @@ impl Snapshot {
     fn take(dir: &Dir) -> Snapshot {
         let mut files = Vec::new();
         for e in std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.path()).chain(ci_overlays()) {
-            if e.is_file() {
+            if e.is_file() && !is_overlay_lock(&e) {
                 files.push((e.clone(), std::fs::read(&e).unwrap()));
             }
         }
@@ -113,7 +121,7 @@ impl Snapshot {
     /// Put the files back as they were, and remove any made since.
     fn restore(self, dir: &Dir) {
         for e in std::fs::read_dir(&dir.0).unwrap().flatten().map(|e| e.path()).chain(ci_overlays()) {
-            if e.is_file() {
+            if e.is_file() && !is_overlay_lock(&e) {
                 std::fs::remove_file(e).unwrap();
             }
         }
@@ -124,17 +132,15 @@ impl Snapshot {
 }
 
 /// A scratch directory under the container's temp dir, removed when dropped.
-struct Dir(PathBuf);
+/// The name is kept short: the CI socket inside it must be within a UNIX socket path.
+struct Dir(TempPath);
 
 impl Dir {
     fn new(tag: &str) -> Dir {
-        let p = std::env::temp_dir().join(format!("iris-persist-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&p);
-        std::fs::create_dir_all(&p).unwrap();
         for f in ci_overlays() {
             let _ = std::fs::remove_file(f);
         }
-        Dir(p)
+        Dir(TempPath::dir(&format!("ps-{tag}")))
     }
     fn file(&self, name: &str) -> PathBuf {
         self.0.join(name)
@@ -143,7 +149,6 @@ impl Dir {
 
 impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
         for f in ci_overlays() {
             let _ = std::fs::remove_file(f);
         }
@@ -200,23 +205,26 @@ enum Machine {
     Indigo2Ip28,
     O2,
     Octane,
+    Tezro,
 }
 
 fn config(machine: Machine, dir: &Dir, ci: bool) -> MachineConfig {
-    let mut cfg = crate::bench_runner::bench_config([32, 0, 0, 0], CpuModel::default());
+    let mut cfg = crate::bench_runner::bench_config([32, 0, 0, 0], &crate::cpu::parts::R4400_150);
     cfg.machine.profile = match machine {
         Machine::Indy => MachineProfile::IndyIp24,
         Machine::Indigo2 => MachineProfile::Indigo2Ip22,
         Machine::Indigo2Ip28 => MachineProfile::Indigo2Ip28,
         Machine::O2 => MachineProfile::O2Ip32,
         Machine::Octane => MachineProfile::OctaneIp30,
+        Machine::Tezro => MachineProfile::TezroIp53,
     };
-    cfg.machine.cpu = match machine {
-        Machine::Indy | Machine::Indigo2 => CpuModel::R4400,
-        Machine::O2 => CpuModel::R5000,
-        Machine::Indigo2Ip28 | Machine::Octane => CpuModel::R10000,
-    };
-    // The O2 and the Octane have no embedded PROM; an empty one builds.
+    cfg.machine.cpu = Some(match machine {
+        Machine::Indy | Machine::Indigo2 => "r4400",
+        Machine::O2 => "r5000",
+        Machine::Indigo2Ip28 | Machine::Octane => "r10000",
+        Machine::Tezro => "r16000",
+    }.into());
+    // An empty PROM file keeps these tests off the embedded image.
     match machine {
         Machine::O2 => {
             std::fs::write(dir.file("prom"), vec![0u8; 512 * 1024]).unwrap();
@@ -225,7 +233,19 @@ fn config(machine: Machine, dir: &Dir, ci: bool) -> MachineConfig {
         Machine::Octane => {
             std::fs::write(dir.file("prom"), vec![0u8; 1024 * 1024]).unwrap();
             cfg.prom = dir.file("prom").display().to_string();
-            cfg.graphics.board = Some(crate::config::GraphicsBoard::None);
+            cfg.set_graphics(None);
+        }
+        Machine::Tezro => {
+            std::fs::write(dir.file("prom"), vec![0u8; 1024 * 1024]).unwrap();
+            cfg.prom = dir.file("prom").display().to_string();
+            cfg.set_graphics(None);
+            // One 1 GiB bank, and the boot flash with the other files.
+            cfg.banks = crate::config::banks_from4([1024, 0, 0, 0]);
+            cfg.banks_set = true;
+            cfg.tezro.flash = Some(dir.file("flash").display().to_string());
+            // The IOC4 ports the CI console does not take listen on TCP: any
+            // free port, as for the monitor.
+            crate::dev::serial_host::tests::free_ports(&mut cfg);
         }
         _ => {}
     }
@@ -240,10 +260,10 @@ fn config(machine: Machine, dir: &Dir, ci: bool) -> MachineConfig {
     // monitor takes any free port.
     cfg.ci = ci;
     cfg.monitor_port = Some(0);
-    cfg.scsi.clear();
+    cfg.devices.clear();
     for (id, kind) in DISKS {
         let path = dir.file(&image_name(kind)).display().to_string();
-        cfg.scsi.insert(
+        cfg.set_disk(
             id,
             ScsiDeviceConfig {
                 path,
@@ -285,6 +305,9 @@ fn with_buses<R>(m: &mut dyn Workstation, f: impl FnOnce(&[&ScsiBus]) -> R) -> R
     if let Some(m) = any.downcast_mut::<crate::ip30_machine::OctaneMachine>() {
         let buses: Vec<&ScsiBus> = m.scsi.iter().map(|c| c.bus()).collect();
         return f(&buses);
+    }
+    if let Some(m) = any.downcast_mut::<crate::sn::Machine<crate::dev::bedrock::Bedrock, crate::dev::bedrock_flash::Flash>>() {
+        return m.with_disks(f);
     }
     panic!("unknown machine type");
 }
@@ -410,7 +433,7 @@ fn wait_for_exit_request(before: usize) {
 /// The guest's own power-off, down the device path each machine has.
 fn guest_power_off(m: &mut dyn Workstation) {
     use crate::dev::ioc3::reg;
-    use crate::pci::PciBusDevice;
+    use crate::pci::PciFunction;
     use crate::traits::BusDevice;
     let any = m.as_any_mut();
     if let Some(m) = any.downcast_mut::<crate::machine::Machine>() {
@@ -428,14 +451,34 @@ fn guest_power_off(m: &mut dyn Workstation) {
         w8(reg::BYTEBUS_DEV2, 0x10);
         w8(reg::BYTEBUS_DEV1, 0x4a);
         w8(reg::BYTEBUS_DEV2, 0x08);
+    } else if let Some(m) = any.downcast_mut::<crate::sn::Machine<crate::dev::bedrock::Bedrock, crate::dev::bedrock_flash::Flash>>() {
+        // The L1 console, which the CI connection drives: Ctrl-T escapes to
+        // the L1's prompt for one command, and a console power down takes a
+        // second `pwr d` to confirm. The L1 then reports the shutdown that
+        // IRIX's power-down request also ends in.
+        m.inject_serial_console(b"\x14pwr d\r\x14pwr d\r");
     } else {
         panic!("unknown machine type");
     }
 }
 
-fn ci_send(path: &Path, line: &str) -> String {
+/// Where the CI server listens: a Unix socket in `dir`, or on Windows, which
+/// has no Unix sockets in std, a free localhost port.
+fn ci_socket(dir: &Dir) -> String {
+    if cfg!(unix) {
+        dir.file("ci.sock").display().to_string()
+    } else {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        format!("127.0.0.1:{port}")
+    }
+}
+
+fn ci_send(path: &str, line: &str) -> String {
     use std::io::{BufRead, Write};
+    #[cfg(unix)]
     let mut s = std::os::unix::net::UnixStream::connect(path).unwrap();
+    #[cfg(not(unix))]
+    let mut s = std::net::TcpStream::connect(path).unwrap();
     s.write_all(line.as_bytes()).unwrap();
     s.write_all(b"\n").unwrap();
     let mut reply = String::new();
@@ -456,8 +499,8 @@ fn end_session(mut m: Box<dyn Workstation>, exit: Exit, dir: &Dir) {
             Snapshot::take(dir)
         }
         Exit::CiQuit => {
-            let sock = dir.file("ci.sock");
-            let _server = crate::ci::start_server(&mut *m, sock.to_str().unwrap()).unwrap();
+            let sock = ci_socket(dir);
+            let _server = crate::ci::start_server(&mut *m, &sock).unwrap();
             let reply = ci_send(&sock, r#"{"cmd":"quit"}"#);
             assert!(reply.contains("\"ok\":true"), "quit refused: {reply}");
             // The reply promises the disks are already safe, before the
@@ -481,6 +524,7 @@ fn end_session(mut m: Box<dyn Workstation>, exit: Exit, dir: &Dir) {
             relay.join().unwrap();
             Snapshot::take(dir)
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         Exit::Signal => {
             workstation::exit_on_signal(m.machine_slot());
             // SAFETY: raise(3) sends the signal to this process.
@@ -488,6 +532,8 @@ fn end_session(mut m: Box<dyn Workstation>, exit: Exit, dir: &Dir) {
             wait_for_exit_request(before);
             Snapshot::take(dir)
         }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        Exit::Signal => unreachable!("no exit signals on this platform"),
         Exit::MainReturn => {
             let _ = workstation::stop_and_flush(&mut *m, "exit");
             Snapshot::take(dir)
@@ -547,12 +593,60 @@ macro_rules! machines {
     )*};
 }
 
+/// The front-end's read hook sees each disk as the guest left it, diffs and
+/// overlays included, from any byte offset, and knows its size.
+fn read_hook(machine: Machine) {
+    let _serial = serial();
+    let tag = format!("{machine:?}-read-hook");
+    on_big_stack(move || {
+        let dir = Dir::new(&tag);
+        make_images(&dir);
+        let mut m = build(config(machine, &dir, true));
+        let mut expect = Expect::new();
+        expect.write_wave(&mut *m, 1);
+        for (i, (id, kind)) in DISKS.iter().enumerate() {
+            // The CHDs are bigger than the part the waves write.
+            let size = match kind {
+                Kind::ChdDiff | Kind::ChdCow => 256 * 1024,
+                _ => BLOCKS * BLOCK,
+            };
+            assert_eq!(m.disk_size(0, *id), Some(size as u64), "{machine:?} id {id} ({kind:?})");
+            for (at, len) in [(0, BLOCKS * BLOCK), (3, 1000), (BLOCK - 1, 2 * BLOCK + 2)] {
+                let mut got = vec![0u8; len];
+                m.read_disk(0, *id, at as u64, &mut got).unwrap();
+                assert!(got == expect.0[i][at..at + len], "{machine:?} id {id} ({kind:?}): {len} bytes at {at}");
+            }
+        }
+        assert!(m.read_disk(0, 9, 0, &mut [0u8; 4]).is_err(), "nothing at id 9");
+        assert!(m.read_disk(7, 1, 0, &mut [0u8; 4]).is_err(), "no bus 7");
+        end_session(m, Exit::Drop, &dir);
+    });
+}
+
+macro_rules! read_hooks {
+    ($($name:ident: $machine:expr;)*) => {$(
+        #[test]
+        fn $name() {
+            read_hook($machine)
+        }
+    )*};
+}
+
+read_hooks! {
+    indy_read_hook: Machine::Indy;
+    indigo2_read_hook: Machine::Indigo2;
+    o2_read_hook: Machine::O2;
+    octane_read_hook: Machine::Octane;
+    tezro_read_hook: Machine::Tezro;
+}
+
 machines! {
     indy_power_off_then_drop: Machine::Indy;
     indigo2_power_off_then_drop: Machine::Indigo2;
     indigo2_ip28_power_off_then_drop: Machine::Indigo2Ip28;
     o2_power_off_then_drop: Machine::O2;
     octane_power_off_then_drop: Machine::Octane;
+    tezro_power_off_then_drop: Machine::Tezro;
 }
 
 // The other ways out are the same code on every machine; the Indy runs them.
@@ -569,6 +663,7 @@ fn console_quit() {
 
 /// Ctrl-C or `kill` at the terminal. The handler stays installed for the rest
 /// of the test process; nextest gives each test its own.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[test]
 fn signal() {
     round_trip(Machine::Indy, &[Exit::Signal], false, true)
@@ -579,6 +674,28 @@ fn signal() {
 #[test]
 fn plain_main_return_then_drop() {
     round_trip(Machine::Indy, &[Exit::MainReturn, Exit::Drop], false, false)
+}
+
+/// A built machine's monitor answers `devices` and `config show` from the config the machine was built with.
+#[test]
+fn a_built_machines_monitor_answers_devices_and_config_show() {
+    use std::io::{Read, Write};
+    let _serial = serial();
+    on_big_stack(|| {
+        let dir = Dir::new("monitor-devices");
+        make_images(&dir);
+        let m = build(config(Machine::Indy, &dir, false));
+        let monitor = m.monitor().clone();
+        monitor.clone().start_server("127.0.0.1:0".to_string());
+        let addr = (0..500).find_map(|_| monitor.bound_addr().or_else(|| { std::thread::sleep(std::time::Duration::from_millis(10)); None })).expect("bound");
+        let mut s = std::net::TcpStream::connect(addr).unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+        s.write_all(b"devices\nconfig show\nquit\n").unwrap();
+        let mut out = String::new();
+        s.read_to_string(&mut out).unwrap();
+        monitor.shutdown();
+        assert!(out.contains("c0 (scsi0)") && out.contains("built-in") && out.contains("SCC channel B (console)") && out.contains("profile = \"indy_ip24\""), "{out}");
+    });
 }
 
 /// A `--ci` run boots its disks from the images, not from an overlay an
@@ -603,6 +720,31 @@ fn a_ci_run_ignores_an_earlier_runs_overlay() {
     });
 }
 
+/// A `--ci-socket` path that names a file other than a socket is refused
+/// and the file kept, and a socket another iris answers on is not taken
+/// over.
+#[cfg(unix)]
+#[test]
+fn a_ci_socket_path_only_replaces_a_dead_socket() {
+    let _serial = serial();
+    on_big_stack(|| {
+        let dir = Dir::new("ci-sock-file");
+        make_images(&dir);
+        let mut m = build(config(Machine::Indy, &dir, true));
+        let sock = ci_socket(&dir);
+        std::fs::write(&sock, b"keep").unwrap();
+        assert!(crate::ci::start_server(&mut *m, &sock).is_err(), "a plain file is not replaced");
+        assert_eq!(std::fs::read(&sock).unwrap(), b"keep");
+        std::fs::remove_file(&sock).unwrap();
+        let live = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        assert!(crate::ci::start_server(&mut *m, &sock).is_err(), "a live socket is not taken over");
+        drop(live);
+        let server = crate::ci::start_server(&mut *m, &sock).expect("a dead socket is replaced");
+        drop(server);
+        drop(m);
+    });
+}
+
 /// A guest reboot first changes what the exit has to cover.
 #[test]
 fn reset_then_power_off() {
@@ -624,10 +766,10 @@ impl Workstation for Probe {
     fn cpu_is_running(&self) -> bool { self.0.cpu_is_running() }
     fn machine_slot(&mut self) -> workstation::MachineSlot { self.0.machine_slot() }
     fn register_system_controller(&mut self) { self.0.register_system_controller() }
-    fn monitor_addr(&self) -> Option<std::net::SocketAddr> { self.0.monitor_addr() }
+    fn monitor(&self) -> &std::sync::Arc<crate::monitor::Monitor> { self.0.monitor() }
     fn lifecycle(&self) -> crate::machine_state::GuestState { self.0.lifecycle() }
     fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) { self.0.set_lifecycle(state) }
-    fn get_display(&self) -> Option<std::sync::Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.get_display() }
+    fn display(&self, n: usize) -> Option<std::sync::Arc<dyn crate::gfx_display::GfxDisplay>> { self.0.display(n) }
     fn get_ps2(&self) -> std::sync::Arc<crate::dev::ps2::Ps2Controller> { self.0.get_ps2() }
     fn register_monitor_device(&self, device: std::sync::Arc<dyn crate::traits::Device>) { self.0.register_monitor_device(device) }
     fn get_timer_manager(&self) -> std::sync::Arc<crate::hptimer::TimerManager> { self.0.get_timer_manager() }
@@ -678,32 +820,6 @@ fn o2_stop_flushes_its_disks() {
     });
 }
 
-/// The O2 has a second way to switch off, for a machine nothing is
-/// listening to: its service loop flushes the buses and exits itself.
-#[test]
-fn o2_service_loop_power_off_without_a_controller() {
-    let _serial = serial();
-    on_big_stack(|| {
-        let dir = Dir::new("o2-fallback");
-        make_images(&dir);
-        let cfg = config(Machine::O2, &dir, true);
-        let mut m = build(cfg.clone());
-        // No register_system_controller.
-        m.start();
-        let mut expect = Expect::new();
-        expect.write_wave(&mut *m, 1);
-        let before = workstation::EXIT_REQUESTS.load(Ordering::SeqCst);
-        guest_power_off(&mut *m);
-        wait_for_exit_request(before);
-        let at_exit = Snapshot::take(&dir);
-        drop(m);
-        at_exit.restore(&dir);
-
-        let mut next = build(cfg);
-        expect.check(&mut *next, "next boot after the O2 service loop's own power-off");
-    });
-}
-
 // ---- guard: no way out of the process skips the flush -------------------
 
 /// Every `std::process::exit` in the library goes through
@@ -716,18 +832,23 @@ fn no_process_exit_bypasses_the_flush() {
     // File (under src/) -> exits allowed in it, and why.
     let allowed: &[(&str, usize, &str)] = &[
         ("workstation.rs", 1, "exit_process itself"),
-        // Machine::new's two startup failures, before a guest has run.
-        ("machine.rs", 2, "bad SCSI configuration at start-up"),
+        // Machine::new's two startup failures, before a guest has run. An IMPACT
+        // raster backend that will not start is returned as an error instead.
+        ("machine.rs", 2, "bad SCSI configuration: disks or DaynaPorts that will not attach"),
         // The bare-metal test device ends the run with the guest's exit code.
         ("dev/testdev.rs", 1, "bare-metal test device, a harness only"),
         // Command-line and configuration front ends: nothing is running yet.
-        ("config.rs", 9, "command-line and configuration errors, the --validate result and --machine"),
+        ("config.rs", 17, "command-line and configuration errors, the --validate result, --machine, --device, --list-slots, --env, --config-dump and leaving --tui"),
         ("iris_ci_main.rs", 1, "the iris-ci client"),
         ("crash_diag.rs", 1, "fatal-signal handler: the process is already dying"),
     ];
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found: Vec<(String, usize)> = Vec::new();
-    fn walk(dir: &Path, root: &Path, found: &mut Vec<(String, usize)>) {
+    // The crates split out of this one hold device and machine code too; their
+    // files are listed by their path from the workspace root.
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = ["iris-base", "iris-mem", "iris-cpu", "iris-display", "iris-gr2", "iris-kona", "iris-crime", "iris-mgras", "iris-odyssey", "iris-ng1"];
+    let mut found: Vec<(PathBuf, usize)> = Vec::new();
+    fn walk(dir: &Path, root: &Path, found: &mut Vec<(PathBuf, usize)>) {
         for e in std::fs::read_dir(dir).unwrap() {
             let p = e.unwrap().path();
             if p.is_dir() {
@@ -737,7 +858,7 @@ fn no_process_exit_bypasses_the_flush() {
                 }
             } else if p.extension().is_some_and(|x| x == "rs") {
                 let text = std::fs::read_to_string(&p).unwrap();
-                let rel = p.strip_prefix(root).unwrap().display().to_string();
+                let rel = p.strip_prefix(root).unwrap().to_path_buf();
                 if rel.ends_with("exit_persistence_tests.rs") {
                     continue;
                 }
@@ -753,6 +874,12 @@ fn no_process_exit_bypasses_the_flush() {
         }
     }
     walk(&root, &root, &mut found);
+    for c in crates {
+        let mut theirs = Vec::new();
+        let src = manifest.join(c).join("src");
+        walk(&src, &src, &mut theirs);
+        found.extend(theirs.into_iter().map(|(rel, n)| (Path::new(c).join("src").join(rel), n)));
+    }
     // main: its exits before the machine starts are configuration errors. The
     // two after it (the CI and VNC servers failing to come up) leave a machine
     // that has not run a guest.
@@ -762,21 +889,22 @@ fn no_process_exit_bypasses_the_flush() {
     let after_start = started.lines().filter(|l| !l.trim_start().starts_with("//") && l.contains("process::exit(")).count();
     assert_eq!(after_start, 2, "main.rs exits after the machine starts; each must flush through exit_process");
     for (file, n) in &found {
-        if file == "main.rs" {
+        if file == Path::new("main.rs") {
             continue;
         }
-        let ok = allowed.iter().any(|(f, max, _)| f == file && n <= max);
+        let ok = allowed.iter().any(|(f, max, _)| Path::new(f) == file && n <= max);
         assert!(
             ok,
-            "{file} calls std::process::exit {n} time(s). Machine and device code must end the process through \
+            "{} calls std::process::exit {n} time(s). Machine and device code must end the process through \
              workstation::exit_process so the disks are flushed first; if this one cannot touch a disk, add it to \
-             this test's list with the reason."
+             this test's list with the reason.",
+            file.display()
         );
     }
     // A listed file that no longer exits should leave the list, so the list
     // does not grow stale slack another exit could hide in.
     for (f, max, why) in allowed {
-        let n = found.iter().find(|(file, _)| file == f).map_or(0, |(_, n)| *n);
+        let n = found.iter().find(|(file, _)| file == Path::new(f)).map_or(0, |(_, n)| *n);
         assert_eq!(n, *max, "{f} ({why}) now has {n} exits, the list says {max}");
     }
 }

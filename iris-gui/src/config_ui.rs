@@ -1,8 +1,11 @@
 use egui::{Color32, ComboBox, DragValue, Grid, RichText, ScrollArea, TextEdit, Ui};
 use iris::build_features;
+use iris::dev::serial_dev::{SerialDeviceConfig, SerialKind};
+use iris::devices::{ConfiguredDevice, DeviceModel};
+use iris::cpu::parts::Part;
 use std::path::Path;
 use iris::config::{AudioHost, CacheModel,
-    format_unix_utc, CpuModel, ForwardBind, ForwardProto, GraphicsBoard, KeyboardLayout,
+    format_unix_utc, ForwardBind, ForwardProto, GraphicsBoard, KeyboardLayout,
     MachineConfig, MachineProfile, NetMode, NfsConfig, PortForwardConfig, RtcOffset,
     ScsiDeviceConfig, ScsiKind, VinoSource, VinoStandard, VALID_BANK_SIZES,
 };
@@ -10,6 +13,7 @@ use iris::net::nfsudp::NfsVersion;
 use iris::dev::ng1::vc2_timings::NewportResolution;
 
 use crate::i18n::{subtitle, ResponseExt};
+use iris_gui_core::model::hardware::ethernet;
 use crate::ram::{ram_summary, ram_presets};
 
 /// Memory-tab context: whether the VM is running and what banks were last started with.
@@ -19,7 +23,7 @@ pub struct MemoryUiContext {
     pub started_banks: Option<[u32; iris::config::MAX_BANKS]>,
     /// The CPU the running guest actually booted on, so a pending change is
     /// shown as pending rather than as fact. `None` when nothing is running.
-    pub started_cpu: Option<CpuModel>,
+    pub started_cpu: Option<&'static Part>,
 }
 
 /// A host network interface candidate for the PCAP backend selector. This is a
@@ -97,6 +101,7 @@ pub enum Tab {
     Debug,
     Ci,
     Bench,
+    Advanced,
 }
 
 impl Tab {
@@ -108,14 +113,12 @@ impl Tab {
     pub fn visible() -> Vec<Tab> {
         let mut tabs = vec![
             Tab::General, Tab::Disks, Tab::Network, Tab::Memory,
-            Tab::Display, Tab::VideoIn, Tab::Performance,
+            Tab::Display, Tab::VideoIn, Tab::Performance, Tab::Advanced,
         ];
         if !build_features::LIGHTNING {
             tabs.push(Tab::Debug);
         }
-        if !cfg!(feature = "appstore") {
-            tabs.push(Tab::Ci);
-        }
+        tabs.push(Tab::Ci);
         // The benchmark runs entirely inside this process — the guest image is
         // linked in and the emulated machine is one this app builds itself — so
         // unlike the CI tab it works in a sandbox and ships to everyone. Its
@@ -136,6 +139,7 @@ impl Tab {
             Tab::Debug   => t!("config-tab-debug"),
             Tab::Ci      => t!("config-tab-ci"),
             Tab::Bench   => t!("config-tab-bench"),
+            Tab::Advanced => t!("config-tab-advanced"),
         }
     }
 }
@@ -151,7 +155,7 @@ pub enum ConfigAction {
     /// profile's built-in PROM loader in `iris::dev::prom::Prom`).
     RequestEmbeddedProm,
     /// User clicked "Test Camera" on the Video-In tab; the app should open the
-    /// host camera and show a live preview (using the current `[vino]` standard
+    /// host camera and show a live preview (using the current camera standard
     /// and camera index).
     TestCamera,
     /// User clicked "Refresh" on the Network tab's PCAP selector; the app should
@@ -187,7 +191,6 @@ pub fn show_tab(
     tab: Tab,
     cfg: &mut MachineConfig,
     host: &[crate::netplan::HostIface],
-    disk_folders: &[String],
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
     mem_ctx: MemoryUiContext,
     bench: &mut crate::bench_ui::BenchState,
@@ -196,7 +199,7 @@ pub fn show_tab(
         Tab::General => TabOutcome { action: show_general(ui, cfg, mem_ctx), ..Default::default() },
         Tab::Disks   => { let (e, a) = show_disks(ui, cfg); TabOutcome { action: a, disks_changed: e.changed, disk_picked: e.picked, ..Default::default() } }
         Tab::Network => {
-            let net = show_network(ui, cfg, host, disk_folders, pcap_ifaces, mem_ctx.running);
+            let net = show_network(ui, cfg, host, pcap_ifaces, mem_ctx.running);
             TabOutcome { action: net.action.clone(), net, ..Default::default() }
         }
         Tab::Memory  => { show_memory(ui, cfg, mem_ctx); TabOutcome::default() }
@@ -206,6 +209,7 @@ pub fn show_tab(
         Tab::Debug   => TabOutcome { action: show_debug(ui, cfg), ..Default::default() },
         Tab::Ci      => TabOutcome { action: show_ci(ui, cfg), ..Default::default() },
         Tab::Bench   => { crate::bench_ui::show(ui, bench, mem_ctx.running); TabOutcome::default() }
+        Tab::Advanced => { crate::extra_ui::show(ui, cfg, mem_ctx.running); TabOutcome::default() }
     }).inner
 }
 
@@ -214,37 +218,19 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     ui.heading(t!("config-tab-general"));
     ui.label(t!("config-platform", platform = cfg.machine.profile.label()));
     let profile_before = cfg.machine.profile;
-    ComboBox::from_id_salt("machine_profile")
-        .selected_text(cfg.machine.profile.label())
-        .show_ui(ui, |ui| {
-            for p in MachineProfile::ALL {
-                ui.selectable_value(&mut cfg.machine.profile, p, p.label());
-            }
-        });
+    ui.add_enabled_ui(!mem_ctx.running, |ui| {
+        ComboBox::from_id_salt("machine_profile")
+            .selected_text(cfg.machine.profile.label())
+            .show_ui(ui, |ui| {
+                for p in MachineProfile::ALL {
+                    ui.selectable_value(&mut cfg.machine.profile, p, p.label());
+                }
+            });
+    });
     let octane = cfg.machine.profile == MachineProfile::OctaneIp30;
     let o2 = cfg.machine.profile == MachineProfile::O2Ip32;
-    if cfg.machine.profile == MachineProfile::OctaneIp30 && profile_before != MachineProfile::OctaneIp30 {
-        octane_defaults(cfg);
-    }
-    if o2 && profile_before != MachineProfile::O2Ip32 {
-        o2_defaults(cfg);
-    }
-    // A board the new machine does not take would fail `validate()` at
-    // Start: GR2 Extreme moving to Indy keeps the closest board (XZ); any
-    // other falls back to the machine's default.
-    let board = cfg.graphics_board();
-    if !board.supports(cfg.machine.profile) {
-        cfg.graphics.board = (board == GraphicsBoard::Extreme && !octane).then_some(GraphicsBoard::Xz);
-    }
-    // Only IP28 can express 256/512 MB banks, and the Octane's start at 64 MB.
-    // Clamp them when switching to IP22/IP24 so the new profile passes
-    // `validate()` at Start. (An O2's banks are re-fitted in `o2_defaults`,
-    // which knows the kit rules; a bare clamp would leave a layout `validate()`
-    // rejects for other reasons — a gap, or a bank that is not a kit size.)
-    if !matches!(cfg.machine.profile, MachineProfile::Indigo2Ip28 | MachineProfile::OctaneIp30 | MachineProfile::O2Ip32) {
-        for bank in &mut cfg.banks {
-            if *bank > 128 { *bank = 128; }
-        }
+    if cfg.machine.profile != profile_before {
+        crate::extra_ui::switch_profile(cfg, profile_before);
     }
     subtitle(ui, t!("config-platform-subtitle"));
     subtitle(ui, t!("config-viewport-subtitle"));
@@ -265,15 +251,6 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
             .small(),
         );
     }
-    // The O2 has no embedded PROM — it boots from an IP32 image, the same way
-    // the Octane does. Say so up front rather than letting the user discover
-    // it as a Start failure.
-    if o2 {
-        ui.label(
-            RichText::new(t!("config-o2-prom-warning"))
-                .color(Color32::from_rgb(220, 170, 90)),
-        );
-    }
     ui.heading(t!("config-processor"));
     Grid::new("cpu_grid").num_columns(2).striped(true).show(ui, |ui| {
         ui.label(t!("config-cpu"));
@@ -281,30 +258,32 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
         // CPU models are compiled in and `Machine::new` picks between them at
         // construction, so the choice belongs to the machine's config the same
         // way its RAM does.
-        // Only the CPUs this machine can be built with: the Octane has one,
-        // the 195 MHz R10000, and an O2 refuses an R4400.
+        // Resolve the available processor modules from the core's profile table.
         ui.add_enabled_ui(!mem_ctx.running, |ui| {
+            let mut cpu = cfg.cpu();
             ComboBox::from_id_salt("cpu_model")
-                .selected_text(cfg.machine.cpu.label())
+                .selected_text(cpu.label())
                 .show_ui(ui, |ui| {
                     for &c in cfg.machine.profile.cpus() {
-                        ui.selectable_value(&mut cfg.machine.cpu, c, c.label());
+                        ui.selectable_value(&mut cpu, c, c.label());
                     }
                 });
+            if cpu != cfg.cpu() { cfg.set_cpu(cpu); }
         });
         ui.end_row();
 
         // `[machine] cache`. The R10000 only has the shadow model, so the
         // choice is fixed there.
         ui.label(t!("config-cache-model"));
-        let r10k = cfg.machine.cpu == CpuModel::R10000;
+        let cpu = cfg.cpu();
+        let r10k = cpu.is_r10000_family();
         ui.add_enabled_ui(!mem_ctx.running && !r10k, |ui| {
-            let shown = if r10k { t!("config-cache-shadow-only") } else { cache_model_label(cfg.machine.cache, cfg.machine.cpu) };
+            let shown = if r10k { t!("config-cache-shadow-only") } else { cache_model_label(cfg.machine.cache, cpu) };
             ComboBox::from_id_salt("cache_model")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for m in [CacheModel::Auto, CacheModel::Full, CacheModel::Shadow] {
-                        ui.selectable_value(&mut cfg.machine.cache, m, cache_model_label(m, cfg.machine.cpu));
+                        ui.selectable_value(&mut cfg.machine.cache, m, cache_model_label(m, cpu));
                     }
                 })
                 .response
@@ -314,16 +293,8 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
 
         ui.label(t!("config-clock"));
         ui.horizontal(|ui| {
-            // CP0 Count: half the CPU clock on the R10000 machines (the Octane's
-            // is 195 MHz) and on the O2 (90 MHz); a third of it on the Indy and
-            // the Indigo2 (33 MHz).
-            let auto_default = if cfg.machine.profile.ip28() || octane {
-                97.5
-            } else if o2 {
-                90.0
-            } else {
-                33.0
-            };
+            // CP0 Count: half the chip's clock.
+            let auto_default = cfg.cpu().count_hz() as f64 / 1e6;
             let mut mhz = cfg.clock.fixed_mhz.unwrap_or(auto_default);
             let changed = ui.add(DragValue::new(&mut mhz).range(0.1..=1000.0).suffix(" MHz")).changed();
             if changed { cfg.clock.fixed_mhz = Some(mhz); }
@@ -343,15 +314,15 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
                 .color(Color32::from_rgb(220, 170, 90)),
         );
         if let Some(started) = mem_ctx.started_cpu {
-            if started != cfg.machine.cpu {
-                ui.label(t!("config-pending", running = started.label(), pending = cfg.machine.cpu.label()));
+            if started != cfg.cpu() {
+                ui.label(t!("config-pending", running = started.label(), pending = cfg.cpu().label()));
             }
         }
     } else {
         subtitle(ui, t!("config-cpu-applies-subtitle"));
     }
     subtitle(ui, t!("config-cpu-subtitle"));
-    if cfg.machine.cpu == CpuModel::R10000 {
+    if cfg.cpu().is_r10000_family() {
         subtitle(ui, t!("config-r10000-subtitle"));
     }
     // jitv2's compile pool and its persistent code cache live on the Performance
@@ -363,14 +334,14 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     } else {
         show_board_picker(ui, cfg, mem_ctx.running);
     }
-    if !octane && cfg.graphics_board() == GraphicsBoard::Newport {
-        ui.horizontal(|ui| {
-            ui.label(t!("config-newport-heads"));
-            ui.add(egui::DragValue::new(&mut cfg.graphics.heads).range(1..=2).speed(0.1));
-            if cfg.graphics.heads == 2 {
-                subtitle(ui, t!("config-newport-dual-subtitle"));
-            }
-        });
+    if cfg.machine.profile.second_newport_beside(cfg.graphics_board()) {
+        let mut dual = cfg.dual_head();
+        if ui.checkbox(&mut dual, t!("config-newport-heads")).changed() {
+            cfg.set_dual_head(dual);
+        }
+        if dual {
+            subtitle(ui, t!("config-newport-dual-subtitle"));
+        }
     }
     if !octane {
         show_resolution_picker(ui, cfg, false);
@@ -381,30 +352,25 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
         path_row(ui, "prom", &mut cfg.prom, Pick::OpenFile, &prom_filters());
         ui.end_row();
 
-        // Leaving the PROM path empty boots the built-in PROM. Expose that as
-        // an explicit button so reverting from a (possibly missing) custom PROM
-        // is discoverable instead of "delete the text by hand". Disabled when
-        // already empty, so the confirm prompt only ever appears when a custom
-        // PROM is selected.
-        // Neither the Octane nor the O2 has a built-in PROM: the Octane needs
-        // the IP30 flash image and the O2 an IP32 one, so there is nothing to
-        // fall back to and the button would only strand the user.
-        if !octane && !o2 {
-            ui.label("");
-            ui.horizontal(|ui| {
-                let custom = !cfg.prom.is_empty();
-                if ui.add_enabled(custom, egui::Button::new(t!("config-prom-builtin")))
-                    .tip(t!("config-prom-builtin-tip"))
-                    .clicked()
-                {
-                    action = ConfigAction::RequestEmbeddedProm;
-                }
-                if !custom {
-                    ui.label(RichText::new(t!("config-prom-builtin-active")).weak());
-                }
-            });
-            ui.end_row();
-        }
+        // `(embedded)` boots the built-in PROM. Expose that as an explicit
+        // button so reverting from a (possibly missing) custom PROM is
+        // discoverable instead of "type the keyword by hand". Disabled when
+        // the built-in PROM already runs, so the confirm prompt only ever
+        // appears when a custom PROM is selected.
+        ui.label("");
+        ui.horizontal(|ui| {
+            let custom = !crate::extra_ui::builtin_prom(cfg);
+            if ui.add_enabled(custom, egui::Button::new(t!("config-prom-builtin")))
+                .tip(t!("config-prom-builtin-tip"))
+                .clicked()
+            {
+                action = ConfigAction::RequestEmbeddedProm;
+            }
+            if !custom {
+                ui.label(RichText::new(t!("config-prom-builtin-active")).weak());
+            }
+        });
+        ui.end_row();
 
         ui.label(t!("config-nvram"));
         path_row(ui, "nvram", &mut cfg.nvram, Pick::SaveFile, &nvram_filters());
@@ -417,9 +383,9 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
             path_row(ui, "octane_flash", &mut flash, Pick::SaveFile, &nvram_filters());
             cfg.octane.flash = if flash.is_empty() { None } else { Some(flash) };
             ui.end_row();
-        } else if !o2 {
-            // The O2's NVRAM is its own PROM flash, already covered by `nvram`
-            // above; it has no separate motherboard EEPROM.
+        } else if crate::extra_ui::has_nveeprom(cfg.machine.profile) {
+            // Only the Indigo2 has a motherboard EEPROM: the Indy's PROM
+            // environment is in the NVRAM, the O2's in its flash (`nvram`).
             ui.label(t!("config-nveeprom"))
                 .tip(t!("config-nveeprom-tip"));
             path_row(ui, "nveeprom", &mut cfg.nveeprom, Pick::SaveFile, &nvram_filters());
@@ -428,6 +394,13 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
 
         ui.label(t!("config-serial-log"));
         path_row_opt(ui, "serial_log", &mut cfg.serial_log, Pick::SaveFile, &any_filters());
+        ui.end_row();
+
+        // `serial_log_overwrite`: every log (`serial_log` and a line's `log:` ends)
+        // is added to by default; this starts them over each run.
+        ui.label("");
+        ui.checkbox(&mut cfg.serial_log_overwrite, t!("config-serial-log-overwrite"))
+            .tip(t!("config-serial-log-overwrite-tip"));
         ui.end_row();
     });
 
@@ -445,15 +418,6 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
             ui.checkbox(&mut cfg.o2.mouse, "")
                 .tip(t!("config-o2-mouse-tip"));
             ui.end_row();
-            ui.label(t!("config-o2-control-port"));
-            let mut port = cfg.o2.control_port.unwrap_or(0) as i32;
-            if ui.add(DragValue::new(&mut port).range(0..=65535))
-                .tip(t!("config-o2-control-port-tip"))
-                .changed()
-            {
-                cfg.o2.control_port = if port == 0 { None } else { Some(port as u16) };
-            }
-            ui.end_row();
             ui.label(t!("config-o2-arcs-fpu"));
             ui.checkbox(&mut cfg.o2.arcs_fpu, "")
                 .tip(t!("config-o2-arcs-fpu-tip"));
@@ -467,11 +431,14 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
     // read once at VM start. The toggle is never shown in App Store builds:
     // the sandbox can't open the named shm or run the external gopher64
     // process it talks to.
-    #[cfg(not(feature = "appstore"))]
     {
         ui.separator();
-        ui.checkbox(&mut cfg.ultra64.enabled, t!("config-ultra64"))
-            .tip(t!("config-ultra64-tip"));
+        let mut on = cfg.has_device("ultra64");
+        if crate::extra_ui::mc_machine(cfg.machine.profile)
+            && ui.checkbox(&mut on, t!("config-ultra64")).tip(t!("config-ultra64-tip")).changed()
+        {
+            cfg.set_device("ultra64", on);
+        }
         subtitle(ui, t!("config-autosave-subtitle"));
     }
 
@@ -480,24 +447,47 @@ fn show_general(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) 
 
 /// The monitor console's loopback port, default filled in.
 pub fn monitor_port(cfg: &MachineConfig) -> u16 {
-    cfg.monitor_port.unwrap_or(iris::monitor::DEFAULT_PORT)
+    iris_gui_core::controller::debug::monitor_port(cfg)
 }
 
-/// `monitor_port`, `serial_port_a`, `serial_port_b`: the loopback TCP ports of
-/// the monitor console and the two serial channels. Two machines running at
-/// once (this app and a CLI `iris`, say) need different ones. Read at Start.
+/// `monitor_port` and each serial port's TCP listener (its `serial` entry's `tcp:` end, else the default): loopback ports that
+/// two machines running at once (this app and a CLI `iris`, say) need different. Read at Start.
 fn show_host_ports(ui: &mut Ui, cfg: &mut MachineConfig) {
     ui.separator();
     ui.heading(t!("config-host-ports"));
-    let [def_a, def_b] = iris::dev::z85c30::DEFAULT_PORTS;
+    let mut ports = vec![monitor_port(cfg)];
     Grid::new("host_ports_grid").num_columns(2).striped(true).show(ui, |ui| {
         port_row(ui, t!("config-port-monitor"), t!("config-port-monitor-tip"),
                  &mut cfg.monitor_port, iris::monitor::DEFAULT_PORT);
-        port_row(ui, t!("config-port-serial1"), t!("config-port-serial1-tip"),
-                 &mut cfg.serial_port_b, def_b);
-        port_row(ui, t!("config-port-serial2"), t!("config-port-serial2-tip"), &mut cfg.serial_port_a, def_a);
+        for (n, default) in iris::dev::serial_dev::ports(cfg.machine.profile).iter().filter_map(|p| Some((p.0, p.1?))) {
+            let at = format!("serial{n}");
+            let entry = cfg.devices.iter().position(|d| d.at.as_deref() == Some(&at));
+            let mut port = match entry.map(|i| &cfg.devices[i].device) {
+                None => None,
+                // An entry with no `tcp:` end listens on no port.
+                Some(DeviceModel::Serial(s)) if s.kind == SerialKind::Line => match s.tcp_port() {
+                    Some(p) => Some(p),
+                    None => continue,
+                },
+                Some(_) => continue,
+            };
+            let before = port;
+            port_row(ui, t!("config-port-serial", line = at.clone()), t!("config-port-serial-tip"), &mut port, default);
+            // The default is written out too: an entry with no `tcp:` end would leave the port unplugged.
+            let listen = port.unwrap_or(default);
+            ports.push(listen);
+            if port == before {
+                continue;
+            }
+            match entry {
+                Some(i) => if let DeviceModel::Serial(s) = &mut cfg.devices[i].device { s.set_tcp_port(Some(listen)) },
+                None => {
+                    let line = SerialDeviceConfig { kind: SerialKind::Line, backend: vec![format!("tcp:{listen}")], ..Default::default() };
+                    cfg.devices.push(ConfiguredDevice::new(&at, DeviceModel::Serial(line)));
+                }
+            }
+        }
     });
-    let mut ports = vec![monitor_port(cfg), cfg.serial_ports()[0], cfg.serial_ports()[1]];
     if let Some(g) = cfg.gdb_port { ports.push(g); }
     let mut sorted = ports.clone();
     sorted.sort_unstable();
@@ -528,7 +518,7 @@ fn port_row(ui: &mut Ui, label: String, hover: String, value: &mut Option<u16>, 
 }
 
 /// A cache model's menu label; Auto says what it resolves to in this build.
-fn cache_model_label(m: CacheModel, cpu: CpuModel) -> String {
+fn cache_model_label(m: CacheModel, cpu: &Part) -> String {
     match m {
         CacheModel::Auto if m.is_shadow(cpu) => t!("config-cache-auto-shadow"),
         CacheModel::Auto => t!("config-cache-auto-full"),
@@ -588,31 +578,34 @@ fn show_rtc_offset(ui: &mut Ui, off: &mut RtcOffset, running: bool) {
 }
 
 fn show_board_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
-    let before = cfg.graphics_board();
-    let mut choice = before;
+    if cfg.machine.profile == MachineProfile::O2Ip32 {
+        ui.label(t!("extra-gbe"));
+        return;
+    }
+    let before = cfg.graphics_entry();
+    let mut picked = None;
     ui.horizontal(|ui| {
         ui.label(t!("config-graphics-board"));
         ui.add_enabled_ui(!running, |ui| {
             ComboBox::from_id_salt("graphics_board")
-                .selected_text(choice.label())
+                .selected_text(crate::extra_ui::board_label(&before))
                 .show_ui(ui, |ui| {
-                    for c in GraphicsBoard::ALL {
-                        ui.add_enabled_ui(c.supports(cfg.machine.profile), |ui| {
-                            ui.selectable_value(&mut choice, c, c.label())
-                                .on_disabled_hover_text(t!("config-graphics-indigo2-only"));
-                        });
+                    for c in crate::extra_ui::board_choices(cfg.machine.profile) {
+                        let same = c.as_ref().map(|b| (b.model, b.raster_managers)) == before.as_ref().map(|b| (b.model, b.raster_managers));
+                        if ui.selectable_label(same, crate::extra_ui::board_label(&c)).clicked() && !same {
+                            picked = Some(c);
+                        }
                     }
                 });
         });
     });
-    // Every non-Newport choice is single-head with no VC2 presets;
-    // clear those so the config still passes `validate()`.
-    if choice != before {
-        cfg.graphics.board = Some(choice);
-        if choice != GraphicsBoard::Newport {
-            cfg.graphics.heads = 1;
-            cfg.graphics.resolution = NewportResolution::Guest;
+    // A second head needs a board that takes one; clear it so the config still passes `validate()`.
+    let choice = picked.clone().unwrap_or_else(|| before.clone());
+    if let Some(c) = picked {
+        if !cfg.machine.profile.second_newport_beside(c.as_ref().map(|b| b.model)) {
+            cfg.set_dual_head(false);
         }
+        cfg.set_graphics(c);
     }
     if running {
         ui.label(
@@ -621,10 +614,11 @@ fn show_board_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
                 .small(),
         );
     }
-    if matches!(choice, GraphicsBoard::Xz | GraphicsBoard::Extreme) {
+    let choice = choice.map(|b| b.model);
+    if matches!(choice, Some(GraphicsBoard::Xz | GraphicsBoard::Extreme)) {
         subtitle(ui, t!("config-graphics-gr2-subtitle"));
     }
-    if choice.is_impact() {
+    if choice.is_some_and(GraphicsBoard::is_impact) {
         subtitle(ui, if cfg.machine.profile == MachineProfile::Indigo2Ip28 {
             t!("config-graphics-impact-ip28-subtitle")
         } else {
@@ -633,97 +627,14 @@ fn show_board_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
     }
 }
 
-/// The Octane's graphics port holds an IMPACT board (Solid, High as the SI
-/// with texture option, Maximum as the MXI) or nothing (`[graphics] board
-/// = "none"`); the other boards are not modelled there.
+/// The common picker filters against the core's board compatibility rules.
 fn show_octane_graphics_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
-    let fitted = cfg.graphics_board();
-    let mut choice = fitted;
-    let name = |b: GraphicsBoard| if b == GraphicsBoard::None { t!("config-octane-graphics-none") } else { b.label().to_string() };
-    ui.horizontal(|ui| {
-        ui.label(t!("config-graphics-board"));
-        ui.add_enabled_ui(!running, |ui| {
-            ComboBox::from_id_salt("octane_graphics")
-                .selected_text(name(choice))
-                .show_ui(ui, |ui| {
-                    for b in [GraphicsBoard::SolidImpact, GraphicsBoard::HighImpact, GraphicsBoard::MaxImpact] {
-                        ui.selectable_value(&mut choice, b, b.label());
-                    }
-                    ui.selectable_value(&mut choice, GraphicsBoard::None, t!("config-octane-graphics-none"));
-                });
-        });
-    });
-    if choice != fitted {
-        cfg.graphics.board = Some(choice);
-        cfg.graphics.heads = 1;
-        cfg.graphics.resolution = NewportResolution::Guest;
-    }
-    if running {
-        ui.label(
-            RichText::new(t!("config-graphics-locked"))
-                .color(Color32::from_rgb(220, 170, 90))
-                .small(),
-        );
-    }
-    subtitle(ui, t!("config-octane-graphics-subtitle"));
-}
-
-/// What switching a machine to the Octane changes so it passes `validate()`:
-/// the R10000, a valid bank layout (bank 0 filled, 64 MB to 2 GB, no gaps)
-/// and a graphics board it models.
-/// What switching to the O2 has to fix before the machine will start. Called
-/// once, on the frame the profile changes — not every frame, or it would fight
-/// the user's own edits on the Memory tab.
-///
-/// `validate()` rejects an R4400 on an O2 and any bank layout that is not
-/// DIMM-pair kits of 32/64/128/256 MB filled from pair A, so a config that was
-/// an Indy a moment ago carries both.
-fn o2_defaults(cfg: &mut MachineConfig) {
-    if !cfg.machine.profile.cpus().contains(&cfg.machine.cpu) {
-        cfg.machine.cpu = CpuModel::R5000;
-    }
-    // CP0 Count is half the CPU clock here (90 MHz), and a clock carried over
-    // from the Indy (33 MHz) would make IRIX's clock run at the wrong rate.
-    // Unset it so the O2's own default applies.
-    cfg.clock.fixed_mhz = None;
-    // Kits only, filled from pair A. Judge the layout by the core's own rules
-    // rather than restating them here, so the two cannot drift.
-    let pairs = &cfg.banks[..MachineProfile::O2Ip32.memory_banks()];
-    let kits: Vec<u32> = pairs.iter().copied().take_while(|&b| b != 0).collect();
-    let valid = !kits.is_empty()
-        && pairs.iter().skip(kits.len()).all(|&b| b == 0)
-        && iris::dev::crime_mem::check_kits(&kits).is_ok();
-    if !valid {
-        let total: u32 = pairs.iter().sum();
-        cfg.banks = crate::ram::o2_kits_for(total);
-    }
-    if !cfg.graphics_board().supports(MachineProfile::O2Ip32) {
-        cfg.graphics.board = None;
-    }
-    cfg.graphics.heads = 1;
-    cfg.graphics.resolution = NewportResolution::Guest;
-}
-
-fn octane_defaults(cfg: &mut MachineConfig) {
-    cfg.machine.cpu = CpuModel::R10000;
-    let sizes = MachineProfile::OctaneIp30.bank_sizes();
-    let banks = &cfg.banks[..MachineProfile::OctaneIp30.memory_banks()];
-    let filled = banks.iter().take_while(|&&b| b != 0).count();
-    let valid = filled > 0 && banks[filled..].iter().all(|&b| b == 0) && banks.iter().all(|b| sizes.contains(b));
-    if !valid {
-        let total: u32 = banks.iter().sum();
-        cfg.banks = crate::dialogs::new_machine::distribute_ram(total.clamp(64, 8192), MachineProfile::OctaneIp30);
-    }
-    if !cfg.graphics_board().supports(MachineProfile::OctaneIp30) {
-        cfg.graphics.board = None;
-    }
-    cfg.graphics.heads = 1;
-    cfg.graphics.resolution = NewportResolution::Guest;
-    cfg.octane.graphics = None;
+    show_board_picker(ui, cfg, running);
 }
 
 fn show_resolution_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
-    let newport = cfg.graphics_board() == GraphicsBoard::Newport && !cfg.headless;
+    let board = cfg.graphics_entry().filter(|b| b.model == GraphicsBoard::Newport);
+    let newport = crate::extra_ui::mc_machine(cfg.machine.profile) && board.is_some();
     ui.horizontal(|ui| {
         let label = ui.label(t!("config-resolution"));
         if !newport {
@@ -731,13 +642,18 @@ fn show_resolution_picker(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
             subtitle(ui, t!("config-resolution-newport-only-subtitle"));
             return;
         }
+        let mut board = board.expect("newport implies a board");
+        let before = board.resolution;
         ComboBox::from_id_salt("graphics_resolution")
-            .selected_text(cfg.graphics.resolution.label())
+            .selected_text(board.resolution.label())
             .show_ui(ui, |ui| {
                 for mode in NewportResolution::ALL {
-                    ui.selectable_value(&mut cfg.graphics.resolution, mode, mode.label());
+                    ui.selectable_value(&mut board.resolution, mode, mode.label());
                 }
             });
+        if board.resolution != before {
+            cfg.set_graphics(Some(board));
+        }
     });
     if newport {
         subtitle(ui, t!("config-resolution-subtitle"));
@@ -797,7 +713,7 @@ fn show_memory(ui: &mut Ui, cfg: &mut MachineConfig, mem_ctx: MemoryUiContext) {
         t!("config-ram-banks-subtitle")
     });
     Grid::new("mem_grid").num_columns(2).striped(true).show(ui, |ui| {
-        for i in 0..4 {
+        for i in 0..profile.memory_banks() {
             ui.label(t!("config-ram-bank", bank = i));
             let cur = cfg.banks[i];
             ui.add_enabled_ui(!mem_ctx.running, |ui| {
@@ -853,37 +769,68 @@ fn show_display(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
         });
         ui.end_row();
     });
-    if !cfg.no_audio {
+    if let Some(before) = cfg.audio_output().filter(|_| !cfg.no_audio) {
+        let mut audio = before.clone();
         ui.separator();
         ui.heading(t!("config-audio"));
         subtitle(ui, t!("config-audio-subtitle"));
         Grid::new("audio_grid").num_columns(2).striped(true).show(ui, |ui| {
-            if cfg!(target_os = "linux") {
-                ui.label(t!("config-audio-host"));
-                let label = |h: AudioHost| match h {
-                    AudioHost::Default => t!("config-audio-host-default"),
-                    AudioHost::Alsa => t!("config-audio-host-alsa"),
-                    AudioHost::Pulseaudio => t!("config-audio-host-pulse"),
-                };
-                ComboBox::from_id_salt("audio_host")
-                    .selected_text(label(cfg.audio.host))
+            ui.label(t!("config-audio-host"));
+            let label = |h: AudioHost| match h {
+                AudioHost::Default => t!("config-audio-host-default"),
+                AudioHost::Pulse => t!("config-audio-host-pulse"),
+                AudioHost::Wasapi => t!("config-audio-host-wasapi"),
+                AudioHost::Coreaudio => t!("config-audio-host-coreaudio"),
+                AudioHost::Null => t!("config-audio-host-null"),
+            };
+            let native = if cfg!(windows) {
+                AudioHost::Wasapi
+            } else if cfg!(target_os = "macos") {
+                AudioHost::Coreaudio
+            } else {
+                AudioHost::Pulse
+            };
+            ComboBox::from_id_salt("audio_host")
+                .selected_text(label(audio.host))
+                .show_ui(ui, |ui| {
+                    for h in [AudioHost::Default, native, AudioHost::Null] {
+                        ui.selectable_value(&mut audio.host, h, label(h));
+                    }
+                });
+            ui.end_row();
+            ui.label(t!("config-audio-prebuffer"));
+            ui.add(DragValue::new(&mut audio.prebuf_ms).range(5..=200));
+            ui.end_row();
+            ui.label(t!("config-audio-host-buffer"));
+            let mut ms = audio.latency_ms.unwrap_or(0);
+            if ui.add(DragValue::new(&mut ms).range(0..=200)).changed() {
+                audio.latency_ms = if ms == 0 { None } else { Some(ms) };
+            }
+            ui.end_row();
+            // Channels: only the Tezro's multichannel card reads them.
+            if cfg.machine.profile == MachineProfile::TezroIp53 {
+                ui.label(t!("config-audio-channels"))
+                    .tip(t!("config-audio-channels-tip"));
+                ComboBox::from_id_salt("audio_channels")
+                    .selected_text(audio.channels.to_string())
                     .show_ui(ui, |ui| {
-                        for h in [AudioHost::Default, AudioHost::Alsa, AudioHost::Pulseaudio] {
-                            ui.selectable_value(&mut cfg.audio.host, h, label(h));
+                        for n in [2usize, 4, 6, 8] {
+                            ui.selectable_value(&mut audio.channels, n, n.to_string());
                         }
                     });
                 ui.end_row();
             }
-            ui.label(t!("config-audio-prebuffer"));
-            ui.add(DragValue::new(&mut cfg.audio.prebuf_ms).range(5..=200));
-            ui.end_row();
-            ui.label(t!("config-audio-host-buffer"));
-            let mut frames = cfg.audio.cpal_buffer_frames.unwrap_or(0);
-            if ui.add(DragValue::new(&mut frames).range(0..=8192)).changed() {
-                cfg.audio.cpal_buffer_frames = if frames == 0 { None } else { Some(frames) };
-            }
+            // A WAV recording in place of the sound card.
+            ui.label(t!("config-audio-file"))
+                .tip(t!("config-audio-file-tip"));
+            let mut file = audio.file.as_ref().map(|p| p.to_string_lossy().into_owned());
+            path_row_opt(ui, "audio_file", &mut file, Pick::SaveFile, &wav_filters());
+            audio.file = file.map(std::path::PathBuf::from);
             ui.end_row();
         });
+        if audio != before {
+            cfg.set_audio(audio);
+        }
         subtitle(ui, t!("config-audio-rate-subtitle"));
     }
 }
@@ -891,155 +838,188 @@ fn show_display(ui: &mut Ui, cfg: &mut MachineConfig, running: bool) {
 fn show_disks(ui: &mut Ui, cfg: &mut MachineConfig) -> (PathEdit, ConfigAction) {
     let mut edit = PathEdit::default();
     let mut action = ConfigAction::None;
+    if cfg.machine.profile.is_ip35_bricks() {
+        crate::extra_ui::expansion(ui, cfg);
+        return (edit, action);
+    }
     ui.heading(t!("config-scsi"));
     ui.horizontal(|ui| {
         subtitle(ui, t!("config-scsi-subtitle"));
     });
     let mut to_delete: Option<u8> = None;
-    for id in 1u8..=7 {
-        ui.separator();
-        let exists = cfg.scsi.contains_key(&id);
-        ui.horizontal(|ui| {
-            ui.strong(t!("config-scsi-id", id = id));
-            if exists {
-                if ui.button(t!("config-remove")).clicked() {
-                    to_delete = Some(id);
+    // Every SCSI target the machine's slot list has, by controller.
+    let buses = iris::topology::scsi_buses(&cfg.machine.profile.slots());
+    // Placed once for the frame: attaching adds an entry at the end, and a removal waits until after the loop.
+    let placed = cfg.disks();
+    for (controller, _, ids) in &buses {
+        let controller = *controller;
+        if buses.len() > 1 {
+            ui.separator();
+            ui.heading(t!("config-scsi-controller", controller = controller));
+        }
+        for &id in ids {
+            ui.separator();
+            let key = iris::config::scsi_slot(controller, id);
+            let at = placed.iter().find(|d| d.0 == key).map(|d| d.1);
+            let exists = at.is_some();
+            ui.horizontal(|ui| {
+                if controller == 0 {
+                    ui.strong(t!("config-scsi-id", id = id));
+                } else {
+                    ui.strong(t!("config-scsi-controller-id", controller = controller, id = id));
                 }
-            } else if ui.button(t!("config-scsi-attach")).clicked() {
-                cfg.scsi.insert(id, ScsiDeviceConfig {
-                    path: crate::settings::GuiSettings::default_disk_path(id),
-                    ..Default::default()
-                });
-            }
-        });
-        if let Some(dev) = cfg.scsi.get_mut(&id) {
-            // A DaynaPort has no image, no media and no overlay — it is an
-            // Ethernet adapter on the SCSI bus. Show its own short form
-            // instead of the storage rows below.
-            if dev.is_daynaport() {
-                Grid::new(("scsi_grid", id)).num_columns(2).striped(true).show(ui, |ui| {
-                    ui.label(t!("config-scsi-type"));
-                    scsi_type_combo(ui, id, dev, &mut edit);
-                    ui.end_row();
-
-                    ui.label(t!("config-scsi-mac"))
-                        .tip(t!("config-scsi-mac-tip"));
-                    let mut mac = dev.mac.clone().unwrap_or_default();
-                    if ui.add(TextEdit::singleline(&mut mac).hint_text("00:80:19:44:50:03")).changed() {
-                        dev.mac = if mac.trim().is_empty() { None } else { Some(mac) };
-                        edit.changed = true;
+                if exists {
+                    if ui.button(t!("config-remove")).clicked() {
+                        to_delete = Some(key);
                     }
-                    ui.end_row();
-
-                    ui.label(t!("config-scsi-subnet"))
-                        .tip(t!("config-scsi-subnet-tip"));
-                    let mut subnet = dev.subnet.clone().unwrap_or_default();
-                    if ui.add(TextEdit::singleline(&mut subnet).hint_text("192.168.10.0/24")).changed() {
-                        dev.subnet = if subnet.trim().is_empty() { None } else { Some(subnet) };
-                        edit.changed = true;
-                    }
-                    ui.end_row();
-                });
-                subtitle(ui, t!("config-daynaport-subtitle"));
-                continue;
-            }
-            Grid::new(("scsi_grid", id)).num_columns(2).striped(true).show(ui, |ui| {
-                ui.label(t!("config-scsi-image"));
-                let e = path_row_disk(ui, ("scsi_path", id), &mut dev.path,
-                    if dev.scratch { Pick::SaveFile } else { Pick::OpenFile },
-                    &disk_filters());
-                edit.changed |= e.changed;
-                edit.picked |= e.picked;
-                // For CD-ROMs, picking a path immediately loads the disc into
-                // the running machine (equivalent to Ctrl+F12). The core's
-                // count-driven queue decides whether this replaces the current
-                // disc or joins the changer cycle.
-                if dev.cdrom && e.picked && !dev.path.is_empty() {
-                    action = ConfigAction::LoadDisc {
-                        id, path: dev.path.clone(), remount: true,
-                    };
-                }
-                ui.end_row();
-                // Active copy-on-write overlay for a compressed CHD: show exactly
-                // which `.diff.chd` is in use (the path honours IRIS_CHD_DIFF_DIR,
-                // so on the sandbox build this is the container sidecar) and its
-                // size, so it's unambiguous that changes are landing here and that
-                // this is the file folded back into the disk on a clean exit.
-                if dev.path.ends_with(".chd") {
-                    let diff = iris::chd_disk::diff_path_for(Path::new(&dev.path));
-                    if let Ok(meta) = std::fs::metadata(&diff) {
-                        let mb = meta.len() as f64 / (1024.0 * 1024.0);
-                        ui.label(t!("config-scsi-overlay"));
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(t!("config-scsi-overlay-file",
-                                    path = diff.display(), size = format!("{mb:.1}")))
-                                .weak().small())
-                                .tip(t!("config-scsi-overlay-tip"));
-                            if ui.small_button("📂").tip(t!("config-reveal-tip")).clicked() {
-                                reveal_in_file_manager(&diff.to_string_lossy());
-                            }
-                        });
-                        ui.end_row();
-                    }
-                }
-
-                ui.label(t!("config-scsi-type"));
-                let was_cd = dev.cdrom;
-                scsi_type_combo(ui, id, dev, &mut edit);
-                // Switching to CD-ROM defaults to an empty drive (no media):
-                // clear the auto-generated HDD placeholder path so it doesn't
-                // look like a (missing) disc. Load media via "Insert disc…" in
-                // the SCSI menu, or just type a path here.
-                if dev.cdrom && !was_cd && (dev.path == crate::settings::GuiSettings::default_disk_path(id) || dev.path == format!("scsi{id}.raw")) {
-                    dev.path.clear();
-                }
-                ui.end_row();
-                if dev.cdrom && dev.path.is_empty() {
-                    ui.label("");
-                    ui.label(RichText::new(t!("config-scsi-cdrom-empty"))
-                        .weak().small());
-                    ui.end_row();
-                }
-
-                ui.label(t!("config-scsi-cow"))
-                    .tip(t!("config-scsi-cow-tip"));
-                ui.checkbox(&mut dev.overlay, "")
-                    .tip(t!("config-scsi-cow-check-tip"));
-                ui.end_row();
-
-                ui.label(t!("config-scsi-scratch"));
-                ui.checkbox(&mut dev.scratch, "");
-                ui.end_row();
-
-                if dev.scratch {
-                    ui.label(t!("config-scsi-scratch-size"));
-                    let mut sz = dev.size_mb.unwrap_or(64);
-                    if ui.add(DragValue::new(&mut sz).range(1..=8192)).changed() {
-                        dev.size_mb = Some(sz);
-                    }
-                    ui.end_row();
-                }
-            });
-
-            if dev.cdrom {
-                ui.label(t!("config-scsi-changer"));
-                let mut drop_idx: Option<usize> = None;
-                for (i, disc) in dev.discs.iter_mut().enumerate() {
-                    ui.horizontal(|ui| {
-                        let e = path_row_disk(ui, ("disc", id, i), disc, Pick::OpenFile, &disk_filters());
-                        edit.changed |= e.changed;
-                        edit.picked |= e.picked;
-                        if ui.button("×").tip(t!("config-scsi-disc-remove-tip")).clicked() { drop_idx = Some(i); }
+                } else if ui.button(t!("config-scsi-attach")).clicked() {
+                    cfg.set_disk(key, ScsiDeviceConfig {
+                        path: crate::settings::GuiSettings::default_disk_path(key),
+                        ..Default::default()
                     });
                 }
-                if let Some(i) = drop_idx { dev.discs.remove(i); }
-                if ui.button(t!("config-scsi-add-disc")).clicked() {
-                    dev.discs.push(String::new());
+            });
+            if let Some(dev) = at.and_then(|i| cfg.devices[i].device.scsi_mut()) {
+                // A DaynaPort has no image, no media and no overlay — it is an
+                // Ethernet adapter on the SCSI bus. Show its own short form
+                // instead of the storage rows below.
+                if dev.is_daynaport() {
+                    Grid::new(("scsi_grid", key)).num_columns(2).striped(true).show(ui, |ui| {
+                        ui.label(t!("config-scsi-type"));
+                        scsi_type_combo(ui, key, dev, &mut edit);
+                        ui.end_row();
+
+                        ui.label(t!("config-scsi-mac"))
+                            .tip(t!("config-scsi-mac-tip"));
+                        let mut mac = dev.mac.clone().unwrap_or_default();
+                        if ui.add(TextEdit::singleline(&mut mac).hint_text("00:80:19:44:50:03")).changed() {
+                            dev.mac = if mac.trim().is_empty() { None } else { Some(mac) };
+                            edit.changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label(t!("config-scsi-subnet"))
+                            .tip(t!("config-scsi-subnet-tip"));
+                        let mut subnet = dev.subnet.clone().unwrap_or_default();
+                        if ui.add(TextEdit::singleline(&mut subnet).hint_text("192.168.10.0/24")).changed() {
+                            dev.subnet = if subnet.trim().is_empty() { None } else { Some(subnet) };
+                            edit.changed = true;
+                        }
+                        ui.end_row();
+                    });
+                    subtitle(ui, t!("config-daynaport-subtitle"));
+                    continue;
+                }
+                Grid::new(("scsi_grid", key)).num_columns(2).striped(true).show(ui, |ui| {
+                    ui.label(t!("config-scsi-image"));
+                    let e = path_row_disk(ui, ("scsi_path", key), &mut dev.path,
+                        if dev.scratch { Pick::SaveFile } else { Pick::OpenFile },
+                        &disk_filters());
+                    edit.changed |= e.changed;
+                    edit.picked |= e.picked;
+                    // For CD-ROMs, picking a path immediately loads the disc into
+                    // the running machine (equivalent to Ctrl+F12). The core's
+                    // count-driven queue decides whether this replaces the current
+                    // disc or joins the changer cycle.
+                    if dev.is_cdrom() && e.picked && !dev.path.is_empty() {
+                        action = ConfigAction::LoadDisc {
+                            id: key, path: dev.path.clone(), remount: true,
+                        };
+                    }
+                    ui.end_row();
+                    // Active copy-on-write overlay for a compressed CHD: show exactly
+                    // which `.diff.chd` is in use (the path honours IRIS_CHD_DIFF_DIR,
+                    // so on the sandbox build this is the container sidecar) and its
+                    // size, so it's unambiguous that changes are landing here and that
+                    // this is the file folded back into the disk on a clean exit.
+                    if dev.path.ends_with(".chd") {
+                        let diff = iris::chd_disk::diff_path_for(Path::new(&dev.path));
+                        if let Ok(meta) = std::fs::metadata(&diff) {
+                            let mb = meta.len() as f64 / (1024.0 * 1024.0);
+                            ui.label(t!("config-scsi-overlay"));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(t!("config-scsi-overlay-file",
+                                        path = diff.display(), size = format!("{mb:.1}")))
+                                    .weak().small())
+                                    .tip(t!("config-scsi-overlay-tip"));
+                                if ui.small_button("📂").tip(t!("config-reveal-tip")).clicked() {
+                                    reveal_in_file_manager(&diff.to_string_lossy());
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    }
+
+                    ui.label(t!("config-scsi-type"));
+                    let was_cd = dev.is_cdrom();
+                    scsi_type_combo(ui, key, dev, &mut edit);
+                    // Switching to CD-ROM defaults to an empty drive (no media):
+                    // clear the auto-generated HDD placeholder path so it doesn't
+                    // look like a (missing) disc. Load media via "Insert disc…" in
+                    // the SCSI menu, or just type a path here.
+                    if dev.is_cdrom() && !was_cd && (dev.path == crate::settings::GuiSettings::default_disk_path(key) || dev.path == format!("scsi{key}.raw")) {
+                        dev.path.clear();
+                    }
+                    ui.end_row();
+                    if dev.is_cdrom() && dev.path.is_empty() {
+                        ui.label("");
+                        ui.label(RichText::new(t!("config-scsi-cdrom-empty"))
+                            .weak().small());
+                        ui.end_row();
+                    }
+
+                    // Copy-on-write only for what IRIX can write: a CD-ROM is read-only.
+                    if !dev.is_cdrom() {
+                        ui.label(t!("config-scsi-cow"))
+                            .tip(t!("config-scsi-cow-tip"));
+                        ui.checkbox(&mut dev.overlay, "")
+                            .tip(t!("config-scsi-cow-check-tip"));
+                        ui.end_row();
+                    }
+
+                    // `write_cache`: hard disks only; a CD-ROM is read-only and
+                    // a scratch volume is written straight through.
+                    if !dev.is_cdrom() && !dev.scratch {
+                        ui.label(t!("config-scsi-write-cache"))
+                            .tip(t!("config-scsi-write-cache-tip"));
+                        ui.checkbox(&mut dev.write_cache, "");
+                        ui.end_row();
+                    }
+
+                    ui.label(t!("config-scsi-scratch"));
+                    ui.checkbox(&mut dev.scratch, "");
+                    ui.end_row();
+
+                    if dev.scratch {
+                        ui.label(t!("config-scsi-scratch-size"));
+                        let mut sz = dev.size_mb.unwrap_or(64);
+                        if ui.add(DragValue::new(&mut sz).range(1..=8192)).changed() {
+                            dev.size_mb = Some(sz);
+                        }
+                        ui.end_row();
+                    }
+                });
+
+                if dev.is_cdrom() {
+                    ui.label(t!("config-scsi-changer"));
+                    let mut drop_idx: Option<usize> = None;
+                    for (i, disc) in dev.discs.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            let e = path_row_disk(ui, ("disc", key, i), disc, Pick::OpenFile, &disk_filters());
+                            edit.changed |= e.changed;
+                            edit.picked |= e.picked;
+                            if ui.button("×").tip(t!("config-scsi-disc-remove-tip")).clicked() { drop_idx = Some(i); }
+                        });
+                    }
+                    if let Some(i) = drop_idx { dev.discs.remove(i); }
+                    if ui.button(t!("config-scsi-add-disc")).clicked() {
+                        dev.discs.push(String::new());
+                    }
                 }
             }
         }
     }
-    if let Some(id) = to_delete { cfg.scsi.remove(&id); }
+    if let Some(key) = to_delete { cfg.remove_disk(key); }
     (edit, action)
 }
 
@@ -1079,7 +1059,6 @@ fn show_network(
     ui: &mut Ui,
     cfg: &mut MachineConfig,
     host: &[crate::netplan::HostIface],
-    disk_folders: &[String],
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
     running: bool,
 ) -> NetworkOutcome {
@@ -1087,9 +1066,9 @@ fn show_network(
     let mut out = NetworkOutcome::default();
     ui.heading(t!("config-tab-network"));
 
-    // The Octane's address is not in its NVRAM; it comes from `[network] mac`
-    // or a generated default.
-    if cfg.machine.profile != MachineProfile::OctaneIp30 {
+    // Only MC machines keep the editable Ethernet address in these battery
+    // files. Newer platforms use the `net` entry's mac or their generated default.
+    if crate::extra_ui::mc_machine(cfg.machine.profile) {
         ethernet_address_row(ui, cfg, running);
     }
     ui.add_space(4.0);
@@ -1099,34 +1078,40 @@ fn show_network(
     // without `--features pcap`, where NAT is the only backend — so PCAP must
     // not appear anywhere in the UI (a dangling, non-functional option risks an
     // App Store rejection). Such builds also force NAT at runtime regardless of
-    // a stale `mode = "pcap"` carried in from an imported config.
+    // a stale `pcap` backend carried in from an imported config.
+    let mut eth = ethernet(cfg);
     if build_features::PCAP {
         Grid::new("net_mode_grid").num_columns(2).striped(true).show(ui, |ui| {
             ui.label(t!("config-net-mode"));
             ComboBox::from_id_salt("net_mode")
-                .selected_text(match cfg.network.mode {
+                .selected_text(match eth.mode {
                     NetMode::Nat  => t!("config-net-mode-nat"),
                     NetMode::Pcap => t!("config-net-mode-pcap"),
-                    // Only an O2 config can say this, and the GUI does not run one yet.
+                    // These backends and the stream peer are also editable in Advanced.
                     NetMode::Off  => "off".to_string(),
-                    // Set in the config file only; the GUI offers no field for the peer.
                     NetMode::Stream => "stream".to_string(),
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut cfg.network.mode, NetMode::Nat, t!("config-net-mode-nat"));
-                    ui.selectable_value(&mut cfg.network.mode, NetMode::Pcap, t!("config-net-mode-pcap"));
+                    let (was, mut mode) = (eth.mode, eth.mode);
+                    ui.selectable_value(&mut mode, NetMode::Nat, t!("config-net-mode-nat"));
+                    ui.selectable_value(&mut mode, NetMode::Pcap, t!("config-net-mode-pcap"));
+                    if mode != was {
+                        cfg.set_net(mode, None);
+                        eth = ethernet(cfg);
+                    }
                 });
             ui.end_row();
         });
 
-        if cfg.network.mode == NetMode::Pcap {
-            let (a, iface_committed) = pcap_interface_picker(ui, cfg, pcap_ifaces);
+        if eth.mode == NetMode::Pcap {
+            let (a, iface_committed) = pcap_interface_picker(ui, cfg, pcap_ifaces, eth.iface.clone());
             if let ConfigAction::RefreshPcapIfaces = a {
                 out.action = a;
             }
             if iface_committed {
                 out.iface_changed = true;
                 out.changed = true;
+                eth = ethernet(cfg);
             }
 
             ui.colored_label(Color32::from_rgb(0xd0, 0xa0, 0x40), t!("config-net-pcap-note"));
@@ -1152,7 +1137,7 @@ fn show_network(
     // gateway. In PCAP bridged mode the guest is directly on your real LAN, so
     // they're meaningless — hide the whole block. (The NFS share further below
     // works in both modes.)
-    if cfg.network.mode != NetMode::Pcap {
+    if eth.mode != NetMode::Pcap {
     subtitle(ui, t!("config-net-nat-subtitle"));
     ui.add_space(6.0);
 
@@ -1339,40 +1324,15 @@ fn show_network(
     let has_port = |p: u16| cfg.port_forward.iter().any(|f| f.guest_port == p);
     let mut add: Option<PortForwardConfig> = None;
     ui.menu_button(t!("config-forward-add"), |ui| {
-        if ui.add_enabled(!has_port(23), egui::Button::new(t!("config-forward-telnet")))
-            .tip(t!("config-forward-telnet-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2323, guest_port: 23, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(21), egui::Button::new(t!("config-forward-ftp")))
-            .tip(t!("config-forward-ftp-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2121, guest_port: 21, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(22), egui::Button::new(t!("config-forward-ssh")))
-            .tip(t!("config-forward-ssh-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 2222, guest_port: 22, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(5900), egui::Button::new(t!("config-forward-vnc")))
-            .tip(t!("config-forward-vnc-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 5901, guest_port: 5900, bind: ForwardBind::Localhost });
-            ui.close();
-        }
-        if ui.add_enabled(!has_port(177), egui::Button::new(t!("config-forward-xdmcp")))
-            .tip(t!("config-forward-xdmcp-tip"))
-            .clicked()
-        {
-            add = Some(PortForwardConfig { proto: ForwardProto::Udp, host_port: 11177, guest_port: 177, bind: ForwardBind::Any });
-            ui.close();
+        // The suggestions are the controller's, as the Mac app's.
+        for preset in iris_gui_core::controller::settings::forward_presets() {
+            if ui.add_enabled(!has_port(preset.row.guest_port), egui::Button::new(&preset.label))
+                .tip(preset.tip.clone())
+                .clicked()
+            {
+                add = Some(preset.config());
+                ui.close();
+            }
         }
         if ui.button(t!("config-forward-custom")).clicked() {
             add = Some(PortForwardConfig { proto: ForwardProto::Tcp, host_port: 0, guest_port: 0, bind: ForwardBind::Localhost });
@@ -1403,7 +1363,7 @@ fn show_network(
     // on the bridged LAN (see `NfsVirtualHost`), so it needs its own IP on the
     // guest's subnet. NAT mode mounts from the gateway and doesn't use this. The
     // change takes effect on the next Start (the virtual host is built then).
-    if cfg.nfs.is_some() && cfg.network.mode == NetMode::Pcap {
+    if cfg.nfs.is_some() && eth.mode == NetMode::Pcap {
         out.changed |= pcap_nfs_ip_row(ui, cfg, host);
     }
     if let Some(nfs) = cfg.nfs.as_mut() {
@@ -1426,33 +1386,12 @@ fn show_network(
             ui.end_row();
         });
 
-        // App Store: the in-core NFS server can only reach a folder the sandbox
-        // has granted. Easiest path — put the share inside a granted disk folder,
-        // whose recursive grant flows down to it (you can also pick any folder
-        // above; the folder picker grants that one directly).
-        if cfg!(feature = "appstore") {
-            ui.add_space(4.0);
-            if disk_folders.is_empty() {
-                ui.label(RichText::new(t!("config-nfs-appstore-grant")).weak());
-            } else {
-                ui.label(RichText::new(t!("config-nfs-appstore-shared")).weak());
-                for folder in disk_folders {
-                    let shared = std::path::Path::new(folder).join("shared");
-                    if ui.button(t!("config-use", value = shared.display())).clicked()
-                        && std::fs::create_dir_all(&shared).is_ok()
-                    {
-                        nfs.shared_dir = shared.to_string_lossy().into_owned();
-                        out.changed = true;
-                    }
-                }
-            }
-        }
 
         // Live mount command — the server IP fills in to match the backend. The
         // export is the single root, so the path is just "/". NAT: the gateway IP
         // of the configured subnet. PCAP: the in-process NFS server's own virtual
         // LAN IP (the guest is bridged, so there's no NAT gateway to mount from).
-        let gw = if cfg.network.mode == NetMode::Pcap {
+        let gw = if eth.mode == NetMode::Pcap {
             cfg.network.nfs_pcap_ip
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| t!("config-nfs-ip-placeholder"))
@@ -1747,13 +1686,13 @@ fn pcap_interface_picker(
     ui: &mut Ui,
     cfg: &mut MachineConfig,
     pcap_ifaces: &Option<Result<Vec<PcapIface>, String>>,
+    current: Option<String>,
 ) -> (ConfigAction, bool) {
     let mut action = ConfigAction::None;
     let mut committed = false;
 
     // Selected text for the combo: the current name, "Auto-pick", or the raw
     // value if it's something not in the list (e.g. an index or manual name).
-    let current = cfg.network.pcap_interface.clone();
     let selected_text = match &current {
         None => t!("config-pcap-auto"),
         Some(v) if v.is_empty() => t!("config-pcap-auto"),
@@ -1770,7 +1709,7 @@ fn pcap_interface_picker(
                 // Auto-pick entry.
                 let mut is_auto = current.as_deref().unwrap_or("").is_empty();
                 if ui.selectable_label(is_auto, t!("config-pcap-auto")).clicked() {
-                    cfg.network.pcap_interface = None;
+                    cfg.set_net(NetMode::Pcap, None);
                     is_auto = true;
                     committed = true;
                 }
@@ -1782,7 +1721,7 @@ fn pcap_interface_picker(
                         for iface in list {
                             let selected = current.as_deref() == Some(iface.name.as_str());
                             if ui.selectable_label(selected, iface.summary()).clicked() {
-                                cfg.network.pcap_interface = Some(iface.name.clone());
+                                cfg.set_net(NetMode::Pcap, Some(&iface.name));
                                 committed = true;
                             }
                         }
@@ -1816,7 +1755,7 @@ fn pcap_interface_picker(
             .hint_text(t!("config-pcap-manual-hint"))
             .desired_width(260.0));
         if resp.changed() {
-            cfg.network.pcap_interface = if manual.trim().is_empty() { None } else { Some(manual) };
+            cfg.set_net(NetMode::Pcap, Some(manual.trim()).filter(|m| !m.is_empty()));
         }
         // Commit (reopen the live capture) only when the field loses focus, so a
         // running reswap doesn't fire on every keystroke.
@@ -1835,37 +1774,42 @@ fn pcap_interface_picker(
 
 fn show_vino(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
     let mut action = ConfigAction::None;
+    let before = cfg.vino();
+    let mut vino = before.clone();
     ui.heading(t!("config-vino"));
     Grid::new("vino_grid").num_columns(2).striped(true).show(ui, |ui| {
         ui.label(t!("config-vino-source"));
         ComboBox::from_id_salt("vino_src")
-            .selected_text(match cfg.vino.source {
+            .selected_text(match vino.source {
                 VinoSource::Camera      => t!("config-vino-source-camera"),
                 VinoSource::TestPattern => t!("config-vino-source-test"),
                 VinoSource::Black       => t!("config-vino-source-black"),
                 VinoSource::Off         => t!("config-vino-source-off"),
             })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Off, t!("config-vino-source-off"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::TestPattern, t!("config-vino-source-test"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Camera, t!("config-vino-source-camera"));
-                ui.selectable_value(&mut cfg.vino.source, VinoSource::Black, t!("config-vino-source-black"));
+                ui.selectable_value(&mut vino.source, VinoSource::Off, t!("config-vino-source-off"));
+                ui.selectable_value(&mut vino.source, VinoSource::TestPattern, t!("config-vino-source-test"));
+                ui.selectable_value(&mut vino.source, VinoSource::Camera, t!("config-vino-source-camera"));
+                ui.selectable_value(&mut vino.source, VinoSource::Black, t!("config-vino-source-black"));
             });
         ui.end_row();
 
         ui.label(t!("config-vino-standard"));
         ComboBox::from_id_salt("vino_std")
-            .selected_text(match cfg.vino.standard { VinoStandard::Ntsc => t!("config-vino-ntsc"), VinoStandard::Pal => t!("config-vino-pal") })
+            .selected_text(match vino.standard { VinoStandard::Ntsc => t!("config-vino-ntsc"), VinoStandard::Pal => t!("config-vino-pal") })
             .show_ui(ui, |ui| {
-                ui.selectable_value(&mut cfg.vino.standard, VinoStandard::Ntsc, t!("config-vino-ntsc"));
-                ui.selectable_value(&mut cfg.vino.standard, VinoStandard::Pal, t!("config-vino-pal"));
+                ui.selectable_value(&mut vino.standard, VinoStandard::Ntsc, t!("config-vino-ntsc"));
+                ui.selectable_value(&mut vino.standard, VinoStandard::Pal, t!("config-vino-pal"));
             });
         ui.end_row();
 
         ui.label(t!("config-vino-camera"));
-        ui.add(DragValue::new(&mut cfg.vino.camera_index).range(0..=15));
+        ui.add(DragValue::new(&mut vino.camera_index).range(0..=15));
         ui.end_row();
     });
+    if vino != before {
+        cfg.set_vino(vino);
+    }
 
     // Live host-camera test: opens the selected camera directly (no IRIX boot
     // needed) so the user can confirm the capture path works — and, on macOS,
@@ -1890,13 +1834,13 @@ fn show_debug(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
         // What this machine is configured to be, not how the binary was built —
         // all CPU models are always compiled in and selected at start.
         ui.label(t!("config-build-cpu"));
-        ui.label(cfg.machine.cpu.label());
+        ui.label(cfg.cpu().label());
         ui.end_row();
         // `gpujit` = all three graphics JITs. The App Store build turns them
-        // off at run time with IRIS_NO_JIT, so report what will actually run.
+        // off at run time (IRIS_GFX_JIT off), so report what will actually run.
         let jit = |built: bool| if !built {
             t!("config-build-not-built")
-        } else if std::env::var_os("IRIS_NO_JIT").is_some() {
+        } else if !iris::env_vars::GFX_JIT.on() {
             t!("config-build-jit-off")
         } else {
             t!("config-build-jit-on")
@@ -1957,14 +1901,6 @@ fn show_debug(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
     }
     #[cfg(feature = "perfetto")]
     show_perfetto(ui);
-    ui.separator();
-    ui.label(t!("config-debug-capture"));
-    Grid::new("capture_grid").num_columns(2).striped(true).show(ui, |ui| {
-        ui.label(t!("config-debug-gl-capture"));
-        ui.checkbox(&mut cfg.debug.gui_gl_capture, "")
-            .tip(t!("config-debug-gl-capture-tip"));
-        ui.end_row();
-    });
     subtitle(ui, t!("config-debug-audio-subtitle"));
     ui.separator();
     Grid::new("misc_grid").num_columns(2).striped(true).show(ui, |ui| {
@@ -1972,7 +1908,7 @@ fn show_debug(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
         ui.checkbox(&mut cfg.debug.no_idle, "");
         ui.end_row();
         ui.label(t!("config-debug-log"));
-        ui.add(TextEdit::singleline(&mut cfg.debug.debug_log).hint_text(t!("config-debug-log-hint")).desired_width(280.0));
+        ui.add(TextEdit::singleline(&mut cfg.debug.log).hint_text(t!("config-debug-log-hint")).desired_width(280.0));
         ui.end_row();
     });
     ui.separator();
@@ -1995,8 +1931,8 @@ fn show_debug(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
 ///
 /// These are the knobs that matter on a small host (a two-core laptop, a
 /// mini PC), so they live in one place rather than being scattered across the
-/// General, Display and Debug tabs. Nothing here changes what the guest sees;
-/// it changes how much of the host the emulator costs.
+/// General, Display and Debug tabs. Processor count also changes the hardware
+/// presented to the guest.
 fn show_performance(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
     ui.heading(t!("config-tab-performance"));
     subtitle(ui, t!("config-perf-subtitle"));
@@ -2031,19 +1967,19 @@ fn show_performance(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
 
     ui.separator();
     ui.label(RichText::new(t!("config-perf-cpu-count")).strong());
-    let octane = cfg.machine.profile == MachineProfile::OctaneIp30;
+    let profile = cfg.machine.profile;
     ui.horizontal(|ui| {
-        ui.add_enabled_ui(octane, |ui| {
+        ui.add_enabled_ui(profile.max_cpus() > 1, |ui| {
             ComboBox::from_id_salt("machine_cpus")
-                .selected_text(format!("{}", cfg.machine.cpus))
+                .selected_text(format!("{}", cfg.machine.cpus()))
                 .show_ui(ui, |ui| {
-                    for n in [1u8, 2] {
-                        ui.selectable_value(&mut cfg.machine.cpus, n, format!("{n}"));
+                    for n in (1..=profile.max_cpus()).filter(|&n| profile.accepts_cpus(n).is_ok() && (profile != MachineProfile::TezroIp53 || iris::config::TEZRO_CPUS.contains(&n))) {
+                        ui.selectable_value(&mut cfg.machine.cpus, Some(n), format!("{n}"));
                     }
                 });
         });
-        if !octane {
-            ui.label(RichText::new(t!("config-perf-cpus-octane-only")).weak());
+        if profile.max_cpus() == 1 {
+            ui.label(RichText::new(t!("config-perf-cpus-single")).weak());
         }
     });
     subtitle(ui, t!("config-perf-cpus-subtitle"));
@@ -2054,8 +1990,23 @@ fn show_performance(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
         Grid::new("perf_jit_grid").num_columns(2).striped(true).show(ui, |ui| {
             let max = std::thread::available_parallelism().map_or(8, |n| n.get()).max(1);
             ui.label(t!("config-jit-threads"));
-            ui.add(DragValue::new(&mut cfg.jitv2.threads).range(1..=max))
-                .tip(t!("config-jit-threads-tip"));
+            ui.horizontal(|ui| {
+                // Unset `[jitv2] threads` follows the guest CPU count (one
+                // each, up to four) and the host's usable CPUs; a number
+                // here pins it.
+                let mut auto = !cfg.jitv2_threads_set;
+                if ui.checkbox(&mut auto, t!("config-jit-threads-auto"))
+                    .tip(t!("config-jit-threads-auto-tip"))
+                    .changed()
+                {
+                    cfg.jitv2_threads_set = !auto;
+                }
+                if auto {
+                    cfg.settle_jitv2_threads();
+                }
+                ui.add_enabled(!auto, DragValue::new(&mut cfg.jitv2.threads).range(1..=max))
+                    .tip(t!("config-jit-threads-tip"));
+            });
             ui.end_row();
             ui.label(t!("config-jit-cache"));
             ui.checkbox(&mut cfg.jitv2.cache, "")
@@ -2091,6 +2042,12 @@ fn show_performance(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
         {
             cfg.vnc.max_fps = Some(fps.max(1) as u32);
         }
+        ui.end_row();
+        // `[vnc] password_file`: without it the IRIS_VNC_PASSWORD_FILE and
+        // IRIS_VNC_PASSWORD variables are tried, then no password.
+        ui.label(t!("config-vnc-password-file"))
+            .tip(t!("config-vnc-password-file-tip"));
+        path_row_opt(ui, "vnc_password_file", &mut cfg.vnc.password_file, Pick::OpenFile, &any_filters());
         ui.end_row();
     });
     subtitle(ui, t!("config-perf-vnc-subtitle"));
@@ -2211,7 +2168,7 @@ fn show_ci(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
             let status = std::process::Command::new(client)
                 .current_dir(cwd)
                 .arg("ping")
-                .env("IRIS_CI_SOCKET", &socket)
+                .arg("--socket").arg(&socket)
                 .output();
             match status {
                 Ok(o) if o.status.success() => eprintln!("iris-ci ping: OK"),
@@ -2230,7 +2187,7 @@ fn show_ci(ui: &mut Ui, cfg: &mut MachineConfig) -> ConfigAction {
 
 /// How a Browse button should pick a path.
 #[derive(Clone, Copy)]
-enum Pick {
+pub(crate) enum Pick {
     OpenFile,
     SaveFile,
     Dir,
@@ -2242,8 +2199,8 @@ enum Pick {
 pub fn reveal_in_file_manager(path: &str) {
     #[cfg(target_os = "macos")]
     {
-        // NSWorkspace, not `open` — sandbox-safe (see macos_sandbox::reveal_in_finder).
-        crate::macos_sandbox::reveal_in_finder(&crate::abs_path(path));
+        // NSWorkspace, not `open` — sandbox-safe (see host::reveal_in_finder).
+        crate::host::reveal_in_finder(&crate::abs_path(path));
     }
     #[cfg(target_os = "windows")]
     {
@@ -2262,7 +2219,7 @@ pub fn reveal_in_file_manager(path: &str) {
 /// safe time to (re)check folder-grant permissions, since reacting to every
 /// keystroke would pop a dialog mid-typing.
 #[derive(Default, Clone, Copy)]
-struct PathEdit {
+pub(crate) struct PathEdit {
     changed: bool,
     picked: bool,
 }
@@ -2354,7 +2311,7 @@ fn path_row_in(
 }
 
 /// `path_row_in` anchored on the app's data folder: PROM, NVRAM, logs, shares.
-fn path_row(
+pub(crate) fn path_row(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     value: &mut String,
@@ -2367,7 +2324,7 @@ fn path_row(
 /// `path_row_in` anchored on the managed disks folder — every hard disk, CD
 /// image and disc in the changer. Browsing one of these opens where that image
 /// actually is, or where a not-yet-created one is destined for.
-fn path_row_disk(
+pub(crate) fn path_row_disk(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     value: &mut String,
@@ -2379,7 +2336,7 @@ fn path_row_disk(
 
 /// Same as `path_row` but for `Option<String>` — Browse populates Some,
 /// the user can clear by emptying the text.
-fn path_row_opt(
+pub(crate) fn path_row_opt(
     ui: &mut Ui,
     id: impl std::hash::Hash + std::fmt::Debug,
     value: &mut Option<String>,
@@ -2392,22 +2349,25 @@ fn path_row_opt(
 }
 
 /// Common file filters: (label, extensions).
-type Filters = Vec<(String, &'static [&'static str])>;
+pub(crate) type Filters = Vec<(String, &'static [&'static str])>;
 fn prom_filters() -> Filters {
     vec![(t!("config-filter-prom"), &["bin"][..]), (t!("config-filter-all"), &["*"][..])]
 }
 fn nvram_filters() -> Filters {
     vec![(t!("config-filter-nvram"), &["bin"][..]), (t!("config-filter-all"), &["*"][..])]
 }
-fn disk_filters() -> Filters {
+pub(crate) fn disk_filters() -> Filters {
     vec![
         (t!("config-filter-disk"), &["raw", "img", "chd"][..]),
         (t!("config-filter-iso"),  &["iso"][..]),
         (t!("config-filter-all"),  &["*"][..]),
     ]
 }
-fn any_filters() -> Filters {
+pub(crate) fn any_filters() -> Filters {
     vec![(t!("config-filter-all"), &["*"][..])]
+}
+fn wav_filters() -> Filters {
+    vec![(t!("config-filter-wav"), &["wav"][..])]
 }
 #[cfg(feature = "perfetto")]
 fn perfetto_filters() -> Filters {

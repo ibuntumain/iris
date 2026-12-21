@@ -1,16 +1,19 @@
 //! The O2 (IP32) as a machine: iris's CPU thread and window around the IP32
 //! bus and devices (`ip32.rs`).
 //!
-//! Selected with `[machine] profile = "o2_ip32"` and configured by `[o2]`
-//! (see [`crate::config::O2Section`]). Between instructions, two things run:
+//! Selected with `[machine] profile = "o2_ip32"`, the shared configuration
+//! keys and O2-specific `[o2]` options ([`crate::config::O2Section`]). Between
+//! instructions, two things run:
 //!
-//! - a service thread keeps the devices' interrupts current in CRIME and
-//!   CRIME's in the CPU's IP2, runs the MACE clock from the host clock, and
-//!   ends the run when the guest switches the machine off;
+//! - the pump (`O2Pump`), on the machine's timer thread, moves audio and
+//!   serial DMA and saves the PROM's flash after a setenv; the Ethernet
+//!   receives on its own thread, the display raises GBE's timing
+//!   interrupts, and CRIME's cold reset and the RTC's power-off reach the
+//!   machine-events thread as events;
 //! - a batch hook on the CPU thread lends the firmware the FPU, when
 //!   `arcs_fpu` asks for it, with where the guest is running.
 //!
-//! Both CPUs run on the shadow cache from reset: the JIT reaches RAM through
+//! R5000, R10000 and R12000 all run on the shadow cache from reset: the JIT reaches RAM through
 //! the ppmem window with no tag probe, LRU or dirty bit on any load or store.
 //! The stack POST keeps in cache tags is [`O2Memory`]'s business.
 //!
@@ -19,22 +22,24 @@
 //! MACE PS/2 keyboard.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use parking_lot::Mutex;
 
-use crate::config::{CpuModel, MachineConfig, MachineProfile};
-use crate::cpu::mips_core::CyclesPtr;
+use crate::config::{MachineConfig, MachineProfile};
+use crate::cpu::parts::{self, Part};
+use crate::traits::CyclesPtr;
 use crate::cpu::mips_exec::{CpuDevice, MipsCpu, MipsCpuConfig, MipsExecutor};
-use crate::cpu::mips_cache_shadow::{R10000O2ShadowCache, R5000ShadowCache};
 use crate::cpu::mips_cache_v2::MipsCache;
 use crate::cpu::mips_tlb::MipsTlb;
 use crate::dev::crime_mem::O2Memory;
+use crate::dev::prom_image;
 use crate::dev::ng1::rex3::Renderer;
-use crate::disp::Rex3Screen;
+use crate::disp::Screen;
 use crate::hptimer::TimerManager;
-use crate::ip32::{Ip32Bus, Ip32Options, FIRMWARE_LOAD_VA, FIRMWARE_SPAN, NO_ECC_BASE, RAM_BASE, RAM_WINDOW_SIZE};
+use crate::ip32::{Ip32Bus, Ip32Options, FIRMWARE_LOAD_VA, FIRMWARE_SPAN, NO_ECC_BASE, PCI_MEM_64_BASE, PCI_MEM_64_SIZE, PROM_SIZE, RAM_BASE, RAM_WINDOW_SIZE};
 use crate::traits::{BusDevice, Device, MachineEvent, Signal};
 use crate::workstation::{MachineRef, MachineSlot, Workstation};
 
@@ -91,17 +96,6 @@ impl crate::irq::InterruptController for CpuIrq {
     }
 }
 
-/// Memory into the snapshot chunk store, bank after bank. Banks are whole
-/// chunks (32 or 128 MB), so the list is the one the memory as a single
-/// store gave, and older snapshots load.
-fn put_bank_words(store: &crate::chunk_store::ChunkStore, ram: &crate::dev::crime_mem::O2Memory) -> std::io::Result<Vec<crate::chunk_store::ChunkHash>> {
-    let mut hashes = Vec::new();
-    for words in ram.bank_words() {
-        hashes.extend(crate::chunk_store::put_words_as_chunks(store, words)?);
-    }
-    Ok(hashes)
-}
-
 pub struct O2Machine {
     /// Where this machine has memory.
     pub memory: Arc<crate::memory_map::MemoryMap>,
@@ -109,8 +103,8 @@ pub struct O2Machine {
     cpu: Arc<dyn CpuDevice>,
     timer_manager: Arc<TimerManager>,
     display: Arc<O2Display>,
-    running: Arc<AtomicBool>,
-    threads: Vec<std::thread::JoinHandle<()>>,
+    /// Audio, serial DMA and the flash's save, on the machine's timer thread.
+    pump: Arc<O2Pump>,
     /// The shared monitor (telnet, `monitor_port`): the CPU's commands and
     /// every O2 device's, through the bus.
     monitor: Arc<crate::monitor::Monitor>,
@@ -123,17 +117,14 @@ pub struct O2Machine {
     nat: Option<(Arc<crate::net::NatControl>, (std::net::Ipv4Addr, std::net::Ipv4Addr, std::net::Ipv4Addr))>,
     /// Guest frames the network backend has processed.
     frames: Option<Arc<std::sync::atomic::AtomicU64>>,
-    /// The guest switching the machine off, for the machine-events thread.
-    events: std::sync::mpsc::SyncSender<MachineEvent>,
-    event_rx: Option<std::sync::mpsc::Receiver<MachineEvent>>,
-    /// Set once that thread runs; until then the service loop exits the
-    /// process itself on a power-off, as it always has.
-    controller_up: Arc<AtomicBool>,
+    /// The guest resetting the machine or switching it off (CRIME's cold
+    /// reset, the RTC's power-off), for the machine-events thread.
+    event_rx: Option<crate::traits::MachineEventQueue>,
     controller_slot: Option<MachineSlot>,
     /// The batch hook's place in the boot (see [`BootState`]).
     boot: Arc<BootState>,
-    /// Set while the machine is stopped: the service thread leaves the
-    /// devices alone, so nothing changes memory under a snapshot.
+    /// Set while the machine is stopped: the display raises no timing
+    /// interrupts, so nothing changes under a snapshot.
     paused: Arc<AtomicBool>,
     /// The disks as a snapshot records them, to refuse one taken on others.
     disks: Vec<crate::snapshot::DiskRef>,
@@ -145,76 +136,98 @@ pub struct O2Machine {
     /// `Workstation::lifecycle`); never `Running`, which `status` reads from
     /// the CPU.
     lifecycle: crate::machine_state::GuestState,
+    /// The last snapshot loaded, for `parent` and `rollback`.
+    restored: crate::snapshot::Restored,
 }
 
 /// What an O2 snapshot's manifest names as its machine.
 const SNAPSHOT_MACHINE: &str = "o2_ip32";
 
 /// The PROM image tried when `prom` is left at the shared default: the last
-/// release's, named as SGI shipped it. The O2 has no embedded PROM.
+/// release's, named as SGI shipped it. The 4.18 image is also built in.
 pub const O2_PROM_FILE: &str = "ip32prom.rev4.18.bin";
 
-/// CP0 Count when `[clock] fixed_mhz` is unset: half of a 180 MHz CPU.
-pub const O2_COUNT_MHZ: f64 = 90.0;
+/// The processors an O2 shipped with, the default first.
+pub const CPUS: &[&Part] = &[&parts::R5000_180, &parts::R10000_250, &parts::R12000_400];
+
+/// The O2's slots.
+pub(crate) fn slots(s: &mut Vec<crate::topology::MachineSlot>) {
+    crate::topology::pci_bus_slots(s, "pci0", "O2 system board", crate::ip32::PCI0_SLOTS);
+    crate::topology::fixed_slot(s, "gbe", "CRIME/GBE", &["graphics"]);
+    crate::topology::fixed_slot(s, "mace", "mace", &[]);
+    crate::topology::open_slot(s, "mace/ethernet", &[crate::topology::DeviceFamily::Net], &["ethernet"]);
+    crate::topology::open_slot(s, "mace/audio", &[crate::topology::DeviceFamily::Audio], &["audio"]);
+}
+
 
 impl O2Machine {
     pub fn new(cfg: &MachineConfig) -> Result<Self, String> {
+        let part = MachineProfile::O2Ip32.part(cfg.machine.cpu.as_deref())?;
         let o2 = &cfg.o2;
-        // `prom`, or the last release's file when `prom` is the shared default
-        // and that file is not there: there is no embedded O2 PROM.
-        let prom_path = MachineProfile::O2Ip32.prom_path(&cfg.prom);
-        let prom = std::fs::read(&prom_path)
-            .map_err(|e| format!("O2 PROM {prom_path}: {e} (set `prom` to the O2 PROM image; 4.18 is the last release)"))?;
+        // `prom`, else the last release's file name, else the PROM built into
+        // iris.
+        let hint = "set `prom` to the O2 PROM image; 4.18 is the last release";
+        let size = PROM_SIZE as usize;
+        let loaded = prom_image::resolve(MachineProfile::O2Ip32, &cfg.prom, size).map_err(|e| format!("O2 {e} ({hint})"))?;
+        let name = loaded.name();
+        let mut prom = loaded.bytes;
+        // A raw file is the whole flash. A shorter payload came out of the
+        // installer's header, and the rest of the part reads erased.
+        let file_len = loaded.source.as_ref().map_or(0, |p| std::fs::metadata(p).map_or(0, |m| m.len()));
+        if prom.len() != size && prom.len() as u64 == file_len {
+            return Err(format!("O2 PROM {}: {file_len} bytes is not a whole {size}-byte flash ({hint})", name));
+        }
+        prom.resize(size, 0xff);
         // `banks`: the kit in each DIMM pair from A (validate checked them).
         let kits = cfg.o2_kits();
         let mem = O2Memory::from_kits(&kits)?;
         // The PROM's flash, and so its environment, lives in `nvram`.
-        // `[network] mac` is the address in the 1-Wire ID chip. `headless`:
-        // no keyboard, so the PROM and the OS take the serial console, as on
-        // an O2 booted without one. The GBE stays: it is part of every O2.
-        let mac = match cfg.network.mac.as_deref() {
-            Some(mac) => Some(crate::config::parse_mac(mac).map_err(|e| format!("network.mac: {e}"))?),
-            None => None,
-        };
-        // The SCSI devices, from the same `[scsi.N]` tables as the other
-        // machines; `controller` is the bus (0 internal, 1 external). The
-        // buses are filled before the controllers exist.
+        // The net entry's `mac` is the address in the 1-Wire ID chip. With no keyboard
+        // placed the PROM and the OS take the serial console, as on an O2
+        // booted without one. The GBE stays: it is part of every O2.
+        let mac = cfg.net_end().mac.as_deref().map(crate::config::parse_mac).transpose()?;
+        // The SCSI devices: scsi0 is the internal bus, scsi1 the external
+        // one. The buses are filled before the controllers exist.
         let scsi = [crate::dev::aic7880::Aic7880::new_bus(), crate::dev::aic7880::Aic7880::new_bus()];
-        let attached = crate::scsi::attach_from_config(cfg, Some("ip32"), &|c| {
-            scsi.get(c as usize)
-                .ok_or_else(|| format!("controller {c} (an O2 has controllers 0 and 1)"))
-        })?;
+        let mut resolved = crate::topology::DevicePlacement::new(cfg)?;
+        let attached = crate::scsi::attach_from_config(cfg, Some("ip32"), &resolved, &[&scsi[0], &scsi[1]])?;
         let opts = Ip32Options {
             scsi: Some(scsi),
             flash_file: Some(cfg.nvram.clone().into()),
-            keyboard: (!cfg.headless).then_some(o2.mouse),
+            keyboard: resolved.keyboard().is_some().then_some(o2.mouse),
             mac,
+            // Beside the flash, as the clock reference is beside its image.
+            rtc_file: Some(format!("{}.rtc", cfg.nvram).into()),
+            rtc_offset: cfg.rtc_offset,
         };
-        let bus = Ip32Bus::with_options(mem, prom, opts);
+        let timer_manager = Arc::new(TimerManager::new());
+        let bus = Ip32Bus::with_options(mem, prom, opts, &timer_manager);
         // MACE audio plays through the host unless audio is off.
         if !cfg.no_audio {
-            bus.mace.audio.enable_output(cfg.audio.clone());
+            bus.mace.audio.enable_output(cfg.audio());
         }
         if let Some(d) = attached.daynaports.first() {
             return Err(format!("{}: kind = \"daynaport\" is not available on the O2", crate::config::scsi_label(d.controller, d.id)));
         }
+        if cfg.has_device("qla2200") {
+            return Err("[[devices]] qla2200: the O2 does not model a Fibre Channel adapter".into());
+        }
+        resolved.bind_pci("pci0", bus.mace.pci.bus().clone())?;
+        let cards = resolved.build_cards(cfg, &timer_manager)?;
+        let card_disks = cards.disk_refs();
+        let _ = bus.cards.set(cards);
         let scratch_path = attached.scratch;
         eprintln!(
             "iris: O2 with {} MB ({}), {}",
             kits.iter().sum::<u32>(),
             kits.iter().map(|k| format!("{k}")).collect::<Vec<_>>().join("+"),
-            if cfg.headless { "serial console" } else { "graphics console" }
+            if resolved.keyboard().is_some() { "graphics console" } else { "serial console" }
         );
-        // The console UART's host end: in CI mode the in-process backend
-        // the CI socket types into, otherwise TCP on `serial_port_a` (as the
-        // Indy's channel A), either teed to `serial_log` when one is set. The
-        // second port serves TCP on `serial_port_b`.
+        // The first UART is the console unless `machine.console` names the second.
         let ci_serial = cfg.ci.then(|| Arc::new(crate::dev::serial_host::CiSerialBackend::new()));
-        let (console, second) = crate::dev::serial_host::console_backends(cfg, "O2", ci_serial.as_ref());
-        bus.mace.com0.set_backend(console);
-        if let Some(b) = second {
-            bus.mace.com1.set_backend(b);
-        }
+        let serial = |board, n| crate::dev::serial_dev::connect(cfg, "O2", board, n, ci_serial.as_ref(), None);
+        bus.mace.com0.set_backend(serial("MACE UART 0", 1)?);
+        bus.mace.com1.set_backend(serial("MACE UART 1", 2)?);
         // The Ethernet on the NAT gateway `[network]` describes (`mode =
         // "off"` leaves it unplugged; validate refuses pcap here for now).
         let (mut nat, mut frames) = (None, None);
@@ -230,100 +243,85 @@ impl O2Machine {
             bus.mace.mec.attach(link);
         }
 
-        let timer_manager = Arc::new(TimerManager::new());
         let sysad: Arc<dyn BusDevice> = bus.phys.clone();
         let arcs_fpu = o2.arcs_fpu;
-        // `[clock] fixed_mhz` is CP0 Count; the CPU clock the PROM measures
-        // and reports is twice it.
-        let count_mhz = cfg.clock.fixed_mhz.unwrap_or(O2_COUNT_MHZ);
-        let cpu_mhz = (count_mhz * 2.0).round().max(1.0) as u32;
+        // The CPU clock the PROM measures and reports is twice Count.
+        let count_hz = cfg.clock.count_hz(part);
+        let cpu_mhz = (count_hz as f64 * 2.0 / 1e6).round().max(1.0) as u32;
         let boot = Arc::new(BootState::new());
         let memory = Arc::new(crate::ip32::memory_map());
-        let cpu: Arc<dyn CpuDevice> = match cfg.machine.cpu {
-            CpuModel::R10000 => Self::build_cpu::<R10000O2ShadowCache>(memory.clone(), sysad, &timer_manager, arcs_fpu, cpu_mhz, boot.clone(), bus.ram.clone()),
-            CpuModel::R5000 => Self::build_cpu::<R5000ShadowCache>(memory.clone(), sysad, &timer_manager, arcs_fpu, cpu_mhz, boot.clone(), bus.ram.clone()),
-            CpuModel::R4400 => return Err("an O2 has an R5000 or an R10000 ([machine] cpu)".into()),
-        };
+        let cpu: Arc<dyn CpuDevice> =
+            Self::build_cpu(part, memory.clone(), sysad, &timer_manager, arcs_fpu, count_hz, boot.clone(), (cfg.machine.prid, cfg.machine.fpu_prid, cfg.clock_ec()?));
+        let world = Arc::new(crate::cpu::smp::World::new());
+        world.set_slots(vec![cpu.park_slot()]);
+        bus.ram.set_world(world.clone());
+        // The CPU's pool flushes through this world too: a CPU belongs to one.
+        #[cfg(feature = "jitv2")]
+        cpu.share_jitv2(cpu.jitv2(), world.clone(), 0, 0);
 
-        // ppmem: the CPU's cache and the JIT reach RAM through the memory's
-        // window, publishing the mapped bitmap into the CPU's own fields, as
-        // the Indigo2 does. Remaps happen on the CPU thread (a CRIME bank
-        // control write), which is the window's contract.
+        // ppmem: the CPU's cache and the JIT reach RAM through a cached view
+        // of the memory's window, publishing its bitmap into the CPU's own
+        // fields, as the Indigo2 does. Remaps happen on the CPU thread (a
+        // CRIME bank control write), which is the window's contract.
         {
-            use crate::ppmem::MappedMemory;
             let sp = bus.phys.ppmem_space().ok_or("ppmem: the O2 needs its memory window")?;
+            let v = sp
+                .add_cached_view(&[cpu.ppmem_bitmap_ptr(), cpu.tcache_bitmap_ptr()])
+                .map_err(|e| format!("ppmem: the CPU's cached view: {e}"))?;
             unsafe {
-                sp.set_bitmap_sink(cpu.ppmem_bitmap_ptr());
-                cpu.set_tcache_window(sp.window_base());
-                let bitmap = cpu.tcache_bitmap_ptr();
-                if !bitmap.is_null() {
-                    sp.set_bitmap_sink2(bitmap);
-                }
+                cpu.set_tcache_window(sp.view_base(v));
+                cpu.set_cached_view(sp, v);
+                sp.add_key_sink(v, cpu.tcache_key_ptr());
                 #[cfg(feature = "jitv2")]
-                cpu.set_tcache_gen_window(sp.gen_window_base());
+                {
+                    use crate::ppmem::MappedMemory;
+                    cpu.set_tcache_gen_window(sp.gen_window_base());
+                }
             }
-            // The bus's direct paths read the same bitmap.
-            bus.phys.resync_ppmem_bitmap();
         }
 
         // After the windows above: each compile worker takes the cache's
         // geometry once, as it starts, and without the windows that geometry
         // has no inline load or store path.
         #[cfg(feature = "jitv2")]
-        {
-            let cpu_device: Arc<dyn Device> = cpu.clone().as_device();
-            let jit = cpu.jitv2();
-            let mut g = jit.lock();
-            g.compile_queue.set_thread_count(cfg.jitv2.threads.max(1));
-            g.compile_queue.set_cpu(Arc::downgrade(&cpu_device));
-            g.compile_queue.set_owner(Arc::downgrade(&jit));
-            // Not under lockstep, as on the other machines: lockstep compiles
-            // inline on the CPU thread, and a running pool both owns the
-            // Codegen inline needs and deadlocks the CPU thread's flush (its
-            // join waits on workers parked on the Jitv2 lock it holds).
-            #[cfg(not(feature = "jitv2_lockstep"))]
-            {
-                let stats = g.stats.clone();
-                g.compile_queue.start(bus.phys.clone() as Arc<dyn BusDevice>, stats);
-            }
-            // The compile pool keeps only a weak handle on the CPU.
-            std::mem::forget(cpu_device);
-        }
+        crate::cpu::jitv2::jitv2::attach_pool(&cpu, cfg.jitv2_pool_size(), cfg.jitv2.compile, bus.phys.clone(), world);
 
         // CRIME's output is the CPU's IP2, pushed the moment it changes.
-        bus.mace.ust.use_host_clock();
         bus.connect_cpu_irq(crate::irq::IrqLine::new(Arc::new(CpuIrq(cpu.clone().as_device())), 2));
 
-        bus.gbe.use_cpu_clock(cpu.cycles_ptr(), cpu_mhz);
         // CRIME's rendering engine draws on its own thread, fed through
-        // its interface buffer.
+        // its interface buffer, with workers drawing the blocks it walks.
+        bus.crime.re.set_threads(cfg.graphics_threads(), cfg.graphics.tile);
         bus.crime.re.start(bus.clone(), |b: &Ip32Bus| &b.crime.re);
-        let running = Arc::new(AtomicBool::new(false));
-        let status = crate::disp::StatusSource::new(bus.mace.id.heartbeat.clone(), cpu.fasttick_count());
+        let status = crate::status::MachineStatus::new(bus.mace.id.heartbeat.clone(), cpu.fasttick_count());
+        status.set_scsi_wide(true);
         status.set_cpu_cycles(cpu.cycles_ptr());
         status.set_count_hz(cpu.count_hz_atomic());
-        let display = Arc::new(O2Display::new(bus.clone(), status, running.clone()));
-        if let Some(port) = o2.control_port {
-            match std::net::TcpListener::bind(("127.0.0.1", port)) {
-                Ok(l) => {
-                    eprintln!("iris: O2 control on 127.0.0.1:{port} (the monitor's `o2` commands; `help o2` there lists them)");
-                    let bus = bus.clone();
-                    std::thread::Builder::new().name("O2-Control".into()).spawn(move || control_server(l, bus)).unwrap();
-                }
-                Err(e) => eprintln!("iris: O2 control port {port}: {e}"),
-            }
-        }
+        // The O2's clock is CP0 Compare: publish the rate it programs.
+        cpu.publish_tick_rate(status.cpu(0).tick_rate());
+        let paused = Arc::new(AtomicBool::new(false));
+        // GBE's timing interrupts come at their lines from the timer thread.
+        status.refresh().set_timers(timer_manager.clone());
+        let display = Arc::new(O2Display::new(bus.clone(), status.clone(), paused.clone()));
+        let head: Arc<dyn crate::display::Head> = display.clone();
+        display.head.attach(Arc::downgrade(&head));
         // The shared monitor, as the other machines have it: the CPU's
         // commands (registers, breakpoints, memory) and the O2's devices'.
         let monitor = crate::monitor::Monitor::new();
-        monitor.register_device(crate::devlog::init_devlog());
+        monitor.register_device(Arc::new(crate::devlog::LogDevice));
+        monitor.register_device(status.clone());
         monitor.register_device(Arc::new(crate::cpu::cpu_monitor::CpuMonitor::new(vec![cpu.clone()])));
         monitor.register_device(bus.clone());
+        let mace_pci = bus.mace.pci.clone();
+        monitor.register_device(crate::pci::pci_host_commands("MACE", &[bus.mace.pci.bus()], Some(Box::new(move |w| mace_pci.write_status(w)))));
         // `phys`: the physical bus's decode table, memory and traces.
         monitor.register_device(bus.phys.clone());
         // The SCSI controllers' `scsi`/`scsi1` and `cow`/`cow1`.
         for ctl in bus.scsi.lock().unwrap().iter() {
             monitor.register_device(ctl.clone());
+        }
+        for c in bus.cards.get().into_iter().flat_map(|c| c.devices()) {
+            monitor.register_device(c);
         }
         monitor.register_device(Arc::new(O2Control::new(bus.clone())));
         #[cfg(feature = "perfetto")]
@@ -333,100 +331,109 @@ impl O2Machine {
         }
         let monitor_port = cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT);
 
-        let (events, event_rx) = std::sync::mpsc::sync_channel(4);
-        // A snapshot's disks by slot (controller * 16 + id) and size.
-        let disks: Vec<crate::snapshot::DiskRef> = attached.tables.iter()
-            .filter(|t| !t.is_cdrom)
-            .map(|t| crate::snapshot::DiskRef { id: t.slot, path: t.path.clone(), size_bytes: t.size_bytes })
-            .collect();
+        let (events, event_rx) = crate::traits::MachineEvents::channel(4);
+        // A cold reset through CRIME (NetBSD's reboot) is a hard reset: the
+        // CPU starts again at the reset vector with every device as at
+        // power-on. The RTC's power-off ends the machine.
+        let reset = events.clone();
+        bus.crime.regs.on_cold_reset(Box::new(move || {
+            eprintln!("iris: the O2 reset itself (CRIME cold reset)");
+            let _ = reset.try_send(MachineEvent::HardReset);
+        }));
+        bus.mace.rtc.connect_events(events);
+        let pump = O2Pump::new(bus.clone(), &timer_manager);
+        // A snapshot's disks by slot and size.
+        let mut disks = crate::snapshot::DiskRef::from_tables(&attached.tables, false);
+        disks.extend(card_disks);
         Ok(Self {
             memory,
             bus,
             cpu,
             timer_manager,
             display,
-            running,
-            threads: Vec::new(),
+            pump,
             monitor: Arc::new(monitor),
             monitor_port,
             ci_serial,
             nat,
             frames,
-            events,
             event_rx: Some(event_rx),
-            controller_up: Arc::new(AtomicBool::new(false)),
             controller_slot: None,
             boot,
-            paused: Arc::new(AtomicBool::new(false)),
+            paused,
             lifecycle: crate::machine_state::GuestState::Idle,
             disks,
             flash_path: Some(cfg.nvram.clone()),
             scratch_path,
+            restored: Default::default(),
         })
     }
 
-    fn build_cpu<C>(memory: Arc<crate::memory_map::MemoryMap>, sysad: Arc<dyn BusDevice>, tm: &Arc<TimerManager>, arcs_fpu: bool, mhz: u32, boot: Arc<BootState>,
-                    ram: Arc<O2Memory>) -> Arc<dyn CpuDevice>
-    where
-        C: crate::cpu::mips_cache_v2::CpuModel + MipsCache + From<Arc<dyn BusDevice>> + 'static,
-        MipsCpu<MipsTlb, C>: CpuDevice,
-    {
-        let cfg = MipsCpuConfig::for_model::<C>(memory);
-        let tlb = MipsTlb::new(cfg.tlb_entries);
-        let mut exec: MipsExecutor<MipsTlb, C> = MipsExecutor::new(sysad, tlb, &cfg);
-        exec.cache.set_pd_tag_store_hook(Box::new(move |tag| ram.stack_tag_store(tag)));
-        exec.core.set_timer_manager(tm.clone());
-        // Count runs at half the pipeline clock on both CPUs.
-        exec.core.set_count_hz(mhz.max(1) as u64 * 500_000);
-        // The no-ECC alias of memory reaches memory, not the PCI window the
-        // bus decodes at the same low 32 bits.
-        exec.phys_alias = Some((NO_ECC_BASE, RAM_WINDOW_SIZE as u64, RAM_BASE as u64));
-        // CRIME's decode, like the MC's, is modelled on the low 32 bits.
-        exec.phys_mask = u32::MAX as u64;
-        exec.batch_hook = Some(Box::new(move |exec: &mut MipsExecutor<MipsTlb, C>| {
-            let pc = exec.core.pc as u32;
-            LAST_PC.store(pc, Ordering::Relaxed);
-            BATCHES.fetch_add(1, Ordering::Relaxed);
-            for (slot, v) in LAST_REGS.iter().zip(exec.core.gpr.iter()) {
-                slot.store(*v, Ordering::Relaxed);
-            }
-            LAST_REGS[32].store(exec.core.cp0_status as u64, Ordering::Relaxed);
-            LAST_REGS[33].store(exec.core.cp0_cause as u64, Ordering::Relaxed);
-            LAST_REGS[34].store(exec.core.cp0_epc, Ordering::Relaxed);
-            LAST_REGS[35].store(exec.core.cp0_badvaddr, Ordering::Relaxed);
-            // The timer, for the input stall: Count as last materialized,
-            // Compare, the pending-interrupt word and the Compare-match count.
-            LAST_REGS[36].store(exec.core.cp0_count, Ordering::Relaxed);
-            LAST_REGS[37].store(exec.core.cp0_compare, Ordering::Relaxed);
-            LAST_REGS[38].store(exec.core.hot.interrupts.load(Ordering::Relaxed), Ordering::Relaxed);
-            LAST_REGS[39].store(exec.core.fasttick_count.load(Ordering::Relaxed), Ordering::Relaxed);
-            // Instructions retired, for an idle-MIPS reading over the control port.
-            LAST_REGS[40].store(exec.core.hot.cycles, Ordering::Relaxed);
-            LAST_REGS[41].store(exec.core.cp0_config as u64, Ordering::Relaxed);
-            if !boot.post_done.load(Ordering::Relaxed) {
-                // POST is over once the firmware it loaded into RAM runs.
-                if in_loaded_firmware(pc) {
-                    boot.post_done.store(true, Ordering::Relaxed);
-                } else {
-                    return;
+    #[allow(clippy::too_many_arguments)]
+    fn build_cpu(part: &'static crate::cpu::parts::Part, memory: Arc<crate::memory_map::MemoryMap>, sysad: Arc<dyn BusDevice>, tm: &Arc<TimerManager>, arcs_fpu: bool, count_hz: u64, boot: Arc<BootState>,
+                    ids: (Option<u32>, Option<u32>, Option<u32>)) -> Arc<dyn CpuDevice> {
+        let tm = tm.clone();
+        crate::cpu::build::build(crate::cpu::build::CpuSpec {
+            o2: true,
+            ids: (ids.0, ids.1),
+            clock_ec: ids.2,
+            core: Some(Box::new(move |core| {
+                core.set_timer_manager(tm);
+                // Count runs at half the pipeline clock on both CPUs.
+                core.set_count_hz(count_hz.max(1));
+            })),
+            // The no-ECC alias of memory reaches memory, not the PCI window the
+            // bus decodes at the same low 32 bits.
+            phys_alias: Some((NO_ECC_BASE, RAM_WINDOW_SIZE as u64, RAM_BASE as u64)),
+            // MACE's 64-bit PCI memory window is PCI, whatever its low 32 bits.
+            phys_alias_bypass: Some((PCI_MEM_64_BASE, PCI_MEM_64_SIZE)),
+            // CRIME's decode, like the MC's, is modelled on the low 32 bits.
+            phys_mask: Some(u32::MAX as u64),
+            batch_hook: Some(Box::new(move |exec| {
+                let pc = exec.core().pc as u32;
+                LAST_PC.store(pc, Ordering::Relaxed);
+                BATCHES.fetch_add(1, Ordering::Relaxed);
+                for (slot, v) in LAST_REGS.iter().zip(exec.core().gpr.iter()) {
+                    slot.store(*v, Ordering::Relaxed);
                 }
-            }
-            let fw = in_firmware(pc);
-            if fw != boot.inside.load(Ordering::Relaxed) {
-                boot.inside.store(fw, Ordering::Relaxed);
-                if arcs_fpu {
-                    const CU1: u32 = 1 << 29;
-                    if fw {
-                        boot.cu1_saved.store(exec.core.cp0_status & CU1, Ordering::Relaxed);
-                        exec.core.cp0_status |= CU1;
+                LAST_REGS[32].store(exec.core().cp0_status as u64, Ordering::Relaxed);
+                LAST_REGS[33].store(exec.core().cp0_cause as u64, Ordering::Relaxed);
+                LAST_REGS[34].store(exec.core().cp0_epc, Ordering::Relaxed);
+                LAST_REGS[35].store(exec.core().cp0_badvaddr, Ordering::Relaxed);
+                // The timer, for the input stall: Count as last materialized,
+                // Compare, the pending-interrupt word and the Compare-match count.
+                LAST_REGS[36].store(exec.core().cp0_count, Ordering::Relaxed);
+                LAST_REGS[37].store(exec.core().cp0_compare, Ordering::Relaxed);
+                LAST_REGS[38].store(exec.core().hot.interrupts.load(Ordering::Relaxed), Ordering::Relaxed);
+                LAST_REGS[39].store(exec.core().fasttick_count.load(Ordering::Relaxed), Ordering::Relaxed);
+                // Instructions retired, for an idle-MIPS reading from `o2 regs`.
+                LAST_REGS[40].store(exec.core().hot.cycles, Ordering::Relaxed);
+                LAST_REGS[41].store(exec.core().cp0_config as u64, Ordering::Relaxed);
+                if !boot.post_done.load(Ordering::Relaxed) {
+                    // POST is over once the firmware it loaded into RAM runs.
+                    if in_loaded_firmware(pc) {
+                        boot.post_done.store(true, Ordering::Relaxed);
                     } else {
-                        exec.core.cp0_status = (exec.core.cp0_status & !CU1) | boot.cu1_saved.load(Ordering::Relaxed);
+                        return;
                     }
-                    exec.resync_privilege_state();
                 }
-            }
-        }));
-        Arc::new(MipsCpu::new(exec))
+                let fw = in_firmware(pc);
+                if fw != boot.inside.load(Ordering::Relaxed) {
+                    boot.inside.store(fw, Ordering::Relaxed);
+                    if arcs_fpu {
+                        const CU1: u32 = 1 << 29;
+                        if fw {
+                            boot.cu1_saved.store(exec.core().cp0_status & CU1, Ordering::Relaxed);
+                            exec.core().cp0_status |= CU1;
+                        } else {
+                            exec.core().cp0_status = (exec.core().cp0_status & !CU1) | boot.cu1_saved.load(Ordering::Relaxed);
+                        }
+                        exec.resync_privilege_state();
+                    }
+                }
+            })),
+            ..crate::cpu::build::CpuSpec::new(part, sysad, memory)
+        })
     }
 
     pub fn start(&mut self) {
@@ -435,105 +442,28 @@ impl O2Machine {
         if let Ok(starting) = self.lifecycle.transition(crate::machine_state::GuestState::Starting) {
             self.lifecycle = starting;
         }
-        self.running.store(true, Ordering::SeqCst);
+        self.timer_manager.clock().start();
         self.monitor.clone().start_server(format!("127.0.0.1:{}", self.monitor_port));
-        let d = self.display.clone();
-        self.threads.push(std::thread::Builder::new().name("O2-Display".into()).spawn(move || d.display_loop()).unwrap());
-        let bus = self.bus.clone();
-        let cpu = self.cpu.clone();
-        let running = self.running.clone();
-        let events = (self.events.clone(), self.controller_up.clone());
-        let paused = self.paused.clone();
+        self.display.head.start();
         self.start_scsi();
-        self.threads.push(
-            std::thread::Builder::new()
-                .name("O2-Service".into())
-                .spawn(move || Self::service_loop(bus, cpu, running, paused, events))
-                .unwrap(),
-        );
+        self.run_uarts(true);
+        self.pump.start();
+        self.bus.mace.mec.start();
         // CI mode: the harness starts the CPU (`iris-ci start`).
         if self.ci_serial.is_none() {
             self.cpu.clone().as_device().start();
         }
     }
 
-    /// Device interrupts the guest did not cause by an access (network
-    /// frames, keys), typing scripts, and the guest's power switch.
-    fn service_loop(
-        bus: Arc<Ip32Bus>,
-        cpu: Arc<dyn CpuDevice>,
-        running: Arc<AtomicBool>,
-        paused: Arc<AtomicBool>,
-        (events, controller_up): (std::sync::mpsc::SyncSender<MachineEvent>, Arc<AtomicBool>),
-    ) {
-        let dev = cpu.clone().as_device();
-        // The PROM's environment lives in its flash: save it once the guest
-        // has written there (setenv) and the writing has stopped.
-        let mut flash_seen = bus.flash_writes();
-        let mut flash_check = Instant::now();
-        // How long to sleep between service passes. While CRIME is
-        // interrupting the machine is busy, so keep the tight 100 µs poll;
-        // while it is quiet back off to 2 ms so an idle machine costs ~500
-        // wakeups/s instead of 10 000. The backoff only adds latency to
-        // asynchronous input (a typed key, a frame from the network) —
-        // and while any of that is flowing, its interrupts keep the poll
-        // at 100 µs anyway.
-        const SERVICE_POLL: Duration = Duration::from_micros(100);
-        const SERVICE_POLL_IDLE: Duration = Duration::from_millis(2);
-        let mut poll = SERVICE_POLL;
-        while running.load(Ordering::Relaxed) {
-            if paused.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            if flash_check.elapsed() >= Duration::from_secs(2) {
-                flash_check = Instant::now();
-                let n = bus.flash_writes();
-                if n != flash_seen {
-                    flash_seen = n;
-                    bus.save_flash();
-                }
-            }
-            // Frames from the network, and any line that changed without a
-            // register access (a disk finishing, a key from the window).
-            let interrupting = bus.service();
-            poll = if interrupting { SERVICE_POLL } else {
-                (poll * 2).min(SERVICE_POLL_IDLE)
-            };
-            // A cold reset through CRIME (NetBSD's reboot): the CPU starts
-            // again at the reset vector with every device as at power-on.
-            if bus.crime.regs.take_reset_request() {
-                eprintln!("iris: the O2 reset itself (CRIME cold reset)");
-                dev.stop();
-                crate::traits::Resettable::power_on(&*cpu);
-                bus.power_on();
-                dev.start();
-            }
-            if bus.mace.rtc.powered_off() {
-                eprintln!("iris: the O2 switched itself off");
-                dev.stop();
-                bus.save_flash();
-                // The machine-events thread stops the machine and exits,
-                // unless the host embeds iris (IRIS_NO_EXIT_ON_POWEROFF).
-                if controller_up.load(Ordering::SeqCst) && events.try_send(MachineEvent::PowerOff).is_ok() {
-                    return;
-                }
-                running.store(false, Ordering::SeqCst);
-                crate::workstation::exit_process("power-off", 0, || {
-                    crate::workstation::flushed(bus.flush_disks(), "power-off")
-                });
-            }
-            std::thread::sleep(poll);
-        }
-    }
-
-    /// Stop the CPU, hold the service thread off the devices, let the
+    /// Stop the CPU, the pump and the Ethernet's receive thread, let the
     /// rendering engine finish what it was given, and save the PROM's flash.
     /// The display thread and the monitor run on until the machine is
-    /// dropped; [`Self::restart_peripherals`] lets the service thread go.
+    /// dropped; [`Self::restart_peripherals`] starts the rest again.
     pub fn stop(&mut self) {
         self.cpu.clone().as_device().stop();
         self.paused.store(true, Ordering::SeqCst);
+        self.pump.stop();
+        self.bus.mace.mec.stop();
         // The guest clock points into this machine's CPU core.
         #[cfg(feature = "perfetto")]
         crate::perfetto::set_guest_cycles(None);
@@ -542,25 +472,43 @@ impl O2Machine {
         for ctl in self.bus.scsi.lock().unwrap().iter() {
             ctl.stop();
         }
+        for c in self.bus.cards.get().into_iter().flat_map(|c| c.devices()) {
+            c.stop();
+        }
         if !self.bus.crime.re.drain(Duration::from_secs(2)) {
             eprintln!("iris: O2 stopped with rendering engine writes still queued");
         }
         self.bus.save_flash();
+        self.bus.save_rtc();
         // Not through the display: this stop leaves the guest's writes durable
         // whatever follows it.
         if let Err(e) = self.bus.flush_disks() {
             eprintln!("iris: disk flush at stop failed: {e} (guest writes may be lost)");
         }
+        self.run_uarts(false);
+        self.timer_manager.clock().stop();
         // A machine that was never started has nothing to halt.
         if self.lifecycle != crate::machine_state::GuestState::Idle {
             self.lifecycle = crate::machine_state::GuestState::Halted;
         }
     }
 
-    /// Let the service thread look after the devices again.
+    /// Start the devices' own threads and timers again.
     pub fn restart_peripherals(&mut self) {
+        self.timer_manager.clock().start();
         self.paused.store(false, Ordering::SeqCst);
         self.start_scsi();
+        self.run_uarts(true);
+        self.pump.start();
+        self.bus.mace.mec.start();
+    }
+
+    /// The console UARTs' receive-timeout timers follow the machine.
+    fn run_uarts(&self, on: bool) {
+        use crate::traits::Device;
+        for com in [&self.bus.mace.com0, &self.bus.mace.com1] {
+            if on { com.start() } else { com.stop() }
+        }
     }
 
     /// Give each SCSI controller its own thread, so disk transfers do not
@@ -568,6 +516,9 @@ impl O2Machine {
     fn start_scsi(&self) {
         for ctl in self.bus.scsi.lock().unwrap().iter() {
             ctl.start();
+        }
+        for c in self.bus.cards.get().into_iter().flat_map(|c| c.devices()) {
+            c.start();
         }
     }
 
@@ -578,136 +529,6 @@ impl O2Machine {
         crate::traits::Resettable::power_on(&*self.cpu);
         self.bus.power_on();
         self.restart_peripherals();
-    }
-
-    /// Save the machine to `saves/<name>/`, then run on, as the Indy does.
-    /// The format is the Indy's: device state, memory in the shared chunk
-    /// store (all of it as bank 0), the copy-on-write disks' changes; plus
-    /// the flash and the batch hook's place in the boot. Disks without
-    /// `overlay` are not in it: restoring then pairs saved memory with
-    /// whatever the disk holds by then.
-    pub fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
-        self.stop();
-        let saved = self.write_snapshot(name);
-        self.restart_peripherals();
-        self.cpu.clone().as_device().start();
-        saved?;
-        println!("Snapshot saved to saves/{name}");
-        Ok(())
-    }
-
-    fn write_snapshot(&self, name: &str) -> Result<(), String> {
-        use crate::chunk_store::{put_words_as_chunks, ChunkStore};
-        use crate::snapshot::{ChunksManifest, Manifest, Snapshot};
-        use crate::traits::Saveable;
-        let snap = Snapshot::new(std::path::PathBuf::from("saves").join(name));
-        snap.ensure_dir().map_err(|e| e.to_string())?;
-        let mut manifest = Manifest::for_current_save();
-        manifest.machine = Some(SNAPSHOT_MACHINE.into());
-        manifest.disks = self.disks.clone();
-        manifest.nvram = self.flash_path.clone();
-        manifest.cpu_model = Some(self.cpu.model_name().to_string());
-        manifest.cpu_cache = Some(self.cpu.cache_kind().to_string());
-        snap.write_manifest(&manifest).map_err(|e| e.to_string())?;
-        let sv = manifest.schema_version;
-        snap.write_state("cpu", &self.cpu.save_state(), sv).map_err(|e| e.to_string())?;
-        snap.write_state("o2", &self.bus.save_state(), sv).map_err(|e| e.to_string())?;
-        snap.write_state("boot", &self.boot.save(), sv).map_err(|e| e.to_string())?;
-        snap.write_bin("flash.bin", &self.bus.flash_bytes()).map_err(|e| e.to_string())?;
-        let store = ChunkStore::new("saves");
-        let mut chunks = ChunksManifest::default();
-        chunks.bank_chunks[0] = put_bank_words(&store, &self.bus.ram)
-            .map_err(|e| format!("CAS memory put: {e}"))?;
-        snap.write_chunks_manifest(&chunks).map_err(|e| e.to_string())?;
-        for (i, ctl) in self.bus.scsi.lock().unwrap().iter().enumerate() {
-            let dir = snap.dir.join(format!("ctrl{i}"));
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-            let overlays = ctl.export_overlays(&dir).map_err(|e| format!("COW overlay export (controller {i}): {e}"))?;
-            snap.write_toml(&format!("cow{i}.toml"), &crate::machine::build_cow_table(overlays))
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
-    }
-
-    /// Restore the machine from `saves/<name>/` and run it. Everything is
-    /// read and checked before the machine is touched, so a snapshot that
-    /// does not fit (another machine, CPU, build, memory or disk) leaves it
-    /// as it was.
-    pub fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
-        let snap = self.read_snapshot(name)?;
-        self.stop();
-        let applied = self.apply_snapshot(snap);
-        self.restart_peripherals();
-        applied?;
-        self.cpu.clone().as_device().start();
-        println!("Snapshot loaded from saves/{name}");
-        Ok(())
-    }
-
-    fn read_snapshot(&self, name: &str) -> Result<O2Snapshot, String> {
-        use crate::chunk_store::{get_chunks_as_words, ChunkStore};
-        use crate::snapshot::{Snapshot, SCHEMA_VERSION};
-        let snap = Snapshot::new(std::path::PathBuf::from("saves").join(name));
-        let m = snap.read_manifest()?.ok_or_else(|| format!("saves/{name}: no snapshot.toml"))?;
-        if m.machine.as_deref() != Some(SNAPSHOT_MACHINE) {
-            return Err(format!("snapshot {name} is not of an O2"));
-        }
-        if m.host_arch != std::env::consts::ARCH {
-            return Err(format!("snapshot host_arch '{}' does not match current host '{}'", m.host_arch, std::env::consts::ARCH));
-        }
-        if m.schema_version > SCHEMA_VERSION {
-            return Err(format!("snapshot schema_version {} is newer than this iris build supports ({SCHEMA_VERSION})", m.schema_version));
-        }
-        if m.schema_version < SCHEMA_VERSION {
-            return Err(format!(
-                "snapshot {name} is schema {}; the O2's UART state changed shape in schema 5, so it cannot be restored",
-                m.schema_version
-            ));
-        }
-        // As the Indy: build, CPU and disks must match.
-        crate::snapshot::check_provenance(&m, self.cpu.model_name(), self.cpu.cache_kind(), &self.disks)?;
-        let sv = m.schema_version;
-        let state = |base: &str| snap.read_state(base, sv).map_err(|e| format!("{base}: {e}"));
-        let chunks = snap.read_chunks_manifest().map_err(|e| format!("chunks.bin: {e}"))?;
-        let memory = get_chunks_as_words(&ChunkStore::new("saves"), &chunks.bank_chunks[0])
-            .map_err(|e| format!("CAS memory get: {e}"))?;
-        if memory.len() * 4 != self.bus.ram.len() {
-            return Err(format!("snapshot memory is {} MB, this O2 has {} MB",
-                memory.len() >> 18, self.bus.ram.len() >> 20));
-        }
-        let ctrls = self.bus.scsi.lock().unwrap().len();
-        let overlays = (0..ctrls)
-            .map(|i| snap.read_toml(&format!("cow{i}.toml")).ok().map(|t| crate::machine::parse_cow_table(&t)))
-            .collect();
-        Ok(O2Snapshot {
-            cpu: state("cpu")?,
-            bus: state("o2")?,
-            boot: state("boot")?,
-            flash: snap.read_bin("flash.bin").map_err(|e| format!("flash.bin: {e}"))?,
-            memory,
-            overlays,
-            dir: snap.dir,
-        })
-    }
-
-    /// Put a read snapshot into the stopped machine: the hardware as at
-    /// power-on first, so nothing the snapshot does not hold is left over.
-    fn apply_snapshot(&mut self, s: O2Snapshot) -> Result<(), String> {
-        use crate::traits::{Resettable, Saveable};
-        Resettable::power_on(&*self.cpu);
-        self.bus.power_on();
-        self.cpu.load_state(&s.cpu)?;
-        self.bus.load_state(&s.bus)?;
-        self.boot.load(&s.boot);
-        self.bus.set_flash(&s.flash)?;
-        self.bus.ram.restore_words(&s.memory)?;
-        for (i, ctl) in self.bus.scsi.lock().unwrap().iter().enumerate() {
-            if let Some(Some(sets)) = s.overlays.get(i) {
-                ctl.import_overlays(&s.dir.join(format!("ctrl{i}")), sets)
-                    .map_err(|e| format!("COW overlay import (controller {i}): {e}"))?;
-            }
-        }
-        Ok(())
     }
 
     /// The shared slot (see [`MachineSlot`]) for this machine, created on
@@ -724,7 +545,11 @@ impl O2Machine {
         match self.bus.mace.ps2.devices() {
             Some(d) => d.clone(),
             // Serial console: a keyboard nothing reads.
-            None => Arc::new(crate::dev::ps2::Ps2Controller::new(None)),
+            None => {
+                let ps2 = crate::dev::ps2::Ps2Controller::new(None);
+                ps2.unplug_keyboard();
+                Arc::new(ps2)
+            }
         }
     }
 
@@ -737,16 +562,67 @@ impl O2Machine {
     }
 }
 
-/// A snapshot read and checked, ready to put into the machine.
-struct O2Snapshot {
-    cpu: toml::Value,
-    bus: toml::Value,
-    boot: toml::Value,
-    flash: Vec<u8>,
-    memory: Vec<u32>,
-    /// Each controller's copy-on-write sets, when the snapshot has them.
-    overlays: Vec<Option<Vec<(usize, Vec<u64>)>>>,
-    dir: std::path::PathBuf,
+/// What time does to MACE without a register access: audio and serial DMA
+/// move (`Ip32Bus::service`), on the machine's timer thread, every 100 us
+/// while CRIME interrupts or audio plays from a ring (IRIX keeps its write
+/// pointer only 2 ms ahead), backing off to every 2 ms while quiet. It
+/// also saves the PROM's flash once the guest has written there (setenv)
+/// and the writing has stopped. Machine time: a stopped machine pumps
+/// nothing.
+struct O2Pump {
+    bus: Arc<Ip32Bus>,
+    timer: crate::hptimer::Timer,
+    /// The interval to the next pass, in nanoseconds.
+    period: std::sync::atomic::AtomicU64,
+    /// Flash writes at the last look, and when that was.
+    flash_seen: std::sync::atomic::AtomicUsize,
+    flash_check: std::sync::atomic::AtomicU64,
+}
+
+impl O2Pump {
+    const TIGHT_NS: u64 = 100_000;
+    const IDLE_NS: u64 = 2_000_000;
+    const FLASH_SAVE_NS: u64 = 2_000_000_000;
+
+    fn new(bus: Arc<Ip32Bus>, tm: &Arc<TimerManager>) -> Arc<Self> {
+        let flash_seen = bus.flash_writes();
+        Arc::new_cyclic(|me| Self {
+            bus,
+            timer: crate::hptimer::Timer::new(tm, me, |p: &O2Pump, due| p.tick(due)),
+            period: std::sync::atomic::AtomicU64::new(Self::TIGHT_NS),
+            flash_seen: std::sync::atomic::AtomicUsize::new(flash_seen),
+            flash_check: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    fn start(&self) {
+        self.timer.set_due(Some(self.timer.now() + Self::TIGHT_NS));
+        self.timer.start();
+    }
+
+    /// Wait out a pass under way; none runs until `start`.
+    fn stop(&self) {
+        self.timer.stop();
+    }
+
+    fn tick(&self, due: u64) {
+        let busy = self.bus.service();
+        let period = if busy {
+            Self::TIGHT_NS
+        } else {
+            (self.period.load(Ordering::Relaxed) * 2).min(Self::IDLE_NS)
+        };
+        self.period.store(period, Ordering::Relaxed);
+        let now = self.timer.now().max(due);
+        if now >= self.flash_check.load(Ordering::Relaxed) + Self::FLASH_SAVE_NS {
+            self.flash_check.store(now, Ordering::Relaxed);
+            let n = self.bus.flash_writes();
+            if self.flash_seen.swap(n, Ordering::Relaxed) != n {
+                self.bus.save_flash();
+            }
+        }
+        self.timer.set_due(Some(now + period));
+    }
 }
 
 impl Drop for O2Machine {
@@ -756,18 +632,41 @@ impl Drop for O2Machine {
         if let Some(slot) = self.controller_slot.take() {
             slot.lock().0 = MachineRef::null();
         }
-        self.display.display_stop.request();
-        self.running.store(false, Ordering::SeqCst);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
+        // The CPU and its compile pool first: they reach the bus, which is
+        // freed once this returns.
+        self.cpu.clone().as_device().stop();
+        #[cfg(feature = "jitv2")]
+        crate::cpu::jitv2::Jitv2::stop_for_drop(&self.cpu.jitv2(), || self.cpu.clone().as_device().stop());
+        // The refresh thread lets go of the renderer here (`DisplayStop`).
+        self.display.head.stop();
+        self.pump.stop();
+        self.bus.mace.mec.stop();
         crate::workstation::flush_on_drop(self);
         self.monitor.shutdown();
+        // The rendering engine's thread runs from construction and holds the bus.
+        self.bus.crime.re.stop();
+        // A placed BAR's device holds the card, whose DMA memory owns the bus.
+        self.bus.phys.release_devices();
     }
 }
 
-/// The O2 as the front ends see it. The CI rollback and `--load-elf` are not
-/// there yet; the trait's defaults say so.
+/// The O2 as the front ends see it. `--load-elf` is not there yet; the
+/// trait's default says so.
+impl O2Machine {
+    /// Disk bus `bus` in the order of `disk_activity`: the AIC-7880s, then
+    /// each NVMe card.
+    fn with_disk_bus<R>(&self, bus: usize, f: impl FnOnce(&crate::scsi::ScsiBus) -> R) -> Option<R> {
+        use crate::scsi_monitor::ScsiTargets;
+        let controllers = self.bus.scsi.lock().unwrap().clone();
+        if let Some(c) = controllers.get(bus) {
+            return Some(f(c.bus()));
+        }
+        let cards = self.bus.cards.get()?;
+        let card = cards.nvme.get(bus - controllers.len())?;
+        Some(f(card.nvme.scsi_bus()))
+    }
+}
+
 impl Workstation for O2Machine {
     fn start(&mut self) { O2Machine::start(self) }
     fn stop(&mut self) { O2Machine::stop(self) }
@@ -781,13 +680,23 @@ impl Workstation for O2Machine {
         let events = self.event_rx.take();
         assert!(events.is_some(), "register_system_controller called twice");
         crate::workstation::register_system_controller(&self.monitor, slot, events);
-        self.controller_up.store(true, Ordering::SeqCst);
     }
-    fn monitor_addr(&self) -> Option<std::net::SocketAddr> { self.monitor.bound_addr() }
+    fn monitor(&self) -> &Arc<crate::monitor::Monitor> { &self.monitor }
+    /// The PROM's flash, where `setenv` keeps its settings, and the RTC's RAM,
+    /// written out now. The flash goes only to the file `nvram` names.
+    fn save_nvram(&self, path: Option<&str>) -> Result<String, String> {
+        if path.is_some() {
+            return Err("the O2 saves its flash only to the file `nvram` names".into());
+        }
+        let file = self.bus.flash_path().ok_or("no nvram file configured")?;
+        self.bus.save_flash();
+        self.bus.save_rtc();
+        Ok(file.display().to_string())
+    }
     fn lifecycle(&self) -> crate::machine_state::GuestState { self.lifecycle }
     fn set_lifecycle(&mut self, state: crate::machine_state::GuestState) { self.lifecycle = state; }
 
-    fn get_display(&self) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { Some(O2Machine::get_display(self)) }
+    fn display(&self, n: usize) -> Option<Arc<dyn crate::gfx_display::GfxDisplay>> { (n == 0).then(|| O2Machine::get_display(self)) }
     fn get_ps2(&self) -> Arc<crate::dev::ps2::Ps2Controller> { O2Machine::get_ps2(self) }
     fn register_monitor_device(&self, device: Arc<dyn crate::traits::Device>) { self.monitor.register_device(device); }
     fn get_timer_manager(&self) -> Arc<TimerManager> { O2Machine::get_timer_manager(self) }
@@ -803,18 +712,90 @@ impl Workstation for O2Machine {
     }
     fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
 
-    fn save_snapshot(&mut self, name: &str) -> Result<(), String> { O2Machine::save_snapshot(self, name) }
-    fn load_snapshot(&mut self, name: &str) -> Result<(), String> { O2Machine::load_snapshot(self, name) }
+    fn snapshot_refusal(&self) -> Option<String> {
+        self.bus.cards.get().and_then(|c| c.snapshot_blocker())
+    }
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        let cards = self.bus.cards.get();
+        let mut states = vec!["cpu".to_string(), "o2".into(), "boot".into()];
+        states.extend(cards.filter(|c| !c.is_empty()).map(|_| "cards".to_string()));
+        crate::snapshot::Layout {
+            machine: Some(SNAPSHOT_MACHINE),
+            disks: self.disks.clone(),
+            slots: cards.map(|c| c.manifest()).unwrap_or_default(),
+            nvram: self.flash_path.clone(),
+            cpu: (self.cpu.model_name().into(), self.cpu.cache_kind().into()),
+            states,
+            files: vec![("flash.bin".into(), self.bus.flash_bytes().len())],
+            memory: vec![self.bus.ram.len() / 4],
+            ..Default::default()
+        }
+    }
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
+        use crate::traits::Saveable;
+        let mut states = vec![("cpu".to_string(), self.cpu.save_state()), ("o2".into(), self.bus.save_state()), ("boot".into(), self.boot.save())];
+        states.extend(self.bus.cards.get().filter(|c| !c.is_empty()).map(|c| ("cards".to_string(), c.save_state())));
+        Ok(crate::snapshot::Image {
+            states,
+            files: vec![("flash.bin".into(), self.bus.flash_bytes())],
+            memory: self.bus.ram.bank_words().into_iter().map(|w| (0, w.into())).collect(),
+            ..Default::default()
+        })
+    }
+    fn apply_image(&mut self, image: &crate::snapshot::Image) -> Result<(), String> {
+        use crate::traits::{Resettable, Saveable};
+        Resettable::power_on(&*self.cpu);
+        self.bus.power_on();
+        self.cpu.load_state(image.state("cpu")?)?;
+        self.bus.load_state(image.state("o2")?)?;
+        if let Some(cards) = self.bus.cards.get() {
+            cards.load_state(image.state("cards").unwrap_or(&toml::Value::Table(Default::default())))?;
+        }
+        self.boot.load(image.state("boot")?);
+        self.bus.set_flash(image.file("flash.bin")?)?;
+        self.bus.ram.restore_words(&image.memory[0].1)
+    }
+    fn with_disk_buses(&self, f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        use crate::scsi_monitor::ScsiTargets;
+        let controllers = self.bus.scsi.lock().unwrap().clone();
+        let places = crate::topology::scsi_buses(&MachineProfile::O2Ip32.slots()).into_iter().map(|b| b.1);
+        f(&crate::snapshot::disk_buses(places, controllers.iter().map(|c| c.scsi_bus()), self.bus.cards.get()))
+    }
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> {
+        Some(&mut self.restored)
+    }
 
     fn scratch_path(&self) -> Option<&std::path::Path> { self.scratch_path.as_deref() }
-    /// Disc changes on the internal bus (controller 0), as the Indigo2 offers
-    /// its first controller.
     fn disc_changer(&self) -> Option<Arc<dyn crate::workstation::DiscChanger>> {
-        self.bus.scsi.lock().unwrap().first().map(|c| c.clone() as Arc<dyn crate::workstation::DiscChanger>)
+        let ctls = self.bus.scsi.lock().unwrap().iter().map(|c| c.clone() as _).collect();
+        Some(Arc::new(crate::workstation::DiscChangers(ctls)))
+    }
+    /// The same `/CDROM` remount the Indy types: controller 0 is `dks0` to
+    /// IRIX on the O2 as well.
+    fn remount_cdrom_guest(&self, scsi_id: u8) {
+        let script = crate::machine::Machine::irix_cdrom_remount_command(scsi_id);
+        eprintln!("IRIX: remount /CDROM for SCSI #{scsi_id} (console shell must be active)");
+        self.inject_serial_console(script.as_bytes());
     }
 
     fn pending_chd_sync_count(&self) -> usize {
-        self.bus.scsi.lock().unwrap().iter().map(|c| c.bus().pending_chd_sync_count()).sum()
+        use crate::scsi_monitor::ScsiTargets;
+        self.bus.scsi.lock().unwrap().iter().map(|c| c.bus().pending_chd_sync_count()).sum::<usize>()
+            + self.bus.cards.get().into_iter().flat_map(|c| &c.nvme).map(|c| c.nvme.scsi_bus().pending_chd_sync_count()).sum::<usize>()
+    }
+    fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
+        use crate::scsi_monitor::ScsiTargets;
+        let controllers = self.bus.scsi.lock().unwrap().clone();
+        controllers.iter().map(|c| c.bus().activity())
+            .chain(self.bus.cards.get().into_iter().flat_map(|c| &c.nvme).map(|c| c.nvme.scsi_bus().activity()))
+            .collect()
+    }
+    fn read_disk(&self, bus: usize, id: u8, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        self.with_disk_bus(bus, |b| b.read_media(id, offset, buf))
+            .unwrap_or_else(|| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "no such disk bus")))
+    }
+    fn disk_size(&self, bus: usize, id: u8) -> Option<u64> {
+        self.with_disk_bus(bus, |b| b.media_size(id)).flatten()
     }
     fn flush_disks(&self) -> std::io::Result<()> {
         self.bus.flush_disks()
@@ -825,8 +806,10 @@ impl Workstation for O2Machine {
         progress: &mut dyn FnMut(usize, usize, f32),
         cancel: &dyn Fn() -> bool,
     ) -> std::io::Result<usize> {
+        use crate::scsi_monitor::ScsiTargets;
         let controllers = self.bus.scsi.lock().unwrap().clone();
-        let buses: Vec<_> = controllers.iter().map(|c| c.bus()).collect();
+        let nvme = self.bus.cards.get().into_iter().flat_map(|c| &c.nvme);
+        let buses: Vec<_> = controllers.iter().map(|c| c.bus()).chain(nvme.map(|c| c.nvme.scsi_bus())).collect();
         crate::scsi::ScsiBus::sync_chd_disks(&buses, only, progress, cancel)
     }
 
@@ -841,108 +824,140 @@ impl Workstation for O2Machine {
     }
 }
 
-/// GBE's picture, scanned out of RAM about sixty times a second and handed
-/// to whatever renderer the front-end installs.
+/// GBE's picture, scanned out of RAM every frame by the display refresh
+/// thread and handed to whatever renderer the front-end installs.
 pub struct O2Display {
     bus: Arc<Ip32Bus>,
-    renderer: Mutex<Option<Box<dyn Renderer>>>,
-    display_stop: crate::gfx_display::DisplayStop,
-    screen: Mutex<Rex3Screen>,
-    screenshot_pending: AtomicBool,
+    /// The display channel: screen, renderer slot and frame requests
+    /// (`crate::display`).
+    head: Arc<crate::display::HeadHandle>,
+    /// The scan-out's RGBA bytes, and the last size shown.
+    scan: Mutex<Scan>,
     /// The status bar's inputs; the heartbeat is the MACE ID chip's, and the
     /// Hz is the CPU's Compare-match count (IRIX's clock tick on the O2,
     /// which has no 8254).
-    status: Arc<crate::disp::StatusSource>,
-    running: Arc<AtomicBool>,
+    status: Arc<crate::status::MachineStatus>,
+    /// Where the beam meets each of GBE's four timing interrupts, in lines
+    /// after the start of vertical blanking, as of the last retrace.
+    irq_lines: Mutex<[Option<u32>; 4]>,
+    /// The machine is stopped: the guest's state is left alone.
+    paused: Arc<AtomicBool>,
+}
+
+/// The scan-out's side of the screen.
+struct Scan {
+    /// The reader's view of RAM.
+    window: crate::dev::crime_mem::RamWindow,
+    /// The last size shown.
+    size: (usize, usize),
+    /// What the screen's buffer holds of GBE's frame (`Gbe::render_direct`).
+    memo: crate::dev::o2gfx::ScanMemo,
+    /// The buffer holds the black of a display that is off.
+    black: bool,
 }
 
 impl O2Display {
-    fn new(bus: Arc<Ip32Bus>, status: Arc<crate::disp::StatusSource>, running: Arc<AtomicBool>) -> Self {
+    fn new(bus: Arc<Ip32Bus>, status: Arc<crate::status::MachineStatus>, paused: Arc<AtomicBool>) -> Self {
         Self {
+            irq_lines: Mutex::new([None; 4]),
+            paused,
+            head: status.refresh().head(status.clone()),
+            scan: Mutex::new(Scan { window: bus.ram.window(), size: (0, 0), memo: Default::default(), black: false }),
             bus,
-            renderer: Mutex::new(None),
-            display_stop: Default::default(),
-            screen: Mutex::new(Rex3Screen::new()),
-            screenshot_pending: AtomicBool::new(false),
             status,
-            running,
+        }
+    }
+}
+
+impl crate::display::Head for O2Display {
+    /// GBE scans RAM the CPU and the rendering engine write with no mark
+    /// the display could test, so every frame is looked at while someone
+    /// watches: the scan-out finds what changed (`compose` answers
+    /// `Unchanged` when nothing did). Headless, nothing would see it.
+    fn changed(&self) -> bool {
+        self.head.watched()
+    }
+
+    /// The frame rate is the guest's: GBE's frame size at its dot clock.
+    /// The lines past the picture's height are the vertical blank. GBE's
+    /// frame begins here (its shadows go live), and its timing interrupts,
+    /// which are line compares, are asked for at their lines.
+    fn vblank_start(&self, _field: u32, _t_ns: u64) {
+        // The annotated trace goes to its writer (at most twice a second).
+        self.bus.gbe.tr.flush(false);
+        if !self.paused.load(Ordering::Relaxed) {
+            let lines = self.bus.gbe.retrace();
+            let mut at = [0u32; 4];
+            let mut n = 0;
+            for line in lines.into_iter().flatten() {
+                at[n] = line;
+                n += 1;
+            }
+            self.head.set_line_events(&at[..n]);
+            *self.irq_lines.lock() = lines;
+        }
+        if let Some((h_total, v_total, pixel_clock_hz)) = self.bus.video_totals() {
+            let height = self.scan.lock().size.1 as u32;
+            let blank = v_total.saturating_sub(height);
+            let vblank_lines = if height != 0 && blank != 0 { blank } else { (v_total / 25).max(1) };
+            self.head.set_timing(crate::display::VideoTiming { h_total, v_total, pixel_clock_hz, vblank_lines, fields: 1 });
         }
     }
 
-    fn display_loop(&self) {
-        let frame_time = Duration::from_micros(16_667);
-        let mut status_bar = crate::disp::StatusBar::new();
-        let mut overlay = crate::debug_overlay::DebugOverlay::new();
-        let mut sbtex = crate::disp::StatusBarTexture::new();
-        let mut rgba = vec![0u8; 2048 * 2048 * 4];
-        let mut size = (0usize, 0usize);
-        let mut shots = 0u32;
-        while self.running.load(Ordering::Relaxed) {
-            let start = Instant::now();
-            let shown = self.bus.render_screen(&mut rgba);
-            // Off: keep the last size, black.
-            let (w, h) = shown.map(|(w, h)| (w as usize, h as usize)).unwrap_or(if size.0 == 0 { (1280, 1024) } else { size });
-            {
-                let mut screen = self.screen.lock();
-                let stride = crate::disp::FB_STRIDE;
-                for y in 0..h {
-                    for x in 0..w {
-                        let v = if shown.is_some() {
-                            let o = (y * w + x) * 4;
-                            u32::from_le_bytes([rgba[o], rgba[o + 1], rgba[o + 2], 0xff])
-                        } else {
-                            0xff00_0000
-                        };
-                        screen.fb_rgb[y * stride + x] = v;
-                        screen.rgba[y * stride + x] = v;
-                    }
-                }
-                screen.frame_seq = screen.frame_seq.wrapping_add(1);
-                screen.prebuilt = true;
-                screen.width = w;
-                screen.height = h;
-                screen.status_bar_only = false;
-                let take_shot = self.screenshot_pending.swap(false, Ordering::Relaxed);
-                let stats = self.status.snapshot(start, 0);
-                if let Some(r) = self.renderer.lock().as_mut() {
-                    if (w, h) != size {
-                        r.resize(w, h);
-                    }
-                    r.present(&mut screen, &mut overlay, &mut status_bar, &mut sbtex, &stats, take_shot, None, None);
-                }
-                size = (w, h);
-                if take_shot {
-                    let pixels = screen.rgba.clone();
-                    let path = format!("screenshot_{shots:04}.png");
-                    shots += 1;
-                    std::thread::spawn(move || match crate::disp::save_screenshot(&path, &pixels, w, h) {
-                        Ok(()) => println!("iris: screenshot saved to {path}"),
-                        Err(e) => println!("iris: screenshot failed: {e}"),
-                    });
-                }
-            }
-            let spent = start.elapsed();
-            if spent < frame_time {
-                std::thread::sleep(frame_time - spent);
+    fn line(&self, line: u32, _field: u32, _t_ns: u64) {
+        if self.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let lines = *self.irq_lines.lock();
+        for (n, at) in lines.into_iter().enumerate() {
+            if at == Some(line) {
+                self.bus.gbe.timing_interrupt(n);
             }
         }
-        self.display_stop.finish(&self.renderer);
+    }
+
+    /// GBE's picture straight out of RAM into the screen
+    /// (`Gbe::render_direct`); black at the last size while the display is
+    /// off.
+    fn compose(&self, screen: &mut Screen, _want: crate::display::Want) -> crate::display::Composed {
+        let mut scan = self.scan.lock();
+        let Scan { window, size, memo, black } = &mut *scan;
+        let stride = crate::disp::FB_STRIDE;
+        let (w, h, new) = match self.bus.gbe.render_direct(window, &mut screen.fb_rgb, stride, memo) {
+            Some((w, h, wrote)) => {
+                *black = false;
+                (w as usize, h as usize, wrote)
+            }
+            None => {
+                let (w, h) = if size.0 == 0 { (1280, 1024) } else { *size };
+                let new = !*black;
+                if new {
+                    for y in 0..h {
+                        screen.fb_rgb[y * stride..y * stride + w].fill(0xff00_0000);
+                    }
+                    memo.forget();
+                    *black = true;
+                }
+                (w, h, new)
+            }
+        };
+        let new = new || (w, h) != *size || screen.width == 0;
+        screen.width = w;
+        screen.height = h;
+        *size = (w, h);
+        if new { crate::display::Composed::Frame } else { crate::display::Composed::Unchanged }
     }
 }
 
 impl crate::gfx_display::GfxDisplay for O2Display {
-    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> {
-        &self.renderer
-    }
-    fn display_stop(&self) -> &crate::gfx_display::DisplayStop {
-        &self.display_stop
-    }
-    fn screen(&self) -> &Mutex<Rex3Screen> {
-        &self.screen
-    }
-    fn request_screenshot(&self) {
-        self.screenshot_pending.store(true, Ordering::Relaxed);
-    }
+    fn renderer_slot(&self) -> &Mutex<Option<Box<dyn Renderer>>> { self.head.renderer_slot() }
+    fn display_stop(&self) -> &crate::gfx_display::DisplayStop { self.head.display_stop() }
+    fn screen(&self) -> &Mutex<Screen> { self.head.screen() }
+    fn request_screenshot(&self) { self.head.request_screenshot(); }
+    fn screenshot_pending(&self) -> bool { self.head.screenshot_pending() }
+    fn request_frame(&self) { self.head.request_frame(); }
+    fn frame_pending(&self) -> bool { self.head.frame_pending() }
+    fn set_capture(&self, on: bool) { self.head.set_capture(on); }
     fn cycles(&self) -> CyclesPtr {
         self.status.cycles()
     }
@@ -952,19 +967,6 @@ impl crate::gfx_display::GfxDisplay for O2Display {
     }
 }
 
-/// The control port: one command per line, one reply line each (`ok ...` or
-/// `err ...`). For scripts and for an assistant driving the machine while a
-/// person watches its window.
-///
-/// - `shot PATH`: the screen as a PNG.
-/// - `type TEXT`: type it on the PS/2 keyboard (`\r` Enter, `\e` Escape,
-///   `\b` Backspace, `\t` Tab).
-/// - `key NAME`, `keydown NAME`, `keyup NAME`: a key by its winit name
-///   (`Enter`, `KeyA`, `F1`, `ShiftLeft`, `ArrowUp`...).
-/// - `mouse DX DY [BUTTONS]`: move by DX, DY (screen pixels, y down) with
-///   BUTTONS held (1 left, 2 right, 4 middle).
-/// - `click [BUTTON]`: press and release (default 1, left).
-/// - `status`: what the display is showing, and the GBE registers behind it.
 /// Where the CPU was at the end of its last batch, and how many batches it
 /// has run: enough to tell a guest spinning in one place from one that is
 /// still moving, without stopping it.
@@ -975,8 +977,8 @@ static BATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static LAST_REGS: [std::sync::atomic::AtomicU64; 42] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 42];
 
-/// The control commands on the shared monitor, as `o2 <command> [args]`:
-/// the same commands, and replies, as the control port's.
+/// The O2's own diagnostics on the shared monitor, as `o2 <command> [args]`.
+/// Each replies with one line, `ok ...` or `err ...`.
 struct O2Control {
     bus: Arc<Ip32Bus>,
     rgba: Mutex<Vec<u8>>,
@@ -993,12 +995,10 @@ impl Device for O2Control {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("o2".to_string(), "O2 control: o2 shot PATH | status | pixel X Y | type TEXT | key|keydown|keyup NAME | \
-            mouse DX DY [BUTTONS] | click [BUTTON] | pc | regs | peek ADDR LEN PATH | \
-            retrace PATH | scsi PATH | unmapped | ps2log PATH | crimelog PATH".to_string())]
+        vec![("o2".to_string(), "O2 diagnostics: o2 status | pixel X Y | pc | regs | peek ADDR LEN PATH | \
+            scsi PATH | unmapped | ps2log PATH".to_string())]
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut w: Box<dyn std::io::Write + Send>) -> Result<(), String> {
@@ -1013,48 +1013,13 @@ impl Device for O2Control {
     }
 }
 
-fn control_server(listener: std::net::TcpListener, bus: Arc<Ip32Bus>) {
-    use std::io::{BufRead, BufReader, Write};
-    for conn in listener.incoming().flatten() {
-        let bus = bus.clone();
-        let _ = std::thread::Builder::new().name("O2-Control-Client".into()).spawn(move || {
-            let mut out = match conn.try_clone() {
-                Ok(o) => o,
-                Err(_) => return,
-            };
-            let mut rgba = vec![0u8; 2048 * 2048 * 4];
-            for line in BufReader::new(conn).lines().map_while(Result::ok) {
-                let (cmd, arg) = line.trim_end().split_once(' ').unwrap_or((line.trim_end(), ""));
-                let reply = control_command(&bus, cmd, arg, &mut rgba);
-                if writeln!(out, "{reply}").is_err() {
-                    break;
-                }
-            }
-        });
-    }
-}
-
 fn control_command(bus: &Ip32Bus, cmd: &str, arg: &str, rgba: &mut [u8]) -> String {
-    let kb = bus.mace.ps2.devices();
     match cmd {
-        "shot" => match bus.render_screen(rgba) {
-            Some((w, h)) => match crate::disp::save_png_rgba8(arg, &rgba[..(w * h * 4) as usize], w, h) {
-                Ok(()) => format!("ok {w}x{h}"),
-                Err(e) => format!("err {e}"),
-            },
-            None => "err display off".into(),
-        },
         "pc" => format!(
             "ok pc 0x{:08x} after {} batches",
             LAST_PC.load(Ordering::Relaxed),
             BATCHES.load(Ordering::Relaxed)
         ),
-        // `crimelog PATH`: the guest's recent CRIME interrupt-register
-        // accesses, oldest first.
-        "crimelog" => match std::fs::write(arg.trim(), bus.crime.regs.irqlog_text()) {
-            Ok(()) => "ok".into(),
-            Err(e) => format!("err {e}"),
-        },
         "regs" => {
             let r: Vec<u64> = LAST_REGS.iter().map(|v| v.load(Ordering::Relaxed)).collect();
             let mut s = format!("ok pc 0x{:08x}", LAST_PC.load(Ordering::Relaxed));
@@ -1089,10 +1054,6 @@ fn control_command(bus: &Ip32Bus, cmd: &str, arg: &str, rgba: &mut [u8]) -> Stri
         // `ps2log PATH`: the PS/2 ports' recent traffic, `1>f4` a byte to
         // port 1's device, `1<fa` one from it.
         "ps2log" => match std::fs::write(arg, bus.mace.ps2.traffic_timed()) {
-            Ok(()) => "ok".into(),
-            Err(e) => format!("err {e}"),
-        },
-        "retrace" => match std::fs::write(arg, bus.crime.re.trace_text()) {
             Ok(()) => "ok".into(),
             Err(e) => format!("err {e}"),
         },
@@ -1132,63 +1093,201 @@ fn control_command(bus: &Ip32Bus, cmd: &str, arg: &str, rgba: &mut [u8]) -> Stri
             let shown = bus.render_screen(rgba);
             format!("ok display {shown:?}; {}", bus.gbe.summary())
         }
-        _ if kb.is_none() => "err no keyboard or mouse (graphics = false)".into(),
-        "type" => {
-            let kb = kb.unwrap();
-            let text = arg.replace("\\r", "\r").replace("\\e", "\x1b").replace("\\b", "\x08").replace("\\t", "\t");
-            let mut n = 0;
-            for c in text.chars() {
-                if c == '\t' {
-                    kb.push_kb(winit::keyboard::KeyCode::Tab, true);
-                    kb.push_kb(winit::keyboard::KeyCode::Tab, false);
-                    n += 1;
-                } else if kb.type_char(c) {
-                    n += 1;
-                }
-            }
-            format!("ok {n}")
-        }
-        "key" | "keydown" | "keyup" => match crate::ip32_screen::keycode(arg.trim()) {
-            Some(k) => {
-                let kb = kb.unwrap();
-                if cmd != "keyup" {
-                    kb.push_kb(k, true);
-                }
-                if cmd != "keydown" {
-                    kb.push_kb(k, false);
-                }
-                "ok".into()
-            }
-            None => format!("err no key {arg:?}"),
-        },
-        "mouse" => {
-            let v: Vec<i32> = arg.split_whitespace().filter_map(|x| x.parse().ok()).collect();
-            if v.len() < 2 {
-                return "err mouse DX DY [BUTTONS]".into();
-            }
-            let buttons = v.get(2).copied().unwrap_or(0) as u8;
-            let kb = kb.unwrap();
-            // A PS/2 packet carries at most 255 either way: send big moves in steps.
-            let (mut dx, mut dy) = (v[0], v[1]);
-            loop {
-                let (sx, sy) = (dx.clamp(-200, 200), dy.clamp(-200, 200));
-                kb.push_mouse_input(buttons, sx, sy, 0);
-                dx -= sx;
-                dy -= sy;
-                if dx == 0 && dy == 0 {
-                    break;
-                }
-            }
-            "ok".into()
-        }
-        "click" => {
-            let b: u8 = arg.trim().parse().unwrap_or(1);
-            let kb = kb.unwrap();
-            kb.push_mouse_input(b, 0, 0, 0);
-            kb.push_mouse_input(0, 0, 0, 0);
-            "ok".into()
-        }
         _ => format!("err unknown command {cmd:?}"),
     }
 }
 
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+    use crate::config::MachineProfile;
+    use crate::display_stop_tests::{big_stack, config, scratch};
+    use crate::workstation::Workstation;
+
+    /// A dropped O2 frees its bus and with it the decode table: a process may
+    /// have only 64, and a test binary builds many machines.
+    #[test]
+    fn a_dropped_o2_frees_its_bus_and_decode_table() {
+        let dir = scratch("o2-drop");
+        let cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        let phys = Arc::downgrade(&machine.bus.phys);
+        drop(machine);
+        assert_eq!(phys.strong_count(), 0, "the bus outlives its machine");
+    }
+
+    /// The installer's `ip32prom.image` is the flash behind a 256-byte
+    /// header and is shorter than the part. Loaded as it was, the PROM ran
+    /// 256 bytes off and parked the CPU without a word. The O2 strips the
+    /// header and fills the rest of the flash erased; a raw file must still
+    /// be the whole flash.
+    #[test]
+    fn the_installer_prom_image_fills_the_flash_and_a_short_raw_one_is_refused() {
+        let dir = scratch("o2-installer-prom");
+        let cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let mut image = vec![0u8; 0x100];
+        image[..4].copy_from_slice(b"PROM");
+        image[12..16].copy_from_slice(&0x1000u32.to_be_bytes());
+        image.extend(vec![0x5a; 0x1000]);
+        std::fs::write(&cfg.prom, &image).unwrap();
+        let wrapped = cfg.clone();
+        let machine = big_stack(move || O2Machine::new(&wrapped).expect("O2"));
+        let flash = machine.bus.flash_bytes();
+        assert_eq!(flash.len(), PROM_SIZE as usize);
+        assert!(flash[..0x1000].iter().all(|&b| b == 0x5a), "the payload starts the flash");
+        assert!(flash[0x1000..].iter().all(|&b| b == 0xff), "the rest is erased");
+        drop(machine);
+        std::fs::write(&cfg.prom, vec![0x5a; 0x1000]).unwrap();
+        let e = big_stack(move || O2Machine::new(&cfg).err()).expect("a short raw PROM is refused");
+        assert!(e.contains("not a whole"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `iris-ci rtc-save` on an O2 writes the PROM's flash to the `nvram`
+    /// file now, rather than failing as a machine with no NVRAM does.
+    #[test]
+    fn rtc_save_writes_the_flash_to_the_nvram_file() {
+        let dir = scratch("o2-save-nvram");
+        let cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let nvram = std::path::PathBuf::from(&cfg.nvram);
+        let machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        assert!(!nvram.exists());
+        assert_eq!(Workstation::save_nvram(&machine, None), Ok(nvram.display().to_string()));
+        assert_eq!(std::fs::metadata(&nvram).unwrap().len(), PROM_SIZE as u64);
+        assert!(Workstation::save_nvram(&machine, Some("elsewhere.bin")).is_err());
+        drop(machine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `iris-ci rollback` on an O2 returns memory and a copy-on-write disk
+    /// to what the last `restore` loaded, again and again, without reading
+    /// the snapshot's state a second time; with no restore it says so.
+    /// Snapshots go under `saves/` in the working directory, so the test runs
+    /// again as a child in a directory of its own.
+    #[test]
+    fn ci_rollback_returns_to_the_last_restore() {
+        const CHILD: &str = "IRIS_O2_ROLLBACK_CHILD";
+        let Some(dir) = std::env::var_os(CHILD) else {
+            let dir = scratch("o2-rollback");
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .current_dir(&*dir)
+                .env(CHILD, &*dir)
+                .args(["--exact", "ip32_machine::drop_tests::ci_rollback_returns_to_the_last_restore",
+                       "--nocapture", "--test-threads=1"])
+                .output().unwrap();
+            assert!(output.status.success(), "rollback child failed:\n{}\n{}",
+                String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        let dir = std::path::PathBuf::from(dir);
+        let disk = dir.join("disk.raw");
+        std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+        let mut cfg = config(&dir, MachineProfile::O2Ip32, None);
+        cfg.set_disk(1, crate::config::ScsiDeviceConfig {
+            path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default()
+        });
+        let mut machine = big_stack(move || Box::new(O2Machine::new(&cfg).expect("O2")));
+        let at = crate::ip32::RAM_BASE as usize + 0x10_0000;
+        let write = |m: &O2Machine, fill: u8| {
+            m.bus.ram.write(at, &[fill; 4]);
+            let req = crate::scsi::ScsiRequest {
+                cdb: vec![0x2a, 0, 0, 0, 0, 2, 0, 0, 1, 0],
+                data_len: crate::scsi::ScsiDataLength::Unlimited,
+                data_in: Some(vec![fill; 512]),
+            };
+            let r = m.bus.scsi.lock().unwrap()[0].bus().request(1, &req).unwrap().unwrap();
+            assert_eq!(r.status, 0, "the write reaches the disk");
+        };
+        let read = |m: &O2Machine| {
+            let req = crate::scsi::ScsiRequest {
+                cdb: vec![0x28, 0, 0, 0, 0, 2, 0, 0, 1, 0],
+                data_len: crate::scsi::ScsiDataLength::Unlimited,
+                data_in: None,
+            };
+            let r = m.bus.scsi.lock().unwrap()[0].bus().request(1, &req).unwrap().unwrap();
+            (m.bus.ram.bytes(at, 4)[0], r.data[0])
+        };
+
+        assert!(machine.ci_rollback().is_err(), "nothing restored yet");
+        machine.stop();
+        write(&machine, 0x11);
+        machine.save_snapshot("o2-rollback").unwrap();
+        machine.stop();
+        write(&machine, 0x22);
+        machine.ci_restore("o2-rollback").unwrap();
+        machine.stop();
+        assert_eq!(read(&machine), (0x11, 0x11), "the restore puts back memory and disk");
+        // The rollback keeps what the restore read; only the overlays are
+        // read again.
+        std::fs::remove_file(std::path::Path::new("saves/o2-rollback/snapshot.toml")).unwrap();
+        for fill in [0x33, 0x44] {
+            write(&machine, fill);
+            machine.ci_rollback().unwrap();
+            assert!(machine.cpu_is_running(), "the CPU runs on after a rollback");
+            machine.stop();
+            assert_eq!(read(&machine), (0x11, 0x11), "rolled back from {fill:#x}");
+        }
+        machine.save_snapshot("o2-child").unwrap();
+        let child = crate::snapshot::Snapshot::new("saves/o2-child").read_manifest().unwrap().unwrap();
+        assert_eq!(child.parent.as_deref(), Some("o2-rollback"), "a save names the restore it followed");
+        drop(machine);
+    }
+
+    /// `[nvme]` puts a card in the "PCI option" slot and records its disk;
+    /// the bus's disk flush reaches its namespace.
+    #[test]
+    fn an_nvme_card_is_attached_in_the_option_slot() {
+        let dir = scratch("o2-nvme");
+        let disk = dir.join("nvme.raw");
+        std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+        let mut cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let card = crate::config::NvmeConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() };
+        cfg.devices.push(crate::devices::ConfiguredDevice::new("pci_slot", crate::devices::DeviceModel::Nvme(card)));
+        let machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        let at = crate::pci::DevFn { device: crate::dev::mace_pci::IP32_OPTION_SLOT, function: 0 };
+        assert_eq!(machine.bus.mace.pci.bus().config_read(at, 8, 4).map(|d| d >> 8), Some(0x01_0802), "the card in the slot");
+        let card = machine.bus.cards.get().and_then(|c| c.nvme.first()).expect("the card is attached");
+        assert!(machine.disks.iter().any(|d| d.at == card.at && d.size_bytes == 1 << 20));
+        machine.bus.flush_disks().unwrap();
+        drop(machine);
+    }
+
+    /// An audio card with no slot takes the option slot.
+    #[test]
+    fn an_audio_card_takes_the_option_slot() {
+        let dir = scratch("o2-audio");
+        let mut cfg = config(&dir, MachineProfile::O2Ip32, None);
+        cfg.no_audio = true;
+        cfg.devices.push(crate::devices::ConfiguredDevice::from_table(toml::from_str("type = \"ice1724\"").unwrap()).unwrap());
+        let machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        let at = crate::pci::DevFn { device: crate::dev::mace_pci::IP32_OPTION_SLOT, function: 0 };
+        assert_eq!(machine.bus.mace.pci.bus().config_read(at, 0, 4), Some(0x1724_1412));
+        assert_eq!(machine.bus.cards.get().unwrap().manifest().len(), 1);
+        drop(machine);
+    }
+
+    /// A card whose BAR the guest has placed is mapped on the bus, and the
+    /// card holds memory for its DMA, which owns the bus: the drop must
+    /// still free it.
+    #[test]
+    fn a_dropped_o2_with_a_placed_pci_bar_frees_its_bus() {
+        let dir = scratch("o2-bar-drop");
+        let disk = dir.join("nvme.raw");
+        std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+        let mut cfg = config(&dir, MachineProfile::O2Ip32, None);
+        let card = crate::config::NvmeConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() };
+        cfg.devices.push(crate::devices::ConfiguredDevice::new("pci_slot", crate::devices::DeviceModel::Nvme(card)));
+        let machine = big_stack(move || O2Machine::new(&cfg).expect("O2"));
+        let pci = machine.bus.mace.pci.bus();
+        let at = crate::pci::DevFn { device: crate::dev::mace_pci::IP32_OPTION_SLOT, function: 0 };
+        let kept = machine.bus.phys.kept_len();
+        pci.config_write(at, 0x10, 4, 0x8000_4000);
+        pci.config_write(at, 0x14, 4, 0);
+        pci.config_write(at, 0x04, 2, crate::pci::PCI_COMMAND_MEMORY);
+        assert!(machine.bus.phys.kept_len() > kept, "the BAR is mapped on the bus");
+        let phys = Arc::downgrade(&machine.bus.phys);
+        drop(machine);
+        assert_eq!(phys.strong_count(), 0, "the bus outlives its machine");
+    }
+}

@@ -1,0 +1,574 @@
+//! The Hub's I/O interface: the node's one XIO port. Widget registers, access
+//! and link control, the seven big-window translation entries, the two block
+//! transfer engines and the scratch registers firmware uses as boot state.
+//! A translation entry is the decode: a big-window access takes its widget
+//! and slice with one atomic load, so no mode flag is tested per access.
+//!
+//! # What is approximated here
+//!
+//! - Every request completes before it returns, nothing retries and the link
+//!   never fails, so IIO_WSTAT and the link log read zero. The link reads up
+//!   from reset (down makes Linux abandon its XIO probe); the real reset value is unpublished.
+//! - Access protection (IIO_ILAPR, the widget access pair, IIO_IIDEM), the
+//!   interrupt destination and the crossbar credit are stored, never enforced;
+//!   what a refused request does is unknown.
+//! - IIO_ILCSR bit 8 sends a warm-reset pulse to the link's far end each time
+//!   it is written set, and reads zero (inferred from its name and the stock PROM's read-modify-write).
+//! - A big window aimed at an absent widget reads zero, drops writes and logs
+//!   (guests disable windows this way; real behaviour unknown). An I/O-space
+//!   entry works only for entry 0 at slice 0, which the PROM uses to read a
+//!   peer Hub's identity as an XIO I/O-space packet; any other reaches nothing.
+//! - A peer's programmed I/O to the Hub's own widget number answers only a
+//!   4-byte read of the identification word at offset 4; all else fails.
+//! - The block transfer engines run the whole transfer inside the launching
+//!   IBCT store, 4096 lines (512 KiB) at a time, with no enable written;
+//!   addresses keep bits 39:7. Zero length completes at once, zero-fill skips
+//!   the source, poison mode copies (no directory), an IBCT read returns the
+//!   stored bits and stops nothing, and the notification writes eight bytes.
+//! - The Hub error interrupt is not modelled. A failed transfer latches busy
+//!   and error; only IIO_IECLR clears the error.
+//!
+//! Ported from hw/misc/sgi-hub.c in jamesbraid/qemu-sgi-origami.
+
+use super::pi::MODIFY_SET;
+use super::Effect;
+use crate::devlog::LogModule;
+use crate::physical::{read_bytes, write_bytes};
+use crate::sn::{NodeId, XIO_IO_VIEW};
+use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Resettable, BUS_ERR, BUS_OK};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use super::regs as reg;
+/// How far engine 1's registers sit from engine 0's.
+pub const BTE_STRIDE: u64 = reg::IIO_IBLS_1::OFFSET - reg::IIO_IBLS_0::OFFSET;
+use crate::dev::widths::{self, access_widths};
+
+pub const START: u64 = 0x40_0000;
+pub const END: u64 = 0x60_0000;
+pub const BIG_WINDOWS: usize = reg::IIO_ITTE::COUNT;
+pub const BIG_WINDOW_SIZE: u64 = 512 << 20;
+
+const ICRB_C_STRIDE: u64 = reg::IIO_ICRB_C::STRIDE;
+/// The model answers the C word of incoming request buffers 7 to 14.
+const ICRB_C_FIRST: u64 = reg::IIO_ICRB_C::OFFSET + 7 * ICRB_C_STRIDE;
+const ICRB_C_COUNT: u64 = 8;
+const WIDGET_REVISION_SHIFT: u32 = reg::IIO_WID::REV::SHIFT;
+const WIDGET_PART: u64 = reg::IIO_WID_PART_HUB << reg::IIO_WID::PART::SHIFT;
+const WIDGET_CONTROL_RESET: u64 = reg::IIO_WCR::RESET;
+const WIDGET_CONTROL_WRITABLE: u64 = 0x7f_ffff & !(1 << 4);
+const WIDGET_ACCESS_MASK: u64 = !(reg::IIO_IOWA::RO | reg::IIO_IOWA::RSVD);
+const INT_DEST_MASK: u64 = field_masks!(reg::IIO_IIDSR; SENT, ENABLE, NODE, LEVEL);
+const GFX_INIT_MASK: u64 = 0x1f_ffff;
+const SCRATCH_MASK: u64 = !(reg::IIO_SCRATCH_REG0::RO | reg::IIO_SCRATCH_REG0::RSVD);
+const TIMEOUT_MASK: u64 = 0xff;
+const PRESCALE_MASK: u64 = 0xff_ffff;
+const LINK_UP: u64 = reg::IIO_ILCSR::LNK_STAT::WORKING << reg::IIO_ILCSR::LNK_STAT::SHIFT;
+const LINK_RESET: u64 = (0x3fc << 32) | (0x3ff << 16) | LINK_UP | 0xa;
+const LINK_WARM_RESET: u64 = reg::IIO_ILCSR::WRM_RESET::MASK;
+const LINK_WRITABLE: u64 = (0x3fc << 32) | (0x3ff << 16) | (1 << 10) | 0x3f;
+const BWIN_MASK: u32 = 0x1fff;
+const BWIN_IO_SPACE: u32 = reg::IIO_ITTE::IOSPACE::MASK as u32;
+const BWIN_SLICE: u32 = reg::IIO_ITTE::SLICE::MASK as u32;
+const MISC_PRECISE_CLEAR: u64 = 1 << 12;
+const MISC_SHUTDOWN: u64 = field_masks!(reg::IIO_IMEM; B1ESD, B0ESD, W0ESD);
+const IECLR_BTE: [u64; 2] = [reg::IIO_IECLR::BTE0::MASK, reg::IIO_IECLR::BTE1::MASK];
+
+const BTE_BUSY: u64 = reg::IIO_IBLS_0::BUSY::MASK;
+const BTE_ERROR: u64 = reg::IIO_IBLS_0::ERROR::MASK;
+const BTE_LINES: u64 = reg::IIO_IBLS_0::LENGTH::MASK;
+const BTE_ADDRESS_MASK: u64 = 0xff_ffff_ff80;
+const BTE_LINE: u64 = 128;
+const BTE_POISON: u64 = reg::IIO_IBCT_0::POISON::MASK;
+const BTE_NOTIFY: u64 = reg::IIO_IBCT_0::NOTIFY::MASK;
+const BTE_ZFILL: u64 = reg::IIO_IBCT_0::ZFIL_MODE::MASK;
+const BTE_CONTROL_MASK: u64 = BTE_POISON | BTE_NOTIFY | BTE_ZFILL;
+const BTE_INT_LEVEL_SHIFT: u32 = reg::IIO_IBIA_0::LEVEL::SHIFT;
+const BTE_INT_LEVEL_MASK: u64 = reg::IIO_IBIA_0::LEVEL::MASK;
+const BTE_INT_NODE_MASK: u64 = reg::IIO_IBIA_0::NODE::MASK;
+const BTE_CHUNK_LINES: u64 = 4096;
+
+fn unimp(what: &str, off: u64, value: Option<u64>) {
+    match value {
+        Some(v) => crate::dlog!(LogModule::Hub, "Hub IO: write of {v:#x} to {what} {off:#x}"),
+        None => crate::dlog!(LogModule::Hub, "Hub IO: read of {what} {off:#x}"),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Bte {
+    length: u64,
+    source: u64,
+    dest: u64,
+    control: u64,
+    notify: u64,
+    interrupt: u64,
+}
+
+/// Where a finished BTE's interrupt packet goes: the node it names and the
+/// pending-modify value.
+pub struct Completion {
+    pub node: NodeId,
+    pub value: u64,
+}
+
+struct State {
+    widget_control: u64,
+    link_status: u64,
+    xtalk_timeout: u64,
+    xtalk_prescale: u64,
+    gfx_init: [u64; 2],
+    local_access: u64,
+    outbound_access: u64,
+    inbound_access: u64,
+    device_error_mask: u64,
+    int_dest: u64,
+    scratch: [u64; 2],
+    bte: [Bte; 2],
+}
+impl State {
+    fn new() -> Self {
+        Self {
+            widget_control: WIDGET_CONTROL_RESET,
+            link_status: LINK_RESET,
+            xtalk_timeout: reg::IIO_ICTO::RESET,
+            xtalk_prescale: reg::IIO_ICTP::RESET,
+            gfx_init: [0; 2],
+            local_access: reg::IIO_ILAPR::RESET,
+            outbound_access: reg::IIO_IOWA::RESET,
+            inbound_access: reg::IIO_IIWA::RESET,
+            device_error_mask: reg::IIO_IIDEM::RESET,
+            int_dest: reg::IIO_IIDSR::RESET,
+            scratch: [reg::IIO_SCRATCH_REG0::RESET, reg::IIO_SCRATCH_REG1::RESET],
+            bte: [Bte::default(); 2],
+        }
+    }
+}
+
+/// The lock-free half: the translation entries are the decode table, written
+/// by a register store and read by an access with one atomic load.
+struct Windows {
+    bwin: [AtomicU32; BIG_WINDOWS],
+    widgets: [OnceLock<Arc<dyn BusDevice>>; 16],
+    /// The peer's XIO packet target, for a window aimed at I/O space.
+    packets: OnceLock<Arc<dyn BusDevice>>,
+}
+
+pub struct Io {
+    widget_revision: u8,
+    manufacturer: u16,
+    state: Mutex<State>,
+    windows: Arc<Windows>,
+}
+
+impl Io {
+    /// `widget_revision` is the chip revision in bits 31:28 of the widget
+    /// identification word and `manufacturer` its 11-bit manufacturer code.
+    pub fn new(widget_revision: u8, manufacturer: u16) -> Self {
+        assert!(widget_revision < 16 && manufacturer < 0x800);
+        Self {
+            widget_revision,
+            manufacturer,
+            state: Mutex::new(State::new()),
+            windows: Arc::new(Windows {
+                bwin: Default::default(),
+                widgets: Default::default(),
+                packets: OnceLock::new(),
+            }),
+        }
+    }
+
+    /// Put `dev` at crossbar widget `widget` (0 to 15) of the XIO space the
+    /// big windows and small windows reach.
+    pub fn connect_widget(&self, widget: u8, dev: Arc<dyn BusDevice>) {
+        assert!(widget < 16);
+        self.windows.widgets[usize::from(widget)].set(dev).unwrap_or_else(|_| panic!("widget {widget} is taken"));
+    }
+
+    /// The peer's packet target: an XIO address with bit 47 set is its I/O view
+    /// and bits 51:48 name the destination widget.
+    pub fn connect_packets(&self, dev: Arc<dyn BusDevice>) {
+        self.windows.packets.set(dev).unwrap_or_else(|_| panic!("the XIO packet target is taken"));
+    }
+
+
+    /// The widget identification word.
+    pub fn widget_id(&self) -> u64 {
+        (u64::from(self.widget_revision) << WIDGET_REVISION_SHIFT) | WIDGET_PART | (u64::from(self.manufacturer) << 1) | 1
+    }
+
+    /// The big windows as one device of seven 512 MiB windows, addressed from
+    /// the first. The machine places it at I/O-space offset 0x2000_0000.
+    pub fn big_windows(&self) -> Arc<dyn BusDevice> {
+        Arc::new(BigWindows(self.windows.clone()))
+    }
+
+    /// The crossbar widgets' small windows, 16 MiB each, addressed from
+    /// widget 0's. Widget 1 is the Hub's own and is left to the caller.
+    pub fn small_windows(&self) -> Arc<dyn BusDevice> {
+        Arc::new(SmallWindows(self.windows.clone()))
+    }
+
+    /// The peer's request for this Hub's widget identification word. The one
+    /// peer access with evidence is the guest kernel's 4-byte read at offset 4.
+    pub fn widget_port_read32(&self, offset: u64) -> Option<u32> {
+        (offset == 4).then(|| self.widget_id() as u32)
+    }
+
+    fn bwin_entry(off: u64) -> Option<usize> {
+        reg::IIO_ITTE::index(off).filter(|&n| off == reg::IIO_ITTE::at(n))
+    }
+    fn icrb_c(off: u64) -> bool {
+        off.checked_sub(ICRB_C_FIRST).is_some_and(|rel| rel % ICRB_C_STRIDE == 0 && rel / ICRB_C_STRIDE < ICRB_C_COUNT)
+    }
+    fn bte_entry(off: u64) -> Option<(usize, u64)> {
+        let engine = off.checked_sub(reg::IIO_IBLS_0::OFFSET)? / BTE_STRIDE;
+        let r = off - engine * BTE_STRIDE;
+        (engine < 2 && r <= reg::IIO_IBIA_0::OFFSET && r % 8 == 0).then_some((engine as usize, r))
+    }
+
+    /// A register's value without side effects, for the registers that store.
+    pub fn peek(&self, off: u64) -> Option<u64> {
+        if let Some(n) = Self::bwin_entry(off) {
+            return Some(u64::from(self.windows.bwin[n].load(Ordering::Acquire)));
+        }
+        if let Some((engine, r)) = Self::bte_entry(off) {
+            let b = self.state.lock().bte[engine];
+            return Some(match r {
+                reg::IIO_IBLS_0::OFFSET => b.length,
+                reg::IIO_IBSA_0::OFFSET => b.source,
+                reg::IIO_IBDA_0::OFFSET => b.dest,
+                reg::IIO_IBCT_0::OFFSET => b.control,
+                reg::IIO_IBNA_0::OFFSET => b.notify,
+                _ => b.interrupt,
+            });
+        }
+        let s = self.state.lock();
+        Some(match off {
+            reg::IIO_WCR::OFFSET => s.widget_control,
+            reg::IIO_ILAPR::OFFSET => s.local_access,
+            reg::IIO_IOWA::OFFSET => s.outbound_access,
+            reg::IIO_IIWA::OFFSET => s.inbound_access,
+            reg::IIO_IIDEM::OFFSET => s.device_error_mask,
+            reg::IIO_ILCSR::OFFSET => s.link_status,
+            reg::IIO_IIDSR::OFFSET => s.int_dest,
+            reg::IIO_IGFX_0::OFFSET | reg::IIO_IGFX_1::OFFSET => s.gfx_init[((off - reg::IIO_IGFX_0::OFFSET) / 8) as usize],
+            reg::IIO_SCRATCH_REG0::OFFSET | reg::IIO_SCRATCH_REG1::OFFSET => s.scratch[((off - reg::IIO_SCRATCH_REG0::OFFSET) / 8) as usize],
+            reg::IIO_ICTO::OFFSET => s.xtalk_timeout,
+            reg::IIO_ICTP::OFFSET => s.xtalk_prescale,
+            _ => return None,
+        })
+    }
+
+    pub fn read(&self, off: u64) -> u64 {
+        if Self::icrb_c(off) {
+            // No slot has ever tracked a transaction.
+            return 0;
+        }
+        match off {
+            reg::IIO_WID::OFFSET => self.widget_id(),
+            // The model completes every request before it returns.
+            reg::IIO_WSTAT::OFFSET | reg::IIO_ILLR::OFFSET | reg::IIO_ILAPO::OFFSET | reg::IIO_IMEM::OFFSET => 0,
+            reg::IIO_IPDR::OFFSET | reg::IIO_ICDR::OFFSET | reg::IIO_IFDR::OFFSET | reg::IIO_ICMR::OFFSET | reg::IIO_ICCR::OFFSET => 0,
+            _ => match self.peek(off) {
+                Some(v) => v,
+                None => {
+                    unimp("unimplemented or write-only register", off, None);
+                    0
+                }
+            },
+        }
+    }
+
+    /// A store from the bus. A control write launching a block-transfer engine
+    /// is returned for the Hub to run with [`Self::run_bte`] outside this lock.
+    pub fn write(&self, off: u64, value: u64) -> Effect {
+        if let Some(n) = Self::bwin_entry(off) {
+            // Stored: OpenBSD's window allocator reads an entry straight back.
+            let entry = value as u32 & BWIN_MASK;
+            self.windows.bwin[n].store(entry, Ordering::Release);
+            if entry & BWIN_IO_SPACE != 0 && (n != 0 || entry & BWIN_SLICE != 0) {
+                crate::dlog!(LogModule::Hub, "Hub IO: unsupported I/O big window {n}, entry {entry:#x}");
+            }
+            return Effect::None;
+        }
+        if let Some((engine, r)) = Self::bte_entry(off) {
+            return self.bte_write(engine, r, value);
+        }
+        if Self::icrb_c(off) {
+            unimp("read-only incoming-request-buffer register", off, Some(value));
+            return Effect::None;
+        }
+        let mut s = self.state.lock();
+        match off {
+            reg::IIO_WID::OFFSET => {
+                crate::dlog!(LogModule::Hub, "Hub IO: write of {value:#x} to the read-only widget identification");
+            }
+            reg::IIO_WSTAT::OFFSET => unimp("widget status (firmware clears it at power-on)", off, Some(value)),
+            reg::IIO_WCR::OFFSET => {
+                s.widget_control = (s.widget_control & !WIDGET_CONTROL_WRITABLE) | (value & WIDGET_CONTROL_WRITABLE)
+            }
+            reg::IIO_ILAPR::OFFSET => s.local_access = value,
+            // The "SGIrules" password unlocks protection nothing enforces.
+            reg::IIO_ILAPO::OFFSET => {}
+            reg::IIO_IOWA::OFFSET => s.outbound_access = value & WIDGET_ACCESS_MASK,
+            reg::IIO_IIWA::OFFSET => s.inbound_access = value & WIDGET_ACCESS_MASK,
+            reg::IIO_IIDEM::OFFSET => s.device_error_mask = value,
+            reg::IIO_ILCSR::OFFSET => {
+                // The link state and mode stay read-only: nothing may claim
+                // the link down. Bit 8 is a one-shot warm reset that reads zero.
+                s.link_status = (s.link_status & !LINK_WRITABLE) | (value & LINK_WRITABLE);
+                drop(s);
+                if value & LINK_WARM_RESET != 0 {
+                    crate::dlog!(LogModule::Hub, "Hub IO: warm reset with nothing at the far end of the XIO link");
+                }
+            }
+            reg::IIO_ILLR::OFFSET => {} // closing a sampling interval clears zero counts
+            reg::IIO_IIDSR::OFFSET => s.int_dest = value & INT_DEST_MASK,
+            reg::IIO_IGFX_0::OFFSET | reg::IIO_IGFX_1::OFFSET => s.gfx_init[((off - reg::IIO_IGFX_0::OFFSET) / 8) as usize] = value & GFX_INIT_MASK,
+            reg::IIO_SCRATCH_REG0::OFFSET | reg::IIO_SCRATCH_REG1::OFFSET => {
+                let index = ((off - reg::IIO_SCRATCH_REG0::OFFSET) / 8) as usize;
+                s.scratch[index] = value & SCRATCH_MASK;
+            }
+            reg::IIO_IMEM::OFFSET => {
+                if value & MISC_PRECISE_CLEAR != 0 {
+                    unimp("precise-error latch clear (no such latch is modelled)", off, Some(value));
+                }
+                if value & MISC_SHUTDOWN != 0 {
+                    unimp("shutdown-on-error bits (no unit here shuts down)", off, Some(value));
+                }
+            }
+            reg::IIO_IECLR::OFFSET => {
+                // Each bit clears a latch; only the engines' error bits exist.
+                for (engine, bit) in IECLR_BTE.iter().enumerate() {
+                    if value & bit != 0 {
+                        s.bte[engine].length &= !BTE_ERROR;
+                    }
+                }
+                if value & !(IECLR_BTE[0] | IECLR_BTE[1]) != 0 {
+                    unimp("error clear (only the two engine latches exist)", off, Some(value));
+                }
+            }
+            reg::IIO_IPDR::OFFSET | reg::IIO_ICDR::OFFSET | reg::IIO_ICMR::OFFSET | reg::IIO_ICCR::OFFSET => {
+                // Nothing outstanding: the free completes at once.
+                unimp("I/O-queue register", off, Some(value));
+            }
+            reg::IIO_ICTO::OFFSET => s.xtalk_timeout = value & TIMEOUT_MASK,
+            reg::IIO_ICTP::OFFSET => s.xtalk_prescale = value & PRESCALE_MASK,
+            _ => unimp("unimplemented register", off, Some(value)),
+        }
+        Effect::None
+    }
+
+    fn bte_address(engine: usize, what: &str, value: u64) -> u64 {
+        if value & (BTE_LINE - 1) != 0 {
+            crate::dlog!(LogModule::Hub, "Hub IO: BTE{engine} {what} address {value:#x} is not 128-byte aligned; bits 6:0 are not stored");
+        }
+        value & BTE_ADDRESS_MASK
+    }
+
+    fn bte_write(&self, engine: usize, r: u64, value: u64) -> Effect {
+        let mut s = self.state.lock();
+        let b = &mut s.bte[engine];
+        match r {
+            // A store arms or disarms but never absolves a latched error.
+            reg::IIO_IBLS_0::OFFSET => b.length = (b.length & BTE_ERROR) | (value & (BTE_BUSY | BTE_LINES)),
+            reg::IIO_IBSA_0::OFFSET => b.source = Self::bte_address(engine, "source", value),
+            reg::IIO_IBDA_0::OFFSET => b.dest = Self::bte_address(engine, "destination", value),
+            reg::IIO_IBCT_0::OFFSET => {
+                b.control = value & BTE_CONTROL_MASK;
+                // Launches if armed; busy clear does nothing.
+                if b.length & BTE_BUSY != 0 {
+                    return Effect::Bte(engine, *b);
+                }
+            }
+            reg::IIO_IBNA_0::OFFSET => b.notify = Self::bte_address(engine, "notification", value),
+            _ => b.interrupt = value & (BTE_INT_LEVEL_MASK | BTE_INT_NODE_MASK),
+        }
+        Effect::None
+    }
+
+    /// Run the transfer a control write launched on `memory`, outside every unit
+    /// lock. A completion by interrupt is returned for the Hub to deliver.
+    pub fn run_bte(&self, engine: usize, b: Bte, memory: &dyn BusDevice) -> Option<Completion> {
+        let lines = b.length & BTE_LINES;
+        if b.control & BTE_POISON != 0 {
+            crate::dlog!(LogModule::Hub, "Hub IO: BTE{engine} launched in poison mode; the copy runs but no directory state is poisoned");
+        }
+        if lines == 0 {
+            crate::dlog!(LogModule::Hub, "Hub IO: BTE{engine} launched with a zero length");
+        }
+        // One bounce buffer. A failed chunk is retried a line at a time to latch
+        // the first unmoved line; overlapping ranges go a line at a time too.
+        let zfill = b.control & BTE_ZFILL != 0;
+        let mut chunk = BTE_CHUNK_LINES;
+        if !zfill && b.source < b.dest + lines * BTE_LINE && b.dest < b.source + lines * BTE_LINE {
+            chunk = 1;
+        }
+        let mut buf = vec![0u8; (chunk.min(lines) * BTE_LINE) as usize];
+        let mut done = 0;
+        while done < lines {
+            let run = (lines - done).min(chunk);
+            let bytes = (run * BTE_LINE) as usize;
+            let ok = (zfill || read_bytes(memory, b.source + done * BTE_LINE, &mut buf[..bytes]) == BUS_OK)
+                && write_bytes(memory, b.dest + done * BTE_LINE, &buf[..bytes]) == BUS_OK;
+            if !ok {
+                if run > 1 {
+                    chunk = 1;
+                    continue;
+                }
+                // A failure latches error beside busy and keeps the unmoved
+                // count; only IIO_IECLR absolves it, and neither completion runs.
+                self.state.lock().bte[engine].length = BTE_BUSY | BTE_ERROR | (lines - done);
+                crate::dlog!(LogModule::Hub, "Hub IO: BTE{engine} transfer failed at line {done} (src {:#x} dst {:#x})",
+                    b.source + done * BTE_LINE, b.dest + done * BTE_LINE);
+                return None;
+            }
+            done += run;
+        }
+        let status = {
+            let mut s = self.state.lock();
+            // Busy and the count clear; a latched error survives.
+            s.bte[engine].length &= BTE_ERROR;
+            s.bte[engine].length
+        };
+        if b.control & BTE_NOTIFY != 0 {
+            if write_bytes(memory, b.notify, &status.to_be_bytes()) != BUS_OK {
+                crate::dlog!(LogModule::Hub, "Hub IO: BTE{engine} notification address {:#x} reaches no memory", b.notify);
+            }
+            return None;
+        }
+        // Completion arrives as a device interrupt through interrupt-modify
+        // on the Hub holding the destination number.
+        let level = (b.interrupt & BTE_INT_LEVEL_MASK) >> BTE_INT_LEVEL_SHIFT;
+        Some(Completion { node: crate::sn::node_id(b.interrupt & BTE_INT_NODE_MASK, super::NODE_SHIFT), value: MODIFY_SET | level })
+    }
+
+}
+
+impl Io {
+    /// Whether the register state is locked now, for the `locks` monitor command.
+    pub fn is_locked(&self) -> bool {
+        self.state.is_locked()
+    }
+}
+
+impl Bte {
+    fn words(&self) -> [u64; 6] {
+        [self.length, self.source, self.dest, self.control, self.notify, self.interrupt]
+    }
+
+    fn of([length, source, dest, control, notify, interrupt]: [u64; 6]) -> Self {
+        Self { length, source, dest, control, notify, interrupt }
+    }
+}
+
+/// The registers and the big windows' translation entries. A block transfer
+/// runs inside the store that starts it, so none is in flight at a stop.
+impl crate::traits::Saveable for Io {
+    fn save_state(&self) -> toml::Value {
+        let s = self.state.lock();
+        let bwin: Vec<u32> = self.windows.bwin.iter().map(|e| e.load(Ordering::Acquire)).collect();
+        crate::snapshot::StateTable::new()
+            .u64s("words", &[
+                s.widget_control, s.link_status, s.xtalk_timeout, s.xtalk_prescale, s.local_access,
+                s.outbound_access, s.inbound_access, s.device_error_mask, s.int_dest,
+            ])
+            .u64s("gfx_init", &s.gfx_init)
+            .u64s("scratch", &s.scratch)
+            .u64s("bte0", &s.bte[0].words())
+            .u64s("bte1", &s.bte[1].words())
+            .u32s("bwin", &bwin)
+            .build()
+    }
+
+    fn load_state(&self, v: &toml::Value) -> Result<(), String> {
+        use crate::snapshot::{field_u32s, field_u64s};
+        let [widget_control, link_status, xtalk_timeout, xtalk_prescale, local_access, outbound_access, inbound_access,
+            device_error_mask, int_dest] = field_u64s::<9>(v, "words")?;
+        let bwin = field_u32s::<BIG_WINDOWS>(v, "bwin")?;
+        *self.state.lock() = State {
+            widget_control, link_status, xtalk_timeout, xtalk_prescale,
+            gfx_init: field_u64s(v, "gfx_init")?,
+            local_access, outbound_access, inbound_access, device_error_mask, int_dest,
+            scratch: field_u64s(v, "scratch")?,
+            bte: [Bte::of(field_u64s(v, "bte0")?), Bte::of(field_u64s(v, "bte1")?)],
+        };
+        for (entry, w) in self.windows.bwin.iter().zip(bwin) {
+            entry.store(w, Ordering::Release);
+        }
+        Ok(())
+    }
+}
+
+impl Resettable for Io {
+    fn power_on(&self) {
+        *self.state.lock() = State::new();
+        // Entries reset to zero with the windows enabled: a guest calls a zero
+        // entry free, and zero spells widget 0, OpenBSD's only route there.
+        for entry in &self.windows.bwin {
+            entry.store(0, Ordering::Release);
+        }
+    }
+}
+
+/// An access through one of the seven big windows, from the first's base.
+struct BigWindows(Arc<Windows>);
+
+impl BigWindows {
+    /// The widget device and the address within it that `addr` reaches.
+    fn target(&self, addr: u64) -> Option<(&dyn BusDevice, u64)> {
+        let (window, offset) = ((addr / BIG_WINDOW_SIZE) as usize, addr % BIG_WINDOW_SIZE);
+        let entry = self.0.bwin.get(window)?.load(Ordering::Acquire);
+        let (widget, at) = crate::sn::big_window(entry.into(), offset);
+        if at & XIO_IO_VIEW != 0 {
+            // The I/O view, modelled for entry 0 at slice 0 only: a packet
+            // into the peer's I/O view, the widget in bits 51:48.
+            if window != 0 || at != offset | XIO_IO_VIEW {
+                return None;
+            }
+            let dev = self.0.packets.get()?;
+            return Some((&**dev, (u64::from(widget) << 48) | at));
+        }
+        Some((&**self.0.widgets[usize::from(widget)].get()?, at))
+    }
+
+    #[inline(always)]
+    fn access(&self, a: u64, size: usize, value: Option<u64>) -> BusRead64 {
+        if let Some((dev, at)) = self.target(a) {
+            return widths::access(dev, at, size, value);
+        }
+        // A window in range with no widget reads zero and drops writes; past
+        // the seventh window is a bus error.
+        let window = a / BIG_WINDOW_SIZE;
+        if window >= BIG_WINDOWS as u64 {
+            return BusRead64::err();
+        }
+        self.missing(a, value);
+        BusRead64::ok(0)
+    }
+    fn missing(&self, addr: u64, value: Option<u64>) {
+        crate::dlog!(LogModule::Hub, "Hub IO: {} through big window {} at {:#x} reaches no widget",
+            if value.is_some() { "write" } else { "read" }, addr / BIG_WINDOW_SIZE, addr % BIG_WINDOW_SIZE);
+    }
+}
+impl BusDevice for BigWindows {
+    access_widths!();
+}
+
+/// A crossbar widget's 16 MiB small window, addressed as widget << 24 | offset.
+struct SmallWindows(Arc<Windows>);
+
+impl SmallWindows {
+    #[inline(always)]
+    fn route(&self, a: u64) -> Option<(&dyn BusDevice, u64)> {
+        Some((self.0.widgets.get((a >> 24) as usize)?.get()?.as_ref(), a & 0xff_ffff))
+    }
+}
+impl BusDevice for SmallWindows {
+    access_widths!(route);
+}
+
+#[cfg(test)]
+mod tests;

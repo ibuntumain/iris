@@ -4,7 +4,7 @@ Status: **implemented, with historical design notes retained**. The original
 plan and dated experiments below explain earlier implementations. For current
 operational defaults, see [debug.md](../../debug.md#jit-v2) and [HACKING.md](../../HACKING.md#8-jitv2-the-mips-jit).
 
-As of 2026-10-07 (`src/cpu/jitv2/`):
+As of 2026-10-07 (`iris-cpu/src/jitv2/`):
 
 - Whole-page/multi-entry compilation is the only implementation (since
   2026-09-21); `j2wp` is a compatibility alias. The per-entry `JitEntry`
@@ -19,6 +19,19 @@ As of 2026-10-07 (`src/cpu/jitv2/`):
   probe is removed, and R10000 uses tagless inline memory.
 - Optional `[jitv2] cache` reuses compiled pages across runs (see
   [Persistent cache](../../docs/jitv2-persistent-cache.md)).
+
+As of 2026-11 the compile side is a pool, not one thread: `CompileQueue` holds a
+bounded `crossbeam_queue::ArrayQueue` plus a small hot lane that every worker pops,
+one worker per guest CPU (at most 4) unless `[jitv2] threads` says otherwise —
+capped by the host's usable CPUs, one of which is held back for the device
+threads; the guest's own CPU threads are not counted against the pool, because
+they are the ones waiting for the compiles (see
+[compile-pool-size-on-small-hosts.md](compile-pool-size-on-small-hosts.md)).
+Each
+worker has its own `Codegen` on one shared arena, stamped with the CPU's geometry and
+constants at spawn; flushes and forced seals quiesce the pool through
+`jitv2/pool_barrier.rs`. `[jitv2] compile = "sync"` compiles on the CPU thread instead.
+Where the text below says "the compile thread" or an `rtrb` SPSC ring, read the pool.
 
 Open `[Q]` questions and *(as-built)* annotations are retained with their
 original context; they are not a substitute for the source or this status.
@@ -90,7 +103,7 @@ Per physical frame:
 
 (`covered_bits` is no longer needed for dispatch or dedup; keep it only if the debugger/`jit-diag` wants coverage introspection.)
 
-**(as-built)** `PhysicalCodePage` (`src/cpu/jitv2/jitv2.rs`) implements: `valid_bits` (= `entry_bits`), `denylist_bits` (sticky rejection), `scheduled_bits` (= `queued_bits`, test-and-set dedup), and `entries` — an **AoS** `JitEntry { func, gen }` table rather than the SoA split, because `gen` is consulted together with `func` at every dispatch (per-entry gen is how staleness is detected, §7 as-built — there is no kill walk to make a bitmap authoritative alone). Gen counters live in the owning `BusDevice` (per-page for RAM, one shared never-bumped counter for ROM), reached via a raw `gen_ptr`. **Not implemented** (not needed under lazy staleness + flush-the-world): `artifact_list`, `entry_count`, the global per-PFN `flags` byte array. Pages are pooled in `Jitv2` (bump-allocated `Vec`, `pfn → slot` HashMap consulted only on page switch, capacity `JITV2_INITIAL_PAGE_CAPACITY` = 16384; exhaustion triggers mega_flush).
+**(as-built)** `PhysicalCodePage` (`iris-cpu/src/jitv2/jitv2.rs`) implements: `valid_bits` (= `entry_bits`), `denylist_bits` (sticky rejection), `scheduled_bits` (= `queued_bits`, test-and-set dedup), and `entries` — an **AoS** `JitEntry { func, gen }` table rather than the SoA split, because `gen` is consulted together with `func` at every dispatch (per-entry gen is how staleness is detected, §7 as-built — there is no kill walk to make a bitmap authoritative alone). Gen counters live in the owning `BusDevice` (per-page for RAM, one shared never-bumped counter for ROM), reached via a raw `gen_ptr`. **Not implemented** (not needed under lazy staleness + flush-the-world): `artifact_list`, `entry_count`, the global per-PFN `flags` byte array. Pages are pooled in `Jitv2` (bump-allocated `Vec`, `pfn → slot` HashMap consulted only on page switch, capacity `JITV2_INITIAL_PAGE_CAPACITY` = 16384; exhaustion triggers mega_flush).
 
 ### 2.5 New-entry policy: compile another overlapping function
 
@@ -324,6 +337,8 @@ The original static design is retained below for the record (its "same-offset du
 
 ### 6.3 Code cache / retirement
 
+**(as-built, 2026-11-24, supersedes the paragraph below where they differ)** Code goes into a ring of three 512 MiB arenas (`arena_ring.rs`, `ARENA_COUNT`), shared by every worker. A full arena no longer stops anything: the pool switches to the spare arena, the one left behind keeps running, and the oldest is retired (publishes refused, code swept off the pages by arena epoch, every CPU asked to pass a batch boundary with `REQUEST_JIT_RETIRE`, then the arena recycled in place). A full page pool no longer flushes either: the claim recycles the slot of a page nobody is on, found by a clock hand, with a per-CPU published slot and a per-slot tenancy count guarding the lock-free lookup. `mega_flush` remains for `j2 flush`, snapshot restore and inline compile mode. Rules: `arena-ring-and-page-recycling-rules.md`. Plan and reasoning: `plans/jitv2-double-buffered-arena.md`. `HACKING.md` section 8 has the description for people.
+
 **(as-built)** The arena is `cranelift_jit::ArenaMemoryProvider` (512 MiB reserved up front, one mapping — adopted after the default `SystemMemoryProvider` hit `vm.max_map_count` at ~130k functions). Flush-the-world exists (`mega_flush` + `Codegen::reset`, which is `JITModule::free_memory` + fresh module — plain `Drop` deliberately leaks) with **three triggers**: `INLINE_CODEGEN_FLUSH_THRESHOLD` (function count, currently 128Ki−1 = the arena's real one-page-per-function capacity minus one — see §12), a `ModuleError::Allocation` from any compile (belt-and-suspenders), and page-pool exhaustion (`JITV2_INITIAL_PAGE_CAPACITY` PCPs). Two flush shapes, both proven live: `flush_from_cpu_thread` (CPU thread is the caller; stops+drains the compile queue first — every queued `CompileRequest` holds a raw `PhysicalCodePage*` into the pool being cleared, a confirmed use-after-free if not drained) and `flush_from_jit_thread` (compile thread stops the CPU via `Weak<dyn Device>`, drains its own queue, flushes, restarts — with a documented lock-ordering constraint: never hold the `Jitv2` mutex across `cpu.stop()`). There is **no retire list and no individual retirement**: a stale entry (gen drifted) is simply recompiled in place at its next arrival; the old artifact's bytes stay in the arena until the next flush. `j2 flush` is the manual monitor-console trigger (requires the CPU stopped). **The locality/cache-pressure consequences of this lifecycle — the observed "performance jumps right after `j2 flush`" cliff — are analyzed, with the fix roadmap, in §12.**
 
 Original design (kept; the numbered protocol below is still the shape the as-built code follows):
@@ -340,7 +355,7 @@ Original design (kept; the numbered protocol below is still the shape the as-bui
 
 ### 6.4 Compile queue
 
-**(as-built)** No hotness counter and **no threshold exist: the first qualifying arrival compiles** (`[Q6.1]` remains open, and §12 argues it's now a locality lever, not just a compile-throughput one — every cold one-shot entry permanently occupies arena space until flush). Dedup is `scheduled_bits` (per-offset test-and-set via `try_schedule`; cleared by `handle_request`'s scope guard on every outcome, so a transient bus-read failure or a later gen bump can re-request). The queue is an `rtrb` SPSC ring, `COMPILE_QUEUE_CAPACITY = 2048` (doubled from 1024 after live `j2 status` showed 20.9% drops), drop-on-full as designed. Sticky rejection (`denylist_bits`) is implemented: excluded entry instruction, empty region, codegen-gap declines. **Not implemented**: hotness/threshold, `BLACKLISTED`/jump-table cap (`entry_count`), thrash control (§7.5), the small-region yield threshold (single-instruction regions compile and publish today), and the content-hash warm-start profile. `CompileRequest` carries `compiled_for_fr1` (live `STATUS_FR` at enqueue) since the compile thread has no `MipsCore` to read it from (§4.2.1). An inline synchronous compile mode (`j2 inline on`, `jitv2_inline_compile`) shares the one `Codegen`/arena with the async worker (handed back and forth via `Jitv2::codegen`/`CompileQueue::start/stop`) and runs the fresh artifact immediately — used for deterministic tests and A/B comparison, off by default.
+**(as-built)** No hotness counter and **no threshold exist: the first qualifying arrival compiles** (`[Q6.1]` remains open, and §12 argues it's now a locality lever, not just a compile-throughput one — every cold one-shot entry permanently occupies arena space until flush). Dedup is `scheduled_bits` (per-offset test-and-set via `try_schedule`; cleared by `handle_request`'s scope guard on every outcome, so a transient bus-read failure or a later gen bump can re-request). The queue was an `rtrb` SPSC ring (a shared `ArrayQueue` since the pool, see the status above), `COMPILE_QUEUE_CAPACITY = 2048` (doubled from 1024 after live `j2 status` showed 20.9% drops), drop-on-full as designed. Sticky rejection (`denylist_bits`) is implemented: excluded entry instruction, empty region, codegen-gap declines. **Not implemented**: hotness/threshold, `BLACKLISTED`/jump-table cap (`entry_count`), thrash control (§7.5), the small-region yield threshold (single-instruction regions compile and publish today), and the content-hash warm-start profile. `CompileRequest` carries `compiled_for_fr1` (live `STATUS_FR` at enqueue) since the compile thread has no `MipsCore` to read it from (§4.2.1). An inline synchronous compile mode (`j2 inline on`, `jitv2_inline_compile`) shares the one `Codegen`/arena with the async worker (handed back and forth via `Jitv2::codegen`/`CompileQueue::start/stop`) and runs the fresh artifact immediately — used for deterministic tests and A/B comparison, off by default.
 
 Original design:
 
@@ -354,7 +369,7 @@ Original design:
 ### 6.5 Compile-from-snapshot protocol
 
 1. Dequeue `(pfn, offset, gen_at_queue)`.
-2. `memcpy` the 4 KB frame; record `gen_snap = gen`.
+2. `memcpy` the 4 KB frame; record `gen_snap = gen`. As built (`comp::snapshot_page`) this is a seqlock read: gen, an acquire fence, the words, an acquire fence, gen again, kept if the two agree. It pairs a gen with its own bytes only because every bump is ordered after its bytes with release (§7).
 3. Reachability walk + codegen against the **copy**; finalize code memory (executable; host I$ sync on AArch64).
 4. Publish (ordering per §6.1.3): register in `artifact_list` → write entry_table slot(s) → release-install the gateway (first publish for the page) → re-read gen; if ≠ `gen_snap`, tear down and discard (page re-queues if still hot).
 
@@ -366,9 +381,9 @@ This closes every compile-vs-mutation race **iff** every RAM mutation bumps gen 
 
 **(as-built — simpler than designed, and the trust model held.)** Reality implements invalidation as **store-time generation bumps + lazy staleness at dispatch**, not the writeback-hook + kill-walk machinery below:
 
-- Every RAM device (`mem.rs::Memory`) owns one `AtomicU64` gen counter per 4 KiB page; `bump_gen` (a relaxed `fetch_add`) runs on **every mutating access** — CPU stores that reach the RAM array, DMA/block writes (per-page cursored for ranges), monitor pokes; `restore_words`/`power_on` bump **all** pages. ROM devices hand out a single never-bumped counter. MMIO devices return null (`is_compilable() == false` → never probed).
-- §7.0's writeback-D$ prerequisite was **not** adopted: the hot cached-store path pays the one relaxed `fetch_add` per RAM write instead of zero. Measured cost has been acceptable; the enumeration-proof burden ("which four channels mutate RAM") disappears because the choke point is the RAM array itself.
-- There are **no kill walks, no invalidation ring, no deferred-kill machinery**: nothing clears `valid_bits` on mutation. Staleness is caught at the next dispatch by `is_entry_valid`'s per-entry `gen == current_gen()` compare, and the entry is recompiled in place (publish's gen-Release/Acquire ordering makes that race-safe, §6.1). The §6.5 publish-time gen re-read closes the compile-vs-mutation race exactly as designed.
+- Every RAM device (`mem.rs::Memory`) owns one `AtomicU64` gen counter per 4 KiB page; `bump_gen` (a release `fetch_add`, after the bytes) runs on **every mutating access** — CPU stores that reach the RAM array, DMA/block writes (per-page cursored for ranges), monitor pokes; `restore_words`/`power_on` bump **all** pages. ROM devices hand out a single never-bumped counter. MMIO devices return null (`is_compilable() == false` → never probed).
+- §7.0's writeback-D$ prerequisite was **not** adopted: the hot cached-store path pays the one release `fetch_add` per RAM write instead of zero (on x86_64 the same `lock xadd` a relaxed one is; the JIT's inline store bumps with a plain store there and `stlr` elsewhere). Measured cost has been acceptable; the enumeration-proof burden ("which four channels mutate RAM") disappears because the choke point is the RAM array itself.
+- There are **no kill walks, no invalidation ring, no deferred-kill machinery**: nothing clears `valid_bits` on mutation. Staleness is caught at the next dispatch by `is_entry_valid`'s per-entry `gen == current_gen()` compare, and the entry is recompiled in place (publish's gen-Release/Acquire ordering makes that race-safe, §6.1). The §6.5 publish-time gen re-read closes the compile-vs-mutation race only together with the snapshot's ordering: on a weakly ordered host (aarch64) a relaxed bump can become visible before the bytes it follows, and a relaxed snapshot can read a word before its first gen read. Either way the snapshot pairs the new gen with old bytes, and the re-read finds the same gen and publishes them. Hence release bumps and the acquire fences around the snapshot's words (tested by `comp.rs`'s `a_snapshot_never_pairs_a_generation_with_older_bytes_*`, which fail within milliseconds on Apple silicon with relaxed orderings).
 - **Open item (staleness window)**: a compiled function *already executing* when its page's gen bumps runs to its next exit on stale code. For straight-line code that's ≤ one region — comparable to the design's "one fusion unit" plus silicon's own stale-I$ window. But **loops stay native**: a self-modifying loop that patches its own body and branches backward *inside one compiled function* would keep executing stale code until something (interrupt preamble bail, region exit) returns to the loop. The interpreter under the current (non-word-storing) I$ model would fetch the new bytes. No guest has hit this (IRIX fences and takes exceptions around SMC), but it is a real JIT≢interpreter window to either bound (e.g. gen check on back-edges) or explicitly waive.
 - `kill()` (valid-bit clear only) exists for exactly one caller today: the FR-mismatch guard's `jit_kill_entry` (§4.2.1).
 

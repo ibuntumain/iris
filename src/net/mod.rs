@@ -1,9 +1,13 @@
 //! Host-side networking: the NAT gateway the guest's Ethernet talks to, its
 //! in-core services, and the PCAP alternative to it.
 //!
-//! A NIC model (seeq8003, DaynaPort, MEC, IOC3) hands guest frames to a
-//! [`NetBackend`] over an rtrb ring and takes frames back on another. The NAT backend is
-//! [`NatEngine`]; see `clanker/plans/net-stack.md` for its design.
+//! A NIC model (seeq8003, DaynaPort, MEC, IOC3, BCM5701) hands guest frames
+//! to a [`NetBackend`] over an rtrb ring and takes frames back on another.
+//! Most run their backend through a [`Session`], so a machine reset ends the
+//! old backend (freeing its host sockets, port forwards among them) before a
+//! fresh one binds them; the O2's MEC runs one backend from `attach` for the
+//! machine's life. The NAT backend is [`NatEngine`]; see
+//! `clanker/plans/net-stack.md` for its design.
 //!
 //!   packet.rs    Ethernet/ARP/IPv4/ICMP/UDP/TCP views and builders
 //!   engine.rs    NatEngine: the loop, ARP, IP dispatch, frames to the guest
@@ -21,7 +25,8 @@
 //!   rsh.rs       read-only rsh (TCP 514): a few built-in commands over one directory
 //!   xdmcp.rs     XDMCP gateway into the guest's xdm
 //!   host_dns.rs  host DNS server discovery for DNS relaying
-//!   link.rs      an adapter's connection to the backend `[network]` selects
+//!   link.rs      an adapter's connection to the backend `[network]` selects,
+//!                and the `Session` that runs it from `start` to `stop`
 //!   net_pcap.rs  PCAP bridged backend (`pcap` feature)
 //!   stream.rs    a private segment over QEMU's `-netdev stream` framing
 //!   telnet.rs    telnet option negotiation for the monitor/serial consoles
@@ -61,7 +66,7 @@ use parking_lot::Mutex;
 use crate::config::{NatSubnet, NetMode, NfsConfig, PortForwardConfig};
 
 pub use engine::NatEngine;
-pub use link::{Link, Rings};
+pub use link::{Link, Rings, Running, Session};
 pub use wake::Wake;
 #[cfg(feature = "pcap")]
 pub(crate) use nfs_pcap::NfsVirtualHost;
@@ -80,7 +85,7 @@ pub struct GatewayConfig {
     pub client_ip:   Ipv4Addr,
     pub netmask:     Ipv4Addr,
     /// Fixed upstream for guest DNS queries. None follows the host's configured
-    /// DNS server (see [`crate::net::host_dns`]), falling back to 8.8.8.8.
+    /// DNS server (see `crate::net::host_dns`), falling back to 8.8.8.8.
     pub dns_upstream: Option<SocketAddr>,
     /// NFS configuration; if Some, portmap and NAT redirection for NFS/mountd are enabled.
     pub nfs: Option<NfsConfig>,
@@ -91,7 +96,7 @@ pub struct GatewayConfig {
     /// Host interface to bridge onto in PCAP mode. None = auto-pick.
     pub pcap_interface: Option<String>,
     /// PCAP-only: virtual LAN IP the in-process NFS server answers on. `Some`
-    /// together with `nfs` enables the bridged NFS responder ([`NfsVirtualHost`]).
+    /// together with `nfs` enables the bridged NFS responder (`NfsVirtualHost`).
     pub nfs_pcap_ip: Option<Ipv4Addr>,
     /// Root directory served read-only over TFTP at the gateway, for PROM
     /// network boot (`boot -f bootp()<file>`). None disables TFTP entirely.
@@ -182,7 +187,7 @@ pub trait NetBackend: Send {
 /// opened. Deliberately **not** feature-gated — `NatControl` always carries the
 /// field and non-`pcap` builds / the GUI reference the type unconditionally; it
 /// only ever leaves `Inactive` when the `pcap` feature is built and the active
-/// machine uses `[network] mode = "pcap"`.
+/// machine's `net` entry has a `pcap` backend.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 #[repr(u8)]
 pub enum PcapStatus {
@@ -209,11 +214,8 @@ impl PcapStatus {
     }
 }
 
-// ── NAT debug/status control (shared between NatEngine thread and command handler) ─
+// ── NAT status control (shared between NatEngine thread and command handler) ─
 pub struct NatControl {
-    pub debug_tcp:  AtomicBool,
-    pub debug_udp:  AtomicBool,
-    pub debug_icmp: AtomicBool,
     pub snapshot:   Mutex<NatSnapshot>,
     /// Set to true to flush all NAT tables on the next NatEngine loop iteration.
     /// The NAT thread clears the flag after flushing.
@@ -265,6 +267,16 @@ pub struct NatControl {
     /// reboot. Unused in NAT mode.
     pub pending_pcap_iface: Mutex<Option<String>>,
     pub apply_pcap_iface:   AtomicBool,
+    // Explicit frontend choices outlive their one-shot notifications and
+    // are reapplied when a peripheral constructs its next backend.
+    overrides: Mutex<NetworkOverrides>,
+}
+
+#[derive(Default)]
+struct NetworkOverrides {
+    subnet: Option<(Ipv4Addr, Ipv4Addr, Ipv4Addr)>,
+    forwards: Option<Vec<PortForwardConfig>>,
+    interface: Option<Option<String>>,
 }
 
 impl NatControl {
@@ -276,9 +288,6 @@ impl NatControl {
     /// count a [`Link`] keeps.
     pub fn counting(frames: Arc<AtomicU64>) -> Arc<Self> {
         Arc::new(Self {
-            debug_tcp:  AtomicBool::new(false),
-            debug_udp:  AtomicBool::new(false),
-            debug_icmp: AtomicBool::new(false),
             snapshot:   Mutex::new(NatSnapshot::default()),
             reset_nat:  AtomicBool::new(false),
             guest_frames: frames,
@@ -295,6 +304,7 @@ impl NatControl {
             pcap_status:      AtomicU8::new(PcapStatus::Inactive as u8),
             pending_pcap_iface: Mutex::new(None),
             apply_pcap_iface:   AtomicBool::new(false),
+            overrides: Mutex::new(NetworkOverrides::default()),
         })
     }
 
@@ -302,6 +312,7 @@ impl NatControl {
     /// `iface` (`None` = auto-pick), applied on the engine's next loop. The guest
     /// keeps running — only the host-side capture handle is swapped. No-op in NAT.
     pub fn request_pcap_interface(&self, iface: Option<String>) {
+        self.overrides.lock().interface = Some(iface.clone());
         *self.pending_pcap_iface.lock() = iface;
         self.apply_pcap_iface.store(true, Ordering::Release);
     }
@@ -315,9 +326,6 @@ impl NatControl {
     pub fn pcap_status(&self) -> PcapStatus {
         PcapStatus::from_u8(self.pcap_status.load(Ordering::Relaxed))
     }
-    pub fn dbg_tcp(&self)  -> bool { self.debug_tcp.load(Ordering::Relaxed) }
-    pub fn dbg_udp(&self)  -> bool { self.debug_udp.load(Ordering::Relaxed) }
-    pub fn dbg_icmp(&self) -> bool { self.debug_icmp.load(Ordering::Relaxed) }
     /// The guest's likely default gateway (in-subnet ARP target it can't
     /// resolve), or None if none seen.
     pub fn observed_gateway(&self) -> Option<Ipv4Addr> {
@@ -333,11 +341,10 @@ impl NatControl {
             v => Some(Ipv4Addr::from(v)),
         }
     }
-    /// Number of guest frames the NAT engine has seen so far.
-
     /// Ask the running NAT to move to a new subnet (applied on the NAT thread's
     /// next loop: config swapped + connection tables flushed). No reboot needed.
     pub fn request_subnet(&self, gateway: Ipv4Addr, client: Ipv4Addr, netmask: Ipv4Addr) {
+        self.overrides.lock().subnet = Some((gateway, client, netmask));
         self.apply_gateway.store(u32::from(gateway), Ordering::Relaxed);
         self.apply_client.store(u32::from(client), Ordering::Relaxed);
         self.apply_netmask.store(u32::from(netmask), Ordering::Relaxed);
@@ -353,8 +360,21 @@ impl NatControl {
     /// Replace the running NAT's port-forward rules (rebound on the NAT thread's
     /// next loop). No reboot needed.
     pub fn set_port_forwards(&self, rules: Vec<PortForwardConfig>) {
+        self.overrides.lock().forwards = Some(rules.clone());
         *self.pending_forwards.lock() = Some(rules);
         self.apply_forwards.store(true, Ordering::Release);
+    }
+
+    fn runtime_config(&self, mut config: GatewayConfig) -> GatewayConfig {
+        let saved = self.overrides.lock();
+        if let Some((gateway, client, mask)) = saved.subnet {
+            config.gateway_ip = gateway;
+            config.client_ip = client;
+            config.netmask = mask;
+        }
+        if let Some(rules) = &saved.forwards { config.port_forwards = rules.clone(); }
+        if let Some(iface) = &saved.interface { config.pcap_interface = iface.clone(); }
+        config
     }
 
     /// Whether `net/prefix` overlaps any recorded host network — i.e. adopting

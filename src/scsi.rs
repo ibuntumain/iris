@@ -1,12 +1,42 @@
+//! The SCSI target layer every storage controller shares.
+//!
+//! [`ScsiDevice`] is a disk or a CD-ROM drive: the command set (INQUIRY,
+//! the 6-, 10- and 16-byte reads and writes, READ CAPACITY(10) and (16),
+//! MODE SENSE and MODE SELECT with the caching page's write cache,
+//! SYNCHRONIZE CACHE, the CD-ROM's TOC and its tray), sense data, and the
+//! media behind it: an image file, a CHD, a copy-on-write overlay, or a
+//! CD-ROM served over HTTP(S) ([`crate::http_disk`]), through
+//! [`crate::block_node`]. Which chip carries the commands, and what each
+//! machine says its drives are ([`ScsiIdentity`]), belong to the
+//! controllers. [`ScsiBus`] (`bus.rs`) is the id-to-target table each
+//! controller owns; `attach.rs` puts the config's SCSI devices on it.
+
 use std::io;
 
 mod attach;
 mod bus;
 
-pub use attach::{attach_failed, attach_from_config, Attached, DaynaportRef, TableRef};
-pub use bus::{ScsiBus, ScsiIdentities, ScsiTarget, Targets};
+pub use attach::{attach_failed, attach_from_config, attach_table, Attached, DaynaportRef, TableRef};
+pub use bus::{DiskActivity, DiskCounts, ScsiBus, ScsiIdentities, ScsiTarget, Targets};
 
 use crate::block_node::{Background, ChangerNode, Removable, BlockNode};
+
+/// Attach the SCSI devices of a machine whose Ethernet is built in, and return its scratch
+/// image and its disks as a snapshot manifest records them. A `daynaport` entry is refused,
+/// naming `machine`.
+pub fn attach_without_daynaport(
+    cfg: &crate::config::MachineConfig,
+    table: &str,
+    machine: &str,
+    resolved: &crate::topology::DevicePlacement,
+    buses: &[&ScsiBus],
+) -> Result<(Option<std::path::PathBuf>, Vec<crate::snapshot::DiskRef>), String> {
+    let attached = attach_from_config(cfg, Some(table), resolved, buses)?;
+    match attached.daynaports.first() {
+        Some(d) => Err(format!("{}: kind = \"daynaport\" is not available on the {machine}", crate::config::scsi_label(d.controller, d.id))),
+        None => Ok((attached.scratch, crate::snapshot::DiskRef::from_tables(&attached.tables, false))),
+    }
+}
 
 /// Get the standard CDB length based on the opcode's group code
 pub fn get_cdb_length(opcode: u8) -> usize {
@@ -36,6 +66,9 @@ pub mod scsi_cmd {
     pub const SEND_DIAGNOSTIC: u8 = 0x1d;
     pub const PREVENT_ALLOW_MEDIUM_REMOVAL: u8 = 0x1e;
     pub const READ_CAPACITY_10: u8 = 0x25;
+    pub const READ_16: u8 = 0x88;
+    pub const WRITE_16: u8 = 0x8a;
+    pub const SERVICE_ACTION_IN_16: u8 = 0x9e;
     pub const READ_10: u8 = 0x28;
     pub const WRITE_10: u8 = 0x2a;
     pub const VERIFY_10: u8 = 0x2f;
@@ -162,11 +195,13 @@ pub struct ScsiDevice {
     kind: DeviceKind,
     buffer: Vec<u8>,  // Internal buffer for WRITE_BUFFER/READ_BUFFER commands
     pending_sense: [u8; 18],  // Stored sense data, served on REQUEST_SENSE
+    pending_attention: Option<u8>,
     /// Physical sector size: always 2048 for CD-ROM (Yellow Book), 512 for HDD.
     /// Used for TOC lead-out LBA (CD spec requires TOC in physical sectors).
     phys_block_size: u64,
     /// Logical block size: LBA→byte offset = lba * logical_block_size.
-    /// Defaults to 512. IRIX switches via MODE SELECT (512↔2048). Persists across disc changes.
+    /// Starts at 512 for disks, 2048 for CD-ROMs. IRIX can switch it with
+    /// MODE SELECT (512↔2048); the selected size persists across disc changes.
     logical_block_size: u64,
     /// What INQUIRY reports (the attaching controller's choice).
     identity: ScsiIdentity,
@@ -179,6 +214,43 @@ pub struct ScsiDevice {
     /// The disk's background sync, whose thread runs until this is dropped.
     /// A read-only image has none.
     background: Option<std::sync::Arc<Background>>,
+    /// The disk's media while a CHD sync has it closed and the tray answers
+    /// empty in its place; see [`ScsiTarget::take_pending_chd_sync`].
+    released: Option<Media>,
+    /// The bus's counters for this id, from the moment it is attached.
+    activity: Option<std::sync::Arc<bus::DiskActivity>>,
+    /// [`ScsiTarget::media_generation`]: moves on every command that is not
+    /// known to leave the medium alone, and on every overlay or disc change.
+    changes: u64,
+}
+
+/// Commands that never change what the medium holds. Anything else counts as
+/// a change for [`ScsiTarget::media_generation`], so a command added later is
+/// safe until it is listed here.
+fn leaves_media_alone(op: u8) -> bool {
+    matches!(
+        op,
+        scsi_cmd::TEST_UNIT_READY
+            | scsi_cmd::REQUEST_SENSE
+            | scsi_cmd::INQUIRY
+            | scsi_cmd::READ_CAPACITY_10
+            | scsi_cmd::SERVICE_ACTION_IN_16
+            | scsi_cmd::READ_6
+            | scsi_cmd::READ_10
+            | scsi_cmd::READ_16
+            | scsi_cmd::MODE_SENSE_6
+            | scsi_cmd::MODE_SENSE_10
+            | scsi_cmd::READ_BUFFER
+            | scsi_cmd::PREVENT_ALLOW_MEDIUM_REMOVAL
+            | scsi_cmd::SYNCHRONIZE_CACHE_10
+            | scsi_cmd::SYNCHRONIZE_CACHE_16
+            | scsi_cmd::RESERVE_6
+            | scsi_cmd::RELEASE_6
+            | scsi_cmd::VERIFY_10
+            | scsi_cmd::SET_CD_SPEED
+            | scsi_cmd::READ_TOC_PMA_ATIP
+            | scsi_cmd::GET_CONFIGURATION
+    )
 }
 
 impl Drop for ScsiDevice {
@@ -205,8 +277,8 @@ impl ScsiDevice {
         };
         // A disk's writes reach the host's file as they come; a thread of its
         // own syncs that file about 5 s after the first write that follows a
-        // sync, so a host crash loses at most that much (see STORAGE.md). It
-        // takes no lock a command holds.
+        // sync. This is a typical interval, not a hard loss bound on a host
+        // crash (see STORAGE.md). It takes no lock a command holds.
         let background = match (&media, is_cdrom) {
             (Media::Fixed(node, _), false) => node.background().filter(|bg| match bg.spawn() {
                 Ok(()) => true,
@@ -222,6 +294,7 @@ impl ScsiDevice {
             kind: if is_cdrom { DeviceKind::Cdrom } else { DeviceKind::Disk },
             buffer: vec![0u8; SCSI_BUFFER_SIZE],
             pending_sense: [0u8; 18],
+            pending_attention: None,
             phys_block_size: if is_cdrom { CDROM_SECTOR } else { 512 },
             // CD-ROM drives default to 2048-byte logical blocks (Sony CDU-76S behaviour).
             // HDD defaults to 512. dksc switches CD-ROM to 512 for EFS, back to 2048 for ISO.
@@ -230,6 +303,9 @@ impl ScsiDevice {
             write_cache: false,
             power_on_write_cache: false,
             background,
+            released: None,
+            activity: None,
+            changes: 0,
         }
     }
 
@@ -242,12 +318,16 @@ impl ScsiDevice {
             kind: DeviceKind::Cdrom,
             buffer: vec![0u8; SCSI_BUFFER_SIZE],
             pending_sense: [0u8; 18],
+            pending_attention: None,
             phys_block_size: CDROM_SECTOR,
             logical_block_size: 2048,
             identity,
             write_cache: false,
             power_on_write_cache: false,
             background: None,
+            released: None,
+            activity: None,
+            changes: 0,
         }
     }
 
@@ -295,13 +375,6 @@ impl ScsiDevice {
         self.media.node().size()
     }
 
-    /// Set the logical block size, as a controller does for its own
-    /// convention after a bus reset (the O2's: an SGI CD-ROM in 512-byte
-    /// blocks).
-    pub fn set_logical_block_size(&mut self, n: u64) {
-        self.logical_block_size = n;
-    }
-
     /// The logical block size a device powers up with: 2048 for a CD-ROM,
     /// 512 for a disk.
     pub fn power_on_block_size(&mut self) {
@@ -324,6 +397,10 @@ impl ScsiDevice {
     fn check_condition(&mut self, key: u8, asc: u8, ascq: u8) -> ScsiResponse {
         self.set_sense(key, asc, ascq);
         ScsiResponse { status: 0x02, data: vec![] }
+    }
+
+    fn take_attention(&mut self) -> Option<u8> {
+        self.pending_attention.take().or_else(|| self.media.take_changed().then_some(0x28))
     }
 
     fn exec_test_unit_ready(&mut self, _cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
@@ -365,12 +442,6 @@ impl ScsiDevice {
             data[8..16].copy_from_slice(&self.identity.vendor);
             data[16..32].copy_from_slice(&self.identity.product);
             data[32..36].copy_from_slice(&self.identity.revision);
-
-            /*println!("SCSI: INQUIRY LUN={} AllcLen={} Type={:02x} Vendor={} Product={} Rev={}",
-                lun, alloc_len, data[0],
-                String::from_utf8_lossy(&data[8..16]),
-                String::from_utf8_lossy(&data[16..32]),
-                String::from_utf8_lossy(&data[32..36]))*/
         } else {
             // SPC-2 8.2.5: PQ=011b (device server not capable of supporting a physical
             // device on this LUN), PDT=0x1F (unknown/no device type). Linux's
@@ -394,8 +465,10 @@ impl ScsiDevice {
             return Ok(self.check_condition(0x02, 0x3A, 0x00)); // NOT READY / MEDIUM NOT PRESENT
         }
         let block_size = self.logical_block_size as u32;
-        let last_lba = (self.size() / self.logical_block_size).saturating_sub(1) as u32;
-        //eprintln!("SCSI READ CAPACITY: block_size={} last_lba={} data={:02x?}", block_size, last_lba, &[last_lba.to_be_bytes(), block_size.to_be_bytes()].concat());
+        // FFFFFFFFh tells the host the last LBA is too large, and to ask READ
+        // CAPACITY(16). A last LBA of exactly FFFFFFFFh gets the same answer,
+        // as the host could not tell it from that marker.
+        let last_lba = (self.size() / self.logical_block_size).saturating_sub(1).min(u64::from(u32::MAX)) as u32;
 
         let mut data = vec![0u8; 8];
         data[0..4].copy_from_slice(&last_lba.to_be_bytes());
@@ -405,6 +478,23 @@ impl ScsiDevice {
             status: 0x00,
             data,
         })
+    }
+
+    /// SERVICE ACTION IN(16). Only READ CAPACITY(16) (service action 10h) is
+    /// modelled: the 64-bit last LBA and the block length. Protection and
+    /// logical block provisioning are off, so the rest is zero.
+    fn exec_service_action_in_16(&mut self, cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
+        if cdb[1] & 0x1f != 0x10 {
+            return Ok(self.check_condition(0x05, 0x24, 0x00)); // Illegal Request: Invalid field in CDB
+        }
+        if !self.media.present() {
+            return Ok(self.check_condition(0x02, 0x3A, 0x00)); // NOT READY / MEDIUM NOT PRESENT
+        }
+        let last_lba = (self.size() / self.logical_block_size).saturating_sub(1);
+        let mut data = vec![0u8; 32];
+        data[0..8].copy_from_slice(&last_lba.to_be_bytes());
+        data[8..12].copy_from_slice(&(self.logical_block_size as u32).to_be_bytes());
+        Ok(ScsiResponse { status: 0x00, data })
     }
 
     fn exec_read_6(&mut self, cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
@@ -419,13 +509,31 @@ impl ScsiDevice {
         self.perform_read(lba, count)
     }
 
+    fn exec_read_16(&mut self, cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
+        let (lba, count) = self.cdb16_range(cdb);
+        match count {
+            Some(count) => self.perform_read(lba, count),
+            None => Ok(self.check_condition(0x05, 0x24, 0x00)),
+        }
+    }
+
+    /// The LBA and block count of a READ(16) or WRITE(16). The count is
+    /// `None` when it is more than a command of the 10-byte forms could
+    /// ask for: the data is held in memory, and the 32-bit count could name
+    /// the whole disk.
+    fn cdb16_range(&self, cdb: &[u8]) -> (u64, Option<usize>) {
+        let lba = u64::from_be_bytes(cdb[2..10].try_into().unwrap());
+        let count = u32::from_be_bytes(cdb[10..14].try_into().unwrap());
+        (lba, usize::try_from(count).ok().filter(|&c| c <= 0xffff))
+    }
+
     fn perform_read(&mut self, lba: u64, count: usize) -> Result<ScsiResponse, std::io::Error> {
         if !self.media.present() {
             return Ok(self.check_condition(0x02, 0x3A, 0x00)); // NOT READY / MEDIUM NOT PRESENT
         }
         // Check LBA bounds before attempting I/O
         let last_lba = self.size() / self.logical_block_size;
-        if count > 0 && (lba >= last_lba || lba + count as u64 > last_lba) {
+        if count > 0 && (lba >= last_lba || count as u64 > last_lba - lba) {
             return Ok(self.check_condition(0x05, 0x21, 0x00)); // Illegal Request: LBA Out of Range
         }
         let mut data = vec![0u8; count * self.logical_block_size as usize];
@@ -436,6 +544,9 @@ impl ScsiDevice {
                 "SCSI READ mismatch: lba={} count={} block_size={} expected {} bytes got {} bytes",
                 lba, count, self.logical_block_size, expected, data.len()
             );
+        }
+        if let Some(a) = &self.activity {
+            a.read(data.len() as u64);
         }
         Ok(ScsiResponse {
             status: 0x00,
@@ -456,6 +567,14 @@ impl ScsiDevice {
         self.perform_write(lba, count, data_in, cdb[1] & 0x08 != 0)
     }
 
+    fn exec_write_16(&mut self, cdb: &[u8], data_in: Option<&Vec<u8>>) -> Result<ScsiResponse, std::io::Error> {
+        let (lba, count) = self.cdb16_range(cdb);
+        match count {
+            Some(count) => self.perform_write(lba, count, data_in, cdb[1] & 0x08 != 0),
+            None => Ok(self.check_condition(0x05, 0x24, 0x00)),
+        }
+    }
+
     fn perform_write(&mut self, lba: u64, count: usize, data_in: Option<&Vec<u8>>, fua: bool) -> Result<ScsiResponse, std::io::Error> {
         // A failed write says why, so the REQUEST SENSE after it does not
         // report "no sense".
@@ -463,38 +582,38 @@ impl ScsiDevice {
             return Ok(self.check_condition(0x07, 0x27, 0x00)); // DATA PROTECT: write protected
         }
         // Past the end is an error, not a bigger disk.
-        if (lba + count as u64) * self.logical_block_size > self.size() {
+        let total = self.size() / self.logical_block_size;
+        if lba > total || count as u64 > total - lba {
             return Ok(self.check_condition(0x05, 0x21, 0x00)); // ILLEGAL REQUEST: LBA out of range
         }
 
-        let Some(data) = data_in else {
-            return Ok(ScsiResponse {
-                status: 0x02,
-                data: vec![],
-            });
+        // ABORTED COMMAND: data phase error, when the data did not arrive or
+        // not in the length the CDB asked for.
+        let Some(data) = data_in.filter(|d| d.len() as u64 == count as u64 * self.logical_block_size) else {
+            return Ok(self.check_condition(0x0b, 0x4b, 0x00));
         };
 
-        let expected_len = count as u64 * self.logical_block_size;
-        if data.len() as u64 != expected_len {
-            return Ok(ScsiResponse {
-                status: 0x02,
-                data: vec![],
-            });
-        }
-
-        // Writes always go through as 512-byte sectors (HDD path only, phys=logical=512)
         if !self.media.present() {
             return Ok(self.check_condition(0x02, 0x3A, 0x00));
         }
-        if self.media.node_mut().write(lba * 512, data).is_err() {
+        // The guest sees only "write error", so the host's reason, such as a
+        // full disk under the image, goes to the log.
+        if let Err(e) = self.media.node_mut().write(lba * self.logical_block_size, data) {
+            eprintln!("SCSI WRITE failed on the host: lba={lba} count={count}: {e}");
             return Ok(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
         }
         // The backend has the data, but only a sync puts it on the host's disk.
         // The guest asks for that with FUA, or for every write by clearing WCE.
-        if (fua || !self.write_cache) && self.media.node_mut().flush_data().is_err() {
-            return Ok(self.check_condition(0x03, 0x0c, 0x00));
+        if fua || !self.write_cache {
+            if let Err(e) = self.media.node_mut().flush_data() {
+                eprintln!("SCSI WRITE sync failed on the host: lba={lba} count={count}: {e}");
+                return Ok(self.check_condition(0x03, 0x0c, 0x00));
+            }
         }
 
+        if let Some(a) = &self.activity {
+            a.write(data.len() as u64);
+        }
         Ok(ScsiResponse {
             status: 0x00,
             data: vec![],
@@ -530,7 +649,8 @@ impl ScsiDevice {
         let block_desc: Vec<u8> = if dbd {
             vec![]
         } else {
-            let total_blocks = (self.size() / self.logical_block_size) as u32;
+            // All ones when the count exceeds the field.
+            let total_blocks = (self.size() / self.logical_block_size).min(0x00ff_ffff) as u32;
             vec![
                 0x00,                               // density code
                 (total_blocks >> 16) as u8,
@@ -728,8 +848,11 @@ impl ScsiDevice {
         let cleared = self.write_cache && !write_cache;
         self.write_cache = write_cache;
         // A guest that clears WCE believes what it wrote so far is stored.
-        if cleared && self.media.node_mut().flush_data().is_err() {
-            return Err(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
+        if cleared {
+            if let Err(e) = self.media.node_mut().flush_data() {
+                eprintln!("SCSI MODE SELECT sync failed on the host: {e}");
+                return Err(self.check_condition(0x03, 0x0c, 0x00)); // MEDIUM ERROR: write error
+            }
         }
         Ok(())
     }
@@ -996,8 +1119,6 @@ impl ScsiDevice {
 
         // TOC LBAs are always in physical CD sectors (2048 bytes each).
         let total_lba = (self.size() / self.phys_block_size) as u32;
-        //eprintln!("SCSI READ TOC: format={} msf={} total_lba={} (current block_size={})",
-        //    format, msf, total_lba, self.logical_block_size);
 
         match format {
             0 => {
@@ -1075,7 +1196,6 @@ impl ScsiDevice {
     /// (drives power on as HDD to support older SGI systems that can't boot from CD).
     /// Block size is NOT changed — that is controlled by MODE SELECT only.
     fn exec_sgi_hd2cdrom(&mut self, _cdb: &[u8]) -> Result<ScsiResponse, std::io::Error> {
-        //eprintln!("SCSI SGI_HD2CDROM: no-op");
         Ok(ScsiResponse { status: 0x00, data: vec![] })
     }
 
@@ -1110,6 +1230,9 @@ impl ScsiTarget for ScsiDevice {
         }
 
         crate::dlog!(crate::devlog::LogModule::Scsi, "SCSI target cmd {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
+        if !leaves_media_alone(req.cdb[0]) {
+            self.changes += 1;
+        }
         let lun = (req.cdb[1] >> 5) & 0x7;
 
         // For most commands, only LUN 0 is valid
@@ -1118,11 +1241,10 @@ impl ScsiTarget for ScsiDevice {
         }
 
         // Unit attention fires before any other command (except REQUEST_SENSE/INQUIRY).
-        if req.cdb[0] != scsi_cmd::REQUEST_SENSE
-            && req.cdb[0] != scsi_cmd::INQUIRY
-            && self.media.take_changed()
-        {
-            return Ok(self.check_condition(0x06, 0x28, 0x00));
+        if req.cdb[0] != scsi_cmd::REQUEST_SENSE && req.cdb[0] != scsi_cmd::INQUIRY {
+            if let Some(asc) = self.take_attention() {
+                return Ok(self.check_condition(0x06, asc, 0x00));
+            }
         }
 
         let mut response = match req.cdb[0] {
@@ -1130,6 +1252,9 @@ impl ScsiTarget for ScsiDevice {
             scsi_cmd::REQUEST_SENSE => self.exec_request_sense(&req.cdb)?,
             scsi_cmd::INQUIRY => self.exec_inquiry(&req.cdb)?,
             scsi_cmd::READ_CAPACITY_10 => self.exec_read_capacity_10(&req.cdb)?,
+            scsi_cmd::SERVICE_ACTION_IN_16 => self.exec_service_action_in_16(&req.cdb)?,
+            scsi_cmd::READ_16 => self.exec_read_16(&req.cdb)?,
+            scsi_cmd::WRITE_16 => self.exec_write_16(&req.cdb, req.data_in.as_ref())?,
             scsi_cmd::READ_6 => self.exec_read_6(&req.cdb)?,
             scsi_cmd::READ_10 => self.exec_read_10(&req.cdb)?,
             scsi_cmd::WRITE_6 => self.exec_write_6(&req.cdb, req.data_in.as_ref())?,
@@ -1141,12 +1266,16 @@ impl ScsiTarget for ScsiDevice {
             scsi_cmd::READ_BUFFER => self.exec_read_buffer(&req.cdb)?,
             scsi_cmd::SEND_DIAGNOSTIC => self.exec_send_diagnostic(&req.cdb)?,
             scsi_cmd::PREVENT_ALLOW_MEDIUM_REMOVAL => ScsiResponse { status: 0x00, data: vec![] },
-            // Backend writes reach the host synchronously, but a copy-on-write
-            // overlay's record of its sectors is only written out on a flush.
-            // The range and IMMED are not used: the whole disk is flushed
-            // before the command completes.
+            // Backend writes reach the host's file as they come, so what is
+            // left is to put them on its disk, which is what a write with FUA
+            // waits for. A full flush would also compact a copy-on-write
+            // overlay's record on every command, a cost that grows with the
+            // sectors written. The range and IMMED are not used: the whole
+            // disk is synced before the command completes.
             scsi_cmd::SYNCHRONIZE_CACHE_10 | scsi_cmd::SYNCHRONIZE_CACHE_16 => {
-                self.flush()?;
+                if !self.is_cdrom() {
+                    self.media.node_mut().flush_data()?;
+                }
                 ScsiResponse { status: 0x00, data: vec![] }
             }
             scsi_cmd::MODE_SELECT_6 => self.exec_mode_select_6(&req.cdb, req.data_in.as_ref())?,
@@ -1162,7 +1291,7 @@ impl ScsiTarget for ScsiDevice {
             scsi_cmd::SGI_EJECT => self.exec_sgi_eject(&req.cdb)?,
             scsi_cmd::SGI_HD2CDROM => self.exec_sgi_hd2cdrom(&req.cdb)?,
             _ => {
-                eprintln!("SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
+                crate::notice!(req.cdb[0], "SCSI: Unimplemented command {:02x} cdb={:02x?}", req.cdb[0], &req.cdb);
                 self.check_condition(0x05, 0x20, 0x00) // Illegal Request: Invalid Command Operation Code
             }
         };
@@ -1175,6 +1304,29 @@ impl ScsiTarget for ScsiDevice {
         }
 
         Ok(response)
+    }
+
+    fn set_activity(&mut self, activity: std::sync::Arc<DiskActivity>) {
+        self.activity = Some(activity);
+    }
+
+    fn read_media(&mut self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        if !self.media.present() {
+            return Err(io::Error::new(io::ErrorKind::NotFound, "no medium"));
+        }
+        let node = self.media.node_mut();
+        if offset.checked_add(buf.len() as u64).map_or(true, |end| end > node.size()) {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "past the end of the medium"));
+        }
+        node.read(offset, buf)
+    }
+
+    fn media_size(&self) -> Option<u64> {
+        self.media.present().then(|| self.media.node().size())
+    }
+
+    fn media_generation(&self) -> u64 {
+        self.changes
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1190,6 +1342,7 @@ impl ScsiTarget for ScsiDevice {
     /// Returns a coarse count of what was committed. The concrete behaviour is
     /// [`BlockNode::commit`] — including the CHD handle close/reopen.
     fn cow_commit(&mut self) -> io::Result<usize> {
+        self.changes += 1;
         self.media.node_mut().commit()
     }
 
@@ -1198,6 +1351,7 @@ impl ScsiTarget for ScsiDevice {
     /// reopens a fresh overlay over the untouched base. No-op if not overlaid.
     /// The concrete behaviour is [`BlockNode::rollback`].
     fn cow_reset(&mut self) -> io::Result<()> {
+        self.changes += 1;
         self.media.node_mut().rollback()
     }
 
@@ -1211,6 +1365,7 @@ impl ScsiTarget for ScsiDevice {
     /// Replace the COW overlay with the contents of `source` and adopt
     /// `dirty` as the dirty sector set. No-op on non-COW / no-media devices.
     fn cow_import(&mut self, source: &std::path::Path, dirty: Vec<u64>) -> io::Result<()> {
+        self.changes += 1;
         self.media.node_mut().import_overlay(source, dirty)
     }
 
@@ -1221,17 +1376,27 @@ impl ScsiTarget for ScsiDevice {
         self.media.node().pending_sync()
     }
 
-    /// Take the pending-sync paths AND release the disk backend, closing the CHD
-    /// so the base can be atomically rebuilt by `chd_disk::flatten_diff`. Returns
-    /// `None` and leaves the backend in place when there's nothing to sync.
+    /// Take the pending-sync paths and close the disk's files, so the base
+    /// can be atomically rebuilt by `chd_disk::flatten_diff`. `None` when
+    /// there's nothing to sync. The disk's media is kept aside, and the drive
+    /// answers with its tray empty, until [`ScsiTarget::reattach_chd`].
     fn take_pending_chd_sync(&mut self) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-        let pending = self.pending_chd_sync();
-        if pending.is_some() {
-            // Nothing talks to the disk once the guest has stopped; it answers
-            // as a drive with its tray empty.
-            self.media = Media::Changer(ChangerNode::empty());
+        let pending = self.media.node_mut().release_for_sync()?;
+        self.changes += 1;
+        // Nothing talks to the disk once the guest has stopped.
+        self.released = Some(std::mem::replace(&mut self.media, Media::Changer(ChangerNode::empty())));
+        Some(pending)
+    }
+
+    fn reattach_chd(&mut self) -> io::Result<()> {
+        self.changes += 1;
+        match self.released.take() {
+            Some(media) => {
+                self.media = media;
+                self.media.node_mut().reattach()
+            }
+            None => Ok(()),
         }
-        pending
     }
 
     /// The drive's tray and queue, `None` for a disk.
@@ -1239,6 +1404,8 @@ impl ScsiTarget for ScsiDevice {
         if !self.is_cdrom() {
             return None;
         }
+        // Whoever has the tray may change the disc.
+        self.changes += 1;
         match &mut self.media {
             Media::Changer(c) => Some(c),
             Media::Fixed(..) => None,
@@ -1268,6 +1435,12 @@ impl ScsiTarget for ScsiDevice {
 
     fn block_size(&self) -> Option<u64> { Some(self.logical_block_size) }
 
+    fn bus_reset(&mut self) {
+        self.pending_sense = [0; 18];
+        self.pending_sense[0] = 0x70;
+        self.pending_attention = Some(0x29);
+    }
+
     fn reset_block_size(&mut self, cdrom_512: bool) {
         if cdrom_512 && self.is_cdrom() {
             self.logical_block_size = 512;
@@ -1286,23 +1459,25 @@ impl ScsiTarget for ScsiDevice {
     }
 
     fn cow_dirty(&self) -> Option<usize> { self.is_cow().then(|| self.cow_dirty_count()) }
+
+    /// A raw overlay counts its dirty sectors. A CHD diff has no count, only
+    /// whether it holds changes.
+    fn cow_summary(&self) -> Option<String> {
+        let n = self.cow_dirty()?;
+        Some(if self.media.node().overlay_paths().is_some() {
+            if n == 0 { "no uncommitted changes" } else { "uncommitted changes" }.to_string()
+        } else {
+            format!("{n} dirty sector{}", if n == 1 { "" } else { "s" })
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::path::PathBuf;
+    use crate::test_temp::TempPath;
     use std::sync::atomic::{AtomicU64, Ordering};
-
-    fn tmp(tag: &str) -> PathBuf {
-        static N: AtomicU64 = AtomicU64::new(0);
-        std::env::temp_dir().join(format!(
-            "iris-scsi-{}-{}-{}",
-            tag,
-            std::process::id(),
-            N.fetch_add(1, Ordering::Relaxed)
-        ))
-    }
 
     fn request(cdb: &[u8], data_in: Option<Vec<u8>>) -> ScsiRequest {
         ScsiRequest {
@@ -1315,7 +1490,8 @@ mod tests {
     /// The direct backend's read/write call sites now go through `BlockNode`.
     #[test]
     fn direct_backend_reads_and_writes_through_the_node() {
-        let path = tmp("direct");
+        let dir = TempPath::dir("scsi");
+        let path = dir.join("img");
         std::fs::write(&path, vec![0u8; 4 * 512]).unwrap();
         let node = crate::block_node::RawNode::open(&path).unwrap();
         let mut dev = ScsiDevice::new(
@@ -1343,16 +1519,16 @@ mod tests {
         let on_disk = std::fs::read(&path).unwrap();
         assert_eq!(&on_disk[512..1024], &[0xABu8; 512]);
 
-        let _ = std::fs::remove_file(&path);
     }
 
     /// The COW overlay's commit/reset/export/import call sites still behave as
     /// before the migration onto `CowNode`.
     #[test]
     fn cow_backend_manages_its_overlay_through_the_node() {
-        let base = tmp("cow-base");
-        let overlay = tmp("cow-overlay");
-        let export = tmp("cow-export");
+        let dir = TempPath::dir("scsi");
+        let base = dir.join("base");
+        let overlay = dir.join("overlay");
+        let export = dir.join("export");
         std::fs::write(&base, vec![0xAAu8; 2 * 512]).unwrap();
         let backing = crate::block_node::RawNode::open_readonly(&base).unwrap();
         let node = crate::block_node::CowNode::new(Some(Box::new(backing)), &overlay, 2 * 512)
@@ -1390,16 +1566,14 @@ mod tests {
         let on_disk = std::fs::read(&base).unwrap();
         assert_eq!(&on_disk[..512], &[0x55u8; 512]);
 
-        let _ = std::fs::remove_file(&base);
-        let _ = std::fs::remove_file(&overlay);
-        let _ = std::fs::remove_file(&export);
-        let _ = std::fs::remove_file(crate::cow_disk::sidecar_path_for(&overlay));
     }
 
     /// A CD-ROM target on a 100-sector image, past its power-on unit
     /// attention.
     fn cdrom() -> ScsiDevice {
-        let path = std::env::temp_dir().join(format!("iris-scsi-alloc-{}.iso", std::process::id()));
+        let dir = TempPath::dir("scsi");
+        // The node holds its own handle, so the file can go when this returns.
+        let path = dir.join("disc.iso");
         std::fs::write(&path, vec![0u8; 100 * 2048]).expect("test image");
         let node = crate::block_node::RawNode::open(&path).expect("open");
         let identity = ScsiIdentity::new(b"TEST    ", b"CD-ROM          ", b"1.0 ");
@@ -1415,11 +1589,11 @@ mod tests {
 
     /// A raw 64-sector disk target.
     fn disk() -> ScsiDevice {
-        let path = tmp("disk");
+        let dir = TempPath::dir("scsi");
+        let path = dir.join("img");
         std::fs::write(&path, vec![0u8; 64 * 512]).expect("test image");
         let node = crate::block_node::RawNode::open(&path).expect("open");
         let identity = ScsiIdentity::new(b"TEST    ", b"DISK            ", b"1.0 ");
-        let _ = std::fs::remove_file(&path); // the open handle keeps it
         ScsiDevice::new(Box::new(node), false, "test".into(), Vec::new(), identity).with_write_cache(true)
     }
 
@@ -1451,6 +1625,19 @@ mod tests {
     fn sense_key_asc(dev: &mut ScsiDevice) -> (u8, u8) {
         let r = run(dev, &[0x03, 0, 0, 0, 18, 0]);
         (r.data[2] & 0x0f, r.data[12])
+    }
+
+    /// A write whose data never arrived, or arrived at the wrong length, is
+    /// refused with sense data, so the REQUEST SENSE after it says why.
+    #[test]
+    fn a_write_without_its_data_reports_a_data_phase_error() {
+        let (mut dev, _) = CountingNode::device(8);
+        let none = dev.request(&request(&[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], None)).unwrap();
+        assert_eq!(none.status, 0x02);
+        assert_eq!(sense_key_asc(&mut dev), (0x0b, 0x4b), "ABORTED COMMAND, data phase error");
+        let short = dev.request(&request(&[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], Some(vec![0x5a; 100]))).unwrap();
+        assert_eq!(short.status, 0x02);
+        assert_eq!(sense_key_asc(&mut dev), (0x0b, 0x4b));
     }
 
     /// A disk with a write cache says so, with the read cache on.
@@ -1485,6 +1672,21 @@ mod tests {
         let cdb = [0x55, 0x10, 0, 0, 0, 0, 0, 0, list.len() as u8, 0];
         assert_eq!(dev.request(&request(&cdb, Some(list))).unwrap().status, 0x00);
         assert_eq!(caching_flags(&mut dev), 0x00);
+    }
+
+    /// A block descriptor that sets 1024-byte blocks moves writes as well
+    /// as reads: block 1 written is block 1 read back.
+    #[test]
+    fn a_block_length_from_mode_select_applies_to_writes() {
+        let mut dev = disk();
+        let list = vec![0u8, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0x04, 0x00];
+        assert_eq!(dev.request(&request(&[0x15, 0x10, 0, 0, list.len() as u8, 0], Some(list))).unwrap().status, 0x00);
+        assert_eq!(dev.block_sizes().1, 1024);
+        let write = [0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0];
+        assert_eq!(dev.request(&request(&write, Some(vec![0xab; 1024]))).unwrap().status, 0x00);
+        let read = run(&mut dev, &[0x28, 0, 0, 0, 0, 1, 0, 0, 1, 0]);
+        assert_eq!(read.status, 0x00);
+        assert!(read.data == vec![0xab; 1024], "block 1 reads back what was written to it");
     }
 
     #[test]
@@ -1591,17 +1793,18 @@ mod tests {
         assert_eq!(get_cdb_length(0x08), 6);
     }
 
-    /// SYNCHRONIZE CACHE(10) and (16) both flush the disk before they
+    /// SYNCHRONIZE CACHE(10) and (16) both sync the disk's data before they
     /// return GOOD. (16) used to be an unknown command.
     #[test]
     fn synchronize_cache_flushes_in_both_cdb_sizes() {
         let (mut dev, counts) = CountingNode::device(8);
         assert_eq!(run(&mut dev, &[0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0]).status, 0x00);
-        assert_eq!(counts.flushes.load(Ordering::SeqCst), 1);
+        assert_eq!(counts.data_syncs.load(Ordering::SeqCst), 1);
         let mut cdb = [0u8; 16];
         cdb[0] = 0x91;
         assert_eq!(run(&mut dev, &cdb).status, 0x00, "SYNCHRONIZE CACHE(16)");
-        assert_eq!(counts.flushes.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.data_syncs.load(Ordering::SeqCst), 2);
+        assert_eq!(counts.flushes.load(Ordering::SeqCst), 0, "no housekeeping for a guest's sync");
     }
 
     /// The default disk is a drive without a write cache: WCE=0 and every
@@ -1749,6 +1952,114 @@ mod tests {
         assert_eq!(counts.flushes.load(Ordering::SeqCst), 0, "not a full flush");
     }
 
+    /// A disk that claims `blocks` blocks of 512 bytes and holds nothing: a
+    /// read returns zeroes, a write is remembered by its offset. It
+    /// allocates nothing, so it can be larger than any host disk.
+    struct Sparse {
+        blocks: u64,
+        last_write: std::sync::Arc<AtomicU64>,
+    }
+
+    impl crate::block_node::BlockNode for Sparse {
+        fn size(&self) -> u64 { self.blocks * 512 }
+        fn read(&mut self, _o: u64, buf: &mut [u8]) -> io::Result<()> {
+            buf.fill(0);
+            Ok(())
+        }
+        fn write(&mut self, o: u64, _b: &[u8]) -> io::Result<()> {
+            self.last_write.store(o, Ordering::SeqCst);
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+        fn discard(&mut self, _o: u64, _l: u64) -> io::Result<()> { Ok(()) }
+        fn block_status(&self, _o: u64, l: u64) -> io::Result<crate::block_node::BlockStatus> {
+            Ok(crate::block_node::BlockStatus::data(l))
+        }
+        fn backing(&self) -> Option<&dyn crate::block_node::BlockNode> { None }
+    }
+
+    fn sparse_disk(blocks: u64) -> (ScsiDevice, std::sync::Arc<AtomicU64>) {
+        let last_write = std::sync::Arc::new(AtomicU64::new(0));
+        let node = Sparse { blocks, last_write: last_write.clone() };
+        let identity = ScsiIdentity::new(b"TEST    ", b"DISK            ", b"1.0 ");
+        (ScsiDevice::new(Box::new(node), false, "sparse".into(), Vec::new(), identity), last_write)
+    }
+
+    /// Past 2 TiB the last LBA is beyond READ CAPACITY(10)'s four bytes.
+    /// It answers FFFFFFFFh, which tells the host to ask READ CAPACITY(16).
+    #[test]
+    fn a_disk_over_2_tib_answers_read_capacity_16() {
+        let blocks = 3u64 << 31; // 3 TiB
+        let (mut dev, _) = sparse_disk(blocks);
+        let r = run(&mut dev, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(r.data, [0xff, 0xff, 0xff, 0xff, 0, 0, 2, 0]);
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x9e;
+        cdb[1] = 0x10;
+        cdb[13] = 32;
+        let r = run(&mut dev, &cdb);
+        assert_eq!(r.status, 0x00);
+        assert_eq!(r.data.len(), 32);
+        assert_eq!(u64::from_be_bytes(r.data[0..8].try_into().unwrap()), blocks - 1);
+        assert_eq!(u32::from_be_bytes(r.data[8..12].try_into().unwrap()), 512);
+        assert!(r.data[12..].iter().all(|&b| b == 0), "no protection, no provisioning");
+        // Another service action is not supported.
+        cdb[1] = 0x11;
+        assert_eq!(run(&mut dev, &cdb).status, 0x02);
+        assert_eq!(sense_key_asc(&mut dev), (0x05, 0x20 + 4)); // INVALID FIELD IN CDB
+    }
+
+    /// A last LBA of exactly FFFFFFFFh would read as the "too big" marker, so
+    /// 2 TiB asks for READ CAPACITY(16) too. One block less does not.
+    #[test]
+    fn read_capacity_10_marks_exactly_2_tib_and_not_less() {
+        let (mut dev, _) = sparse_disk(1 << 32);
+        assert_eq!(run(&mut dev, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]).data[..4], [0xff; 4]);
+        let (mut dev, _) = sparse_disk((1 << 32) - 1);
+        assert_eq!(run(&mut dev, &[0x25, 0, 0, 0, 0, 0, 0, 0, 0, 0]).data[..4], [0xff, 0xff, 0xff, 0xfe]);
+    }
+
+    /// MODE SENSE's block descriptor holds the block count in three bytes; a
+    /// count that is beyond the field reads as all ones, not as its low 24 bits.
+    #[test]
+    fn mode_sense_saturates_the_block_count() {
+        let (mut dev, _) = sparse_disk(3u64 << 31);
+        let r = run(&mut dev, &[0x1a, 0, 0x3f, 0, 255, 0]);
+        assert_eq!(r.data[4..12], [0, 0xff, 0xff, 0xff, 0, 0, 2, 0]);
+        let r = run(&mut dev, &[0x5a, 0, 0x3f, 0, 0, 0, 0, 0, 255, 0]);
+        assert_eq!(r.data[8..16], [0, 0xff, 0xff, 0xff, 0, 0, 2, 0]);
+    }
+
+    /// READ(16) and WRITE(16) reach blocks above 2 TiB, and refuse the first
+    /// block past the end without overflowing.
+    #[test]
+    fn sixteen_byte_reads_and_writes_reach_past_2_tib() {
+        let blocks = 3u64 << 31;
+        let (mut dev, last_write) = sparse_disk(blocks);
+        let lba = blocks - 2;
+        let mut cdb = [0u8; 16];
+        cdb[0] = 0x88;
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[13] = 2;
+        let r = run(&mut dev, &cdb);
+        assert_eq!((r.status, r.data.len()), (0x00, 1024));
+        cdb[13] = 3;
+        assert_eq!(run(&mut dev, &cdb).status, 0x02, "one block past the end");
+        assert_eq!(sense_key_asc(&mut dev), (0x05, 0x21));
+        cdb[2..10].copy_from_slice(&u64::MAX.to_be_bytes());
+        assert_eq!(run(&mut dev, &cdb).status, 0x02, "an LBA that wraps");
+
+        cdb[0] = 0x8a;
+        cdb[2..10].copy_from_slice(&lba.to_be_bytes());
+        cdb[13] = 1;
+        let r = dev.request(&request(&cdb, Some(vec![0x5a; 512]))).unwrap();
+        assert_eq!(r.status, 0x00);
+        assert_eq!(last_write.load(Ordering::SeqCst), lba * 512);
+        // A transfer the size of the disk is refused, not allocated.
+        cdb[10..14].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert_eq!(run(&mut dev, &[&[0x88u8, 0][..], &cdb[2..]].concat()).status, 0x02);
+    }
+
     /// A sync that fails is a write that failed.
     #[test]
     fn write_10_with_fua_reports_a_failed_sync() {
@@ -1774,9 +2085,10 @@ mod tests {
     /// The raw and overlay backends take FUA without error.
     #[test]
     fn write_10_with_fua_on_the_real_backends() {
-        let base = tmp("fua-base");
+        let dir = TempPath::dir("scsi");
+        let base = dir.join("base");
         std::fs::write(&base, vec![0u8; 8 * 512]).unwrap();
-        let overlay = tmp("fua-overlay");
+        let overlay = dir.join("overlay");
         let identity = ScsiIdentity::new(b"TEST    ", b"DISK            ", b"1.0 ");
         let raw = crate::block_node::RawNode::open(&base).unwrap();
         let backing = crate::block_node::RawNode::open_readonly(&base).unwrap();
@@ -1786,37 +2098,42 @@ mod tests {
             let r = dev.request(&request(&[0x2a, 0x08, 0, 0, 0, 2, 0, 0, 1, 0], Some(vec![0x77; 512]))).unwrap();
             assert_eq!(r.status, 0x00);
         }
-        let _ = std::fs::remove_file(&base);
-        let _ = std::fs::remove_file(&overlay);
-        let _ = std::fs::remove_file(crate::cow_disk::sidecar_path_for(&overlay));
     }
 
-    /// A WRITE to a disk is synced in the background within about 5 s,
-    /// and a disk nobody writes to is never synced.
+    /// A WRITE to a disk is synced in the background within the flush
+    /// interval, and a disk nobody writes to is never synced. (The interval
+    /// is shortened from the real 5 s; the node tests cover the timer.)
     #[test]
     fn a_disk_write_is_synced_in_the_background_and_an_idle_disk_is_not() {
-        let path = tmp("bgsync");
+        let dir = TempPath::dir("scsi");
+        let interval = std::time::Duration::from_millis(100);
+        let path = dir.join("img");
         std::fs::write(&path, vec![0u8; 8 * 512]).unwrap();
-        let node = crate::block_node::RawNode::open(&path).unwrap();
+        let node = crate::block_node::RawNode::open_with_flush_interval(&path, interval).unwrap();
         let bg = node.background().expect("a writable image has one");
         let identity = ScsiIdentity::new(b"TEST    ", b"DISK            ", b"1.0 ");
         let mut dev = ScsiDevice::new(Box::new(node), false, "t".into(), Vec::new(), identity).with_write_cache(true);
 
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        // Several intervals with no write: still no sync.
+        std::thread::sleep(interval * 3);
         assert_eq!(bg.syncs(), 0, "no writes, no sync");
+        let started = std::time::Instant::now();
         let r = dev.request(&request(&[0x2a, 0, 0, 0, 0, 1, 0, 0, 1, 0], Some(vec![0x33; 512]))).unwrap();
         assert_eq!(r.status, 0x00);
-        assert_eq!(bg.syncs(), 0, "a write does not wait for the sync");
+        let syncs_after_write = bg.syncs();
+        // Only meaningful if a stall did not let the timer fire before we looked.
+        if started.elapsed() < interval {
+            assert_eq!(syncs_after_write, 0, "a write does not wait for the sync");
+        }
         let end = std::time::Instant::now() + std::time::Duration::from_secs(20);
         while bg.syncs() == 0 && std::time::Instant::now() < end {
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert_eq!(bg.syncs(), 1, "synced within the interval");
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(interval * 3);
         assert_eq!(bg.syncs(), 1, "idle again");
         // Dropping the disk ends the thread.
         drop(dev);
-        let _ = std::fs::remove_file(&path);
     }
 
     /// NetBSD's cd driver reads the TOC asking for 12 bytes: header and
@@ -1855,8 +2172,7 @@ mod tests {
     #[test]
     fn a_disc_change_loads_a_chd_cd() {
         use libchdman_rs::cd::{create_from_iso, CdCreateOptions};
-        let dir = std::env::temp_dir().join(format!("iris-discswap-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempPath::dir("discswap");
         let iso = dir.join("disc.iso");
         std::fs::write(&iso, vec![0x42u8; 16 * 2048]).unwrap();
         let chd = dir.join("disc.chd");
@@ -1867,12 +2183,37 @@ mod tests {
         cd.changer().unwrap().load(&chd.display().to_string()).unwrap();
         assert!(cd.has_media());
         assert_eq!(cd.size(), 16 * 2048, "the CHD's size, not the file's");
-        // The medium change is reported once, then the disc reads.
+        // A reset is reported before a media change that was already pending.
+        crate::scsi::ScsiTarget::bus_reset(&mut cd);
+        let reset = cd.request(&request(&[0, 0, 0, 0, 0, 0], None)).unwrap();
+        assert_eq!(reset.status, 0x02, "unit attention after the reset");
+        let reset_sense = cd.request(&request(&[0x03, 0, 0, 0, 18, 0], None)).unwrap();
+        assert_eq!(reset_sense.data[12], 0x29, "reset attention comes first");
+
         let tur = cd.request(&request(&[0, 0, 0, 0, 0, 0], None)).unwrap();
-        assert_eq!(tur.status, 0x02, "unit attention after the change");
+        assert_eq!(tur.status, 0x02, "the pending media change follows");
+        let sense = cd.request(&request(&[0x03, 0, 0, 0, 18, 0], None)).unwrap();
+        assert_eq!(sense.data[12], 0x28, "media change keeps its ASC");
         let read = cd.request(&request(&[0x28, 0, 0, 0, 0, 3, 0, 0, 1, 0], None)).unwrap();
         assert_eq!(read.status, 0x00);
         assert_eq!(read.data, vec![0x42u8; 2048]);
-        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn bus_reset_reports_unit_attention_once_and_keeps_block_size() {
+        let mut dev = cdrom();
+        dev.logical_block_size = 512;
+        dev.set_sense(0x05, 0x20, 0x00);
+        crate::scsi::ScsiTarget::bus_reset(&mut dev);
+
+        let old_sense = run(&mut dev, &[0x03, 0, 0, 0, 18, 0]);
+        assert_eq!((old_sense.data[2], old_sense.data[12]), (0, 0), "reset clears previous sense");
+        let response = run(&mut dev, &[0x00, 0, 0, 0, 0, 0]);
+        assert_eq!(response.status, 0x02, "a bus reset arms unit attention");
+        let sense = run(&mut dev, &[0x03, 0, 0, 0, 18, 0]);
+        assert_eq!(sense.data[12], 0x29, "the reset attention has the reset ASC");
+
+        let response = run(&mut dev, &[0x00, 0, 0, 0, 0, 0]);
+        assert_eq!(response.status, 0x00, "the attention is reported once");
+        assert_eq!(dev.block_sizes().1, 512, "bus reset leaves the selected block size alone");
     }
 }

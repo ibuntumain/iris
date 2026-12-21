@@ -2,11 +2,11 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use crate::devlog::LogModule;
-use std::sync::mpsc;
+use crate::traits::MachineEvents;
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, BusDevice, Device, Resettable, Saveable, MachineEvent};
-use crate::snapshot::{get_field, toml_u8, hex_u8};
+use crate::snapshot::{get_field, toml_u8, hex_u8, toml_u16, hex_u16, toml_u32, hex_u32};
 use crate::dev::z85c30::Z85c30;
-use crate::dev::pit8254::{Pit8254, TimerCallback};
+use crate::dev::pit8254::Pit8254;
 use crate::cpu::mips_core::{CAUSE_IP2, CAUSE_IP3, CAUSE_IP4, CAUSE_IP5, CAUSE_IP6};
 use crate::dev::ps2::Ps2Controller;
 use crate::hptimer::TimerManager;
@@ -228,7 +228,8 @@ pub enum IocInterrupt {
     /// fifo/graphics/retrace). All 3 slots on real Indigo2 hardware share the
     /// same 3 physical IOC2 pins/bits (`LIO_FIFO`/`LIO_GIO_1`/`LIO_GIO_2` —
     /// same `L0_STAT`/`L1_STAT` bits `FifoFull`/`Graphics`/`VerticalRetrace`
-    /// already use), so each of these also sets that shared bit. What makes
+    /// already use), so that shared bit is the OR of every source on it (see
+    /// [`IocInterrupt::status_bit`]). What makes
     /// them distinct is the 16-bit `HPC3_EXT_IO_ADDR` register (`ext_io_*` in
     /// `IocState`): each variant additionally clears its own active-low
     /// `EXTIO_*` bit there, which is what `ip22_gio0/1/2_intr`
@@ -267,7 +268,87 @@ impl IocInterrupt {
     pub fn from_line(line: u32) -> Option<Self> {
         Self::ALL.get(line as usize).copied()
     }
+
+    /// The status register and bit this source drives. Several sources can
+    /// share one bit (the Indigo2's three GIO slots, and the direct
+    /// `Graphics`/`FifoFull`/`VerticalRetrace` pins): the bit is then the OR
+    /// of their levels.
+    pub const fn status_bit(self) -> (StatusReg, u8) {
+        use IocInterrupt::*;
+        use StatusReg::*;
+        match self {
+            Graphics | GioSgGraphics | GioS0Graphics | GioS1Graphics => (L0, l0_regs::GRAPHICS),
+            Parallel => (L0, l0_regs::PARALLEL),
+            McDma => (L0, l0_regs::MC_DMA),
+            Ethernet => (L0, l0_regs::ETHERNET),
+            Scsi1 => (L0, l0_regs::SCSI1),
+            Scsi0 => (L0, l0_regs::SCSI0),
+            FifoFull | GioSgFifo | GioS0Fifo | GioS1Fifo => (L0, l0_regs::FIFO_FULL),
+            VerticalRetrace | GioSgRetrace | GioS0Retrace | GioS1Retrace => (L1, l1_regs::VERTICAL_RETRACE),
+            VideoVsync => (L1, l1_regs::VIDEO_VSYNC),
+            AcFail => (L1, l1_regs::AC_FAIL),
+            HpcDma => (L1, l1_regs::HPC_DMA),
+            Gp2 => (L1, l1_regs::GP2),
+            Panel => (L1, l1_regs::PANEL),
+            Gp0 => (L1, l1_regs::GP0),
+            Serial => (Map, map_regs::SERIAL),
+            KbMouse => (Map, map_regs::KBD_MOUSE),
+            GioExp0 => (Map, map_regs::GIO_EXP0),
+            GioExp1 => (Map, map_regs::GIO_EXP1),
+            Mappable0 => (Map, 1 << 0),
+            Mappable1 => (Map, 1 << 1),
+            Mappable2 => (Map, 1 << 2),
+            Mappable3 => (Map, 1 << 3),
+        }
+    }
+
+    /// The active-low `HPC3_EXT_IO` bit that names this source's slot, or 0.
+    /// Slot 1 has none (see `IocState.ext_io`'s doc comment).
+    pub const fn ext_io_bit(self) -> u16 {
+        match self {
+            Self::GioSgFifo => ext_io_regs::SG_IRQ_2,
+            Self::GioSgGraphics => ext_io_regs::SG_IRQ_1,
+            Self::GioSgRetrace => ext_io_regs::SG_RETRACE,
+            Self::GioS0Fifo => ext_io_regs::S0_IRQ_2,
+            Self::GioS0Graphics => ext_io_regs::S0_IRQ_1,
+            Self::GioS0Retrace => ext_io_regs::S0_RETRACE,
+            _ => 0,
+        }
+    }
+
+    const fn mask(self) -> u32 {
+        1 << self as u32
+    }
+
+    /// Every source that drives the same status bit as this one, itself
+    /// included, as a mask of line numbers.
+    const fn sharers(self) -> u32 {
+        SHARERS[self as usize]
+    }
 }
+
+/// The three INT3 status registers sources drive.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusReg { L0, L1, Map }
+
+/// `IocInterrupt::sharers`, by line number.
+const SHARERS: [u32; IocInterrupt::ALL.len()] = {
+    let mut out = [0u32; IocInterrupt::ALL.len()];
+    let mut i = 0;
+    while i < out.len() {
+        let (ri, bi) = IocInterrupt::ALL[i].status_bit();
+        let mut j = 0;
+        while j < out.len() {
+            let (rj, bj) = IocInterrupt::ALL[j].status_bit();
+            if ri as u8 == rj as u8 && bi == bj {
+                out[i] |= 1 << j;
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    out
+};
 
 /// The 3 GIO64 bus slots, indexed as MAME's `gio64_slot_device::slot_type_t`
 /// (`GIO64_SLOT_GFX`/`EXP0`/`EXP1` = 0/1/2 — see `$HOME/gits/mame/src/devices/bus/gio64/gio64.h`).
@@ -319,22 +400,21 @@ pub struct GioSlotWiring {
 /// checked. Confirmed working live: routing the GFX slot's `retrace` field
 /// through `GioSgGraphics` instead of `GioSgRetrace` unblocks the screensaver.
 ///
-/// EXP0 slot: guinness's Exp0 is the Ultra64 (N64 dev board) → `GioExp0`
-/// (see ultra64.rs) — a real MAP-bank interrupt, unrelated to GIO_INT_2.
-/// Fullhouse's Exp0 (second Newport head) uses the `GioS0*` variants.
-///
-/// EXP1 slot: guinness's Exp1 has no physical card by convention on Indy;
-/// `GioExp1` is reserved here for symmetry with fullhouse's second-head path.
-/// Fullhouse's Exp1 has no IRIS device wired yet, but uses `GioS1*` for
-/// consistency (matches `EXTIO_S1_*`, "original IP22 does not set
-/// EXTIO_S1_IRQ_2"/etc. per IP22.c's comments, so real hardware treats it as
-/// permanently absent — IRIS doesn't drive these bits from any callback).
+/// Expansion slots: an Indy slot has a single interrupt pin (`GioExp0` /
+/// `GioExp1`, MAP status bits 6 and 7), so both of a card's sources name it
+/// and the machine joins them with [`IrqLine::wired_or`]. IRIX looks for a
+/// second Newport only in slot 0 (`0x1F4F0000`) and registers its handler on
+/// that slot's pin; the Ultra64 board uses the same slot and pin. On
+/// Indigo2 the second head uses the `GioS0*` variants. Slot 1 has no EXT_IO
+/// bits modelled, so its `GioS1*` variants only drive the shared L0/L1 bit.
+/// Which pins a second head on an Indy should use is still open (see
+/// `clanker/devices/ioc-shared-status-bits-are-wired-or.md`).
 pub const GIO_SLOT_MAP: [[GioSlotWiring; 3]; 2] = [
     // guinness (Indy)
     [
         GioSlotWiring { retrace: IocInterrupt::VerticalRetrace, fifo_full: IocInterrupt::FifoFull },
-        GioSlotWiring { retrace: IocInterrupt::GioExp1, fifo_full: IocInterrupt::FifoFull },
-        GioSlotWiring { retrace: IocInterrupt::GioExp1, fifo_full: IocInterrupt::FifoFull },
+        GioSlotWiring { retrace: IocInterrupt::GioExp0, fifo_full: IocInterrupt::GioExp0 },
+        GioSlotWiring { retrace: IocInterrupt::GioExp1, fifo_full: IocInterrupt::GioExp1 },
     ],
     // fullhouse (Indigo2) — retrace routed through the *graphics* EXT_IO fan-out
     // (GIO_INTERRUPT_1), not the retrace one — see this const's doc comment.
@@ -398,6 +478,11 @@ impl TimerTicks {
 struct IocState {
     sys_id: u8,
     
+    /// Each source's level, bit `n` for the [`IocInterrupt`] on line `n`.
+    /// A status bit that several sources share is the OR of theirs, so one
+    /// source letting go does not drop another's interrupt.
+    levels: u32,
+
     // INT3 Registers
     l0_stat: u8,
     l0_mask: u8,
@@ -470,30 +555,25 @@ impl InterruptController for IocInputs {
     }
 }
 
-struct IocTimerCallback {
+/// One PIT channel's interrupt. The system and fast clocks both count into
+/// `ticks`, the status bar's rate (`Ioc::set_clock_ticks`).
+fn timer_tick(
     state: Arc<Mutex<IocState>>,
     source: IocInterrupt,
-    /// The status bar's clock-tick counter (see `Ioc::set_clock_ticks`).
     ticks: Arc<std::sync::OnceLock<Arc<AtomicU64>>>,
-}
-
-impl TimerCallback for IocTimerCallback {
-    fn callback(&self) {
-        // Only timer 1, the fast clock: timer 0's 100 Hz system clock on top
-        // of it read as 1100 Hz.
-        if self.source == IocInterrupt::Mappable1 {
-            if let Some(t) = self.ticks.get() {
-                t.fetch_add(1, Ordering::Relaxed);
-            }
+) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if let Some(t) = ticks.get() {
+            t.fetch_add(1, Ordering::Relaxed);
         }
-        let mut state = self.state.lock();
-        match self.source {
+        let mut state = state.lock();
+        match source {
             IocInterrupt::Mappable0 => { state.ticks[0].fire(); state.map_stat |= 1 << 0 }
             IocInterrupt::Mappable1 => { state.ticks[1].fire(); state.map_stat |= 1 << 1 }
             _ => {}
         }
         state.update_interrupts();
-    }
+    })
 }
 
 /// Line `n` is the [`IocInterrupt`] numbered `n`, as through [`Ioc::irq_line`].
@@ -513,25 +593,23 @@ pub struct Ioc {
     ps2: Arc<Ps2Controller>,
     guinness: bool,
     /// Sender for async machine events (power-off).
-    event_tx: Arc<std::sync::OnceLock<mpsc::SyncSender<MachineEvent>>>,
-    /// Shared heartbeat — IOC sets/clears HB_LED_RED/GREEN bits directly.
+    event_tx: Arc<std::sync::OnceLock<MachineEvents>>,
+    /// Shared heartbeat — IOC sets/clears `crate::status::hb::LED_RED`/`LED_GREEN` directly.
     heartbeat: Arc<std::sync::OnceLock<Arc<AtomicU64>>>,
     /// Counter bumped on every 8254 timer 0/1 interrupt (see `set_clock_ticks`).
     clock_ticks: Arc<std::sync::OnceLock<Arc<AtomicU64>>>,
-    /// Shared timer manager for PIT channels.
-    timer_manager: Arc<std::sync::OnceLock<Arc<TimerManager>>>,
 }
 
 impl Ioc {
-    pub fn new(guinness: bool) -> Self {
-        Self::new_for_profile(guinness, false)
+    pub fn new(tm: &Arc<TimerManager>, guinness: bool) -> Self {
+        Self::new_for_profile(tm, guinness, false)
     }
 
     /// As `new`, with the machine profile's IP28 flag: an IP28 baseboard
     /// must report a high enough HPC3 board revision. The SCC's channels are
     /// wired to nothing; the machine installs their host ends through
     /// `scc().set_backend_{a,b}` before the first `start()`.
-    pub fn new_for_profile(guinness: bool, ip28: bool) -> Self {
+    pub fn new_for_profile(tm: &Arc<TimerManager>, guinness: bool, ip28: bool) -> Self {
         // HPC3 SYS_ID: [7:5] chip rev, [4:1] board rev, [0] 1 = fullhouse.
         // The PROM looks at bit 0 to tell fullhouse from guinness. IRIX reads
         // the board revision to tell an IP28 baseboard from an IP26 one and
@@ -546,6 +624,7 @@ impl Ioc {
         };
         let state = Arc::new(Mutex::new(IocState {
             sys_id,
+            levels: 0,
             l0_stat: 0,
             l0_mask: 0,
             l1_stat: 0,
@@ -573,52 +652,39 @@ impl Ioc {
         let serial_irq = IrqLine::new(Arc::new(IocInputs(state.clone())), IocInterrupt::Serial.line());
 
         let clock_ticks = Arc::new(std::sync::OnceLock::new());
-        let timer0_cb = Arc::new(IocTimerCallback {
-            state: state.clone(),
-            source: IocInterrupt::Mappable0,
-            ticks: clock_ticks.clone(),
-        });
-
-        let timer1_cb = Arc::new(IocTimerCallback {
-            state: state.clone(),
-            source: IocInterrupt::Mappable1,
-            ticks: clock_ticks.clone(),
-        });
+        let timer0_cb = timer_tick(state.clone(), IocInterrupt::Mappable0, clock_ticks.clone());
+        let timer1_cb = timer_tick(state.clone(), IocInterrupt::Mappable1, clock_ticks.clone());
 
         let ps2_irq = IrqLine::new(Arc::new(IocInputs(state.clone())), IocInterrupt::KbMouse.line());
 
-        let scc = Z85c30::new(Some(serial_irq));
+        let scc = Z85c30::new(Some(serial_irq), tm);
 
         Self {
             state,
             scc,
-            pit: Pit8254::new(1_000_000, Some(timer0_cb), Some(timer1_cb), None),
-            ps2: Arc::new(Ps2Controller::new(Some(ps2_irq))),
+            pit: Pit8254::new(tm, 1_000_000, Some(timer0_cb), Some(timer1_cb), None),
+            ps2: Arc::new(Ps2Controller::new_8042(Some(ps2_irq))),
             guinness,
             event_tx: Arc::new(std::sync::OnceLock::new()),
             heartbeat: Arc::new(std::sync::OnceLock::new()),
             clock_ticks,
-            timer_manager: Arc::new(std::sync::OnceLock::new()),
         }
     }
 
-    pub fn set_timer_manager(&self, tm: Arc<TimerManager>) {
-        let _ = self.timer_manager.set(tm.clone());
-        self.pit.set_timer_manager(tm);
-    }
-
-    pub fn set_event_sender(&self, tx: mpsc::SyncSender<MachineEvent>) {
+    pub fn set_event_sender(&self, tx: MachineEvents) {
         let _ = self.event_tx.set(tx);
     }
 
-    /// Count the kernel's fast clock into the status bar's Hz counter. IRIX
-    /// keeps time with the 8254 (timer 0 is the 100 Hz system clock, timer 1
-    /// the 1000 Hz fast clock, parked when nothing needs it) unless the IOC's
-    /// 8254 is known broken, in which case the fast clock is CP0 Compare,
-    /// which the CPU already counts. Only timer 1 is counted here, so either
-    /// way the counter shows the fast clock, and never both at once.
-    pub fn set_clock_ticks(&self, ticks: Arc<AtomicU64>) {
+    /// Count the kernel's clock into the status bar's tick counter, and
+    /// publish the rate the guest programs into `rate` (millihertz). IRIX
+    /// keeps time with the 8254: timer 2 divides the 1 MHz input to 5 kHz,
+    /// which clocks timer 0, the 100 Hz system clock, and timer 1, the
+    /// 1000 Hz fast clock (stopped with a zero count when nothing needs it).
+    /// Both timers' interrupts are counted, so the rate is their sum: 1100 Hz
+    /// with the fast clock running, 100 Hz without.
+    pub fn set_clock_ticks(&self, ticks: Arc<AtomicU64>, rate: Arc<AtomicU64>) {
         let _ = self.clock_ticks.set(ticks);
+        self.pit.publish_rate(0b011, rate);
     }
 
     pub fn set_heartbeat(&self, heartbeat: Arc<AtomicU64>) {
@@ -659,6 +725,13 @@ impl Ioc {
         self.state.lock().set_source(source, active);
     }
 
+    /// Report CPU board revision `rev` in SYS_ID (bits 4:1). The PROM and
+    /// IRIX accept a second Newport on an Indy only from revision 4 up.
+    pub fn set_board_rev(&self, rev: u8) {
+        let mut s = self.state.lock();
+        s.sys_id = (s.sys_id & !0x1E) | ((rev & 0xF) << 1);
+    }
+
     /// An [`IrqLine`] into one of the IOC's sources, for a device to drive.
     pub fn irq_line(&self, source: IocInterrupt) -> IrqLine {
         IrqLine::new(Arc::new(IocInputs(self.state.clone())), source.line())
@@ -677,14 +750,12 @@ impl Ioc {
     }
 
     pub fn register_locks(&self) {
-        use crate::locks::register_lock_fn;
-        let s = self.state.clone();
-        register_lock_fn("ioc::state", move || s.is_locked());
+        use crate::locks::{register_mutex, register_mutex_fn};
+        register_mutex("ioc::state", &self.state);
         // SCC (Z85c30) channels
         self.scc.register_locks();
         // PS/2
-        let ps2 = self.ps2.clone();
-        register_lock_fn("ps2::state", move || ps2.is_state_locked());
+        register_mutex_fn("ps2::state", &self.ps2, |p| p.is_state_locked());
     }
 }
 
@@ -701,7 +772,6 @@ impl Device for Ioc {
         self.ps2.start();
     }
     fn is_running(&self) -> bool { self.scc.is_running() }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         let mut cmds = vec![("ioc".to_string(), "IOC commands: ioc status | ioc ticks (8254 timer service: fired/acked/merged, fire-to-ack waits; each call starts a new window)".to_string())];
@@ -953,7 +1023,7 @@ impl BusDevice for Ioc {
                 // Indy with Elan/XZ graphics: pulsing bit 0 low clears the
                 // vertical-retrace latch (PROM gr2_init.c, is_indyelan()).
                 if state.gen_cntl_retrace_ack && val & 1 == 0 {
-                    state.l1_stat &= !l1_regs::VERTICAL_RETRACE;
+                    state.release(IocInterrupt::VerticalRetrace);
                 }
                 state.gen_cntl = val;
             }
@@ -984,14 +1054,14 @@ impl BusDevice for Ioc {
                 // bit SET = LED off, bit CLEAR = LED on — update heartbeat unconditionally
                 if let Some(hb) = self.heartbeat.get() {
                     if (val & 0x10) == 0 {
-                        hb.fetch_or(Rex3::HB_LED_RED, Ordering::Relaxed);
+                        hb.fetch_or(crate::status::hb::LED_RED, Ordering::Relaxed);
                     } else {
-                        hb.fetch_and(!Rex3::HB_LED_RED, Ordering::Relaxed);
+                        hb.fetch_and(!crate::status::hb::LED_RED, Ordering::Relaxed);
                     }
                     if (val & 0x20) == 0 {
-                        hb.fetch_or(Rex3::HB_LED_GREEN, Ordering::Relaxed);
+                        hb.fetch_or(crate::status::hb::LED_GREEN, Ordering::Relaxed);
                     } else {
-                        hb.fetch_and(!Rex3::HB_LED_GREEN, Ordering::Relaxed);
+                        hb.fetch_and(!crate::status::hb::LED_GREEN, Ordering::Relaxed);
                     }
                 }
             },
@@ -1028,7 +1098,6 @@ impl BusDevice for Ioc {
     }
 
     fn read32(&self, addr: u64) -> BusRead32 {
-        //println!("IOC: Read32 addr {:08x}", addr);
         let aligned_addr = addr & !3;
         let offset = (aligned_addr - IOC_BASE as u64) as u32;
         // HPC3_EXT_IO_ADDR: IRIX reads this specific register as a 32-bit
@@ -1046,7 +1115,6 @@ impl BusDevice for Ioc {
     }
 
     fn write32(&self, addr: u64, val: u32) -> u32 {
-        //println!("IOC: Write32 addr {:08x} val {:08x}", addr, val);
         let aligned_addr = addr & !3;
         let offset = (aligned_addr - IOC_BASE as u64) as u32;
         if offset == IOC_EXT_IO {
@@ -1103,18 +1171,12 @@ impl Ioc {
             6 => { dlog_dev!(LogModule::Ioc, "INT2: MAP_MASK1 = {:#04x}", val); state.map_mask1 = val; }
             7 => {
                 dlog_dev!(LogModule::Ioc, "INT2: PORT_CONFIG = {:#04x}", val);
-                // CLR_SG_RETRACE_N / CLR_S0_RETRACE_N are active-low strobes: a
-                // 0 bit clears the shared LIO_GIO_2/VERTICAL_RETRACE latch (one
-                // physical retrace line fanned out to both GFX and EXP0 slots
-                // via ip22_gio2_intr's EXTIO dispatch — see IP22.h's PCON_*).
-                if val & (pcon_regs::CLR_SG_RETRACE_N | pcon_regs::CLR_S0_RETRACE_N)
-                    != (pcon_regs::CLR_SG_RETRACE_N | pcon_regs::CLR_S0_RETRACE_N) {
-                    state.l1_stat &= !l1_regs::VERTICAL_RETRACE;
-                    // Also release the per-slot EXTIO retrace bits (active-low),
-                    // which GR2 raises via GioSgRetrace/GioS0Retrace.
-                    if val & pcon_regs::CLR_SG_RETRACE_N == 0 { state.ext_io |= ext_io_regs::SG_RETRACE; }
-                    if val & pcon_regs::CLR_S0_RETRACE_N == 0 { state.ext_io |= ext_io_regs::S0_RETRACE; }
-                }
+                // CLR_SG_RETRACE_N / CLR_S0_RETRACE_N are active-low strobes,
+                // one per slot: a 0 bit clears that slot's retrace latch (its
+                // EXTIO bit). LIO_GIO_2/VERTICAL_RETRACE is the OR of the
+                // slots, so it stays up while the other slot's latch is set.
+                if val & pcon_regs::CLR_SG_RETRACE_N == 0 { state.release(IocInterrupt::GioSgRetrace); }
+                if val & pcon_regs::CLR_S0_RETRACE_N == 0 { state.release(IocInterrupt::GioS0Retrace); }
                 state.port_config = val;
             }
             idx if idx == INT2_TMR_CLR_IDX => {
@@ -1149,72 +1211,30 @@ impl IocState {
             IocInterrupt::VerticalRetrace | IocInterrupt::VideoVsync => {},
             _ => dlog_dev!(LogModule::Ioc, "IOC: Set Interrupt {:?} = {}", source, active),
         }
-        match source {
-            // Local 0
-            IocInterrupt::Graphics => if active { self.l0_stat |= l0_regs::GRAPHICS } else { self.l0_stat &= !l0_regs::GRAPHICS },
-            IocInterrupt::Parallel => if active { self.l0_stat |= l0_regs::PARALLEL } else { self.l0_stat &= !l0_regs::PARALLEL },
-            IocInterrupt::McDma => if active { self.l0_stat |= l0_regs::MC_DMA } else { self.l0_stat &= !l0_regs::MC_DMA },
-            IocInterrupt::Ethernet => if active { self.l0_stat |= l0_regs::ETHERNET } else { self.l0_stat &= !l0_regs::ETHERNET },
-            IocInterrupt::Scsi1 => if active { self.l0_stat |= l0_regs::SCSI1 } else { self.l0_stat &= !l0_regs::SCSI1 },
-            IocInterrupt::Scsi0 => if active { self.l0_stat |= l0_regs::SCSI0 } else { self.l0_stat &= !l0_regs::SCSI0 },
-            IocInterrupt::FifoFull => if active { self.l0_stat |= l0_regs::FIFO_FULL } else { self.l0_stat &= !l0_regs::FIFO_FULL },
-
-            // Local 1
-            IocInterrupt::VerticalRetrace => if active { self.l1_stat |= l1_regs::VERTICAL_RETRACE } else { self.l1_stat &= !l1_regs::VERTICAL_RETRACE },
-            IocInterrupt::VideoVsync => if active { self.l1_stat |= l1_regs::VIDEO_VSYNC } else { self.l1_stat &= !l1_regs::VIDEO_VSYNC },
-            IocInterrupt::AcFail => if active { self.l1_stat |= l1_regs::AC_FAIL } else { self.l1_stat &= !l1_regs::AC_FAIL },
-            IocInterrupt::HpcDma => if active { self.l1_stat |= l1_regs::HPC_DMA } else { self.l1_stat &= !l1_regs::HPC_DMA },
-            IocInterrupt::Gp2   => if active { self.l1_stat |= l1_regs::GP2   } else { self.l1_stat &= !l1_regs::GP2   },
-            IocInterrupt::Panel => if active { self.l1_stat |= l1_regs::PANEL } else { self.l1_stat &= !l1_regs::PANEL },
-            IocInterrupt::Gp0   => if active { self.l1_stat |= l1_regs::GP0   } else { self.l1_stat &= !l1_regs::GP0   },
-
-            // Mappable (LIO_2 on IP24)
-            IocInterrupt::Serial  => if active { self.map_stat |= map_regs::SERIAL    } else { self.map_stat &= !map_regs::SERIAL    },
-            IocInterrupt::KbMouse => if active { self.map_stat |= map_regs::KBD_MOUSE } else { self.map_stat &= !map_regs::KBD_MOUSE },
-            IocInterrupt::GioExp0 => if active { self.map_stat |= map_regs::GIO_EXP0 } else { self.map_stat &= !map_regs::GIO_EXP0 },
-            IocInterrupt::GioExp1 => if active { self.map_stat |= map_regs::GIO_EXP1 } else { self.map_stat &= !map_regs::GIO_EXP1 },
-            IocInterrupt::Mappable0 => if active { self.map_stat |= 1 << 0 } else { self.map_stat &= !(1 << 0) },
-            IocInterrupt::Mappable1 => if active { self.map_stat |= 1 << 1 } else { self.map_stat &= !(1 << 1) },
-            IocInterrupt::Mappable2 => if active { self.map_stat |= 1 << 2 } else { self.map_stat &= !(1 << 2) },
-            IocInterrupt::Mappable3 => if active { self.map_stat |= 1 << 3 } else { self.map_stat &= !(1 << 3) },
-
-            // Fullhouse GIO slot fan-out (see GIO_SLOT_MAP's doc comment):
-            // each sets the one shared L0/L1 bit every slot's signal uses,
-            // and clears (active) / sets (idle) its own active-low EXT_IO
-            // bit so ip22_gio0/1/2_intr can tell which slot fired.
-            IocInterrupt::GioSgFifo => {
-                if active { self.l0_stat |= l0_regs::FIFO_FULL; self.ext_io &= !ext_io_regs::SG_IRQ_2; }
-                else { self.l0_stat &= !l0_regs::FIFO_FULL; self.ext_io |= ext_io_regs::SG_IRQ_2; }
-            }
-            IocInterrupt::GioSgGraphics => {
-                if active { self.l0_stat |= l0_regs::GRAPHICS; self.ext_io &= !ext_io_regs::SG_IRQ_1; }
-                else { self.l0_stat &= !l0_regs::GRAPHICS; self.ext_io |= ext_io_regs::SG_IRQ_1; }
-            }
-            IocInterrupt::GioSgRetrace => {
-                if active { self.l1_stat |= l1_regs::VERTICAL_RETRACE; self.ext_io &= !ext_io_regs::SG_RETRACE; }
-                else { self.l1_stat &= !l1_regs::VERTICAL_RETRACE; self.ext_io |= ext_io_regs::SG_RETRACE; }
-            }
-            IocInterrupt::GioS0Fifo => {
-                if active { self.l0_stat |= l0_regs::FIFO_FULL; self.ext_io &= !ext_io_regs::S0_IRQ_2; }
-                else { self.l0_stat &= !l0_regs::FIFO_FULL; self.ext_io |= ext_io_regs::S0_IRQ_2; }
-            }
-            IocInterrupt::GioS0Graphics => {
-                if active { self.l0_stat |= l0_regs::GRAPHICS; self.ext_io &= !ext_io_regs::S0_IRQ_1; }
-                else { self.l0_stat &= !l0_regs::GRAPHICS; self.ext_io |= ext_io_regs::S0_IRQ_1; }
-            }
-            IocInterrupt::GioS0Retrace => {
-                if active { self.l1_stat |= l1_regs::VERTICAL_RETRACE; self.ext_io &= !ext_io_regs::S0_RETRACE; }
-                else { self.l1_stat &= !l1_regs::VERTICAL_RETRACE; self.ext_io |= ext_io_regs::S0_RETRACE; }
-            }
-            // GioS1* bits have no second EXT_IO register modeled (see
-            // IocState.ext_io's doc comment) — still set the shared L0/L1
-            // bit so callers routing through this slot don't silently drop
-            // the interrupt, but the EXT_IO side is a no-op.
-            IocInterrupt::GioS1Fifo => if active { self.l0_stat |= l0_regs::FIFO_FULL } else { self.l0_stat &= !l0_regs::FIFO_FULL },
-            IocInterrupt::GioS1Graphics => if active { self.l0_stat |= l0_regs::GRAPHICS } else { self.l0_stat &= !l0_regs::GRAPHICS },
-            IocInterrupt::GioS1Retrace => if active { self.l1_stat |= l1_regs::VERTICAL_RETRACE } else { self.l1_stat &= !l1_regs::VERTICAL_RETRACE },
-        }
+        if active { self.levels |= source.mask() } else { self.levels &= !source.mask() }
+        let ext = source.ext_io_bit();
+        if active { self.ext_io &= !ext } else { self.ext_io |= ext }
+        self.drive_status(source);
         self.update_interrupts();
+    }
+
+    /// Set `source`'s status bit to the OR of every source that shares it.
+    fn drive_status(&mut self, source: IocInterrupt) {
+        let (reg, bit) = source.status_bit();
+        let stat = match reg {
+            StatusReg::L0 => &mut self.l0_stat,
+            StatusReg::L1 => &mut self.l1_stat,
+            StatusReg::Map => &mut self.map_stat,
+        };
+        if self.levels & source.sharers() != 0 { *stat |= bit } else { *stat &= !bit }
+    }
+
+    /// The guest cleared a latch that `source` set: drop its level (and its
+    /// EXT_IO bit), leaving the shared status bit to the other sources.
+    fn release(&mut self, source: IocInterrupt) {
+        self.levels &= !source.mask();
+        self.ext_io |= source.ext_io_bit();
+        self.drive_status(source);
     }
 
     fn update_interrupts(&mut self) {
@@ -1296,6 +1316,7 @@ impl IocState {
 impl Resettable for Ioc {
     fn power_on(&self) {
         let mut state = self.state.lock();
+        state.levels = 0;
         state.l0_stat = 0;
         state.l0_mask = 0;
         state.l1_stat = 0;
@@ -1339,6 +1360,8 @@ impl Saveable for Ioc {
         u8f!(gc_select);
         u8f!(gen_cntl); u8f!(panel); u8f!(read_reg);
         u8f!(dma_sel); u8f!(reset_reg); u8f!(write_reg);
+        tbl.insert("levels".into(), hex_u32(state.levels));
+        tbl.insert("ext_io".into(), hex_u16(state.ext_io));
         toml::Value::Table(tbl)
     }
 
@@ -1353,6 +1376,11 @@ impl Saveable for Ioc {
         ldu8!(gc_select);
         ldu8!(gen_cntl); ldu8!(panel); ldu8!(read_reg);
         ldu8!(dma_sel); ldu8!(reset_reg); ldu8!(write_reg);
+        // Older snapshots have neither. Without levels, every source starts
+        // low and the status bits keep what was saved: the first source on a
+        // bit to change sets it from the levels, as before this was kept.
+        state.levels = get_field(v, "levels").and_then(toml_u32).unwrap_or(0);
+        if let Some(x) = get_field(v, "ext_io").and_then(toml_u16) { state.ext_io = x; }
         state.update_interrupts();
         Ok(())
     }
@@ -1372,7 +1400,7 @@ mod tests {
         }
         assert_eq!(IocInterrupt::from_line(IocInterrupt::ALL.len() as u32), None);
 
-        let ioc = Ioc::new(false);
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
         let serial = ioc.irq_line(IocInterrupt::Serial);
         serial.set(true);
         assert_ne!(ioc.state.lock().map_stat & map_regs::SERIAL, 0);
@@ -1384,21 +1412,21 @@ mod tests {
         assert_eq!(ioc.state.lock().l0_stat & l0_regs::SCSI0, 0);
     }
 
-    /// Timer 1 feeds the status bar's Hz, timer 0 does not; a tick landing on
-    /// a pending one is merged; TMR_CLR on a set bit is an acknowledgement and
+    /// Both timers feed the status bar's tick counter; a tick landing on a
+    /// pending one is merged; TMR_CLR on a set bit is an acknowledgement and
     /// on a clear bit is not.
     #[test]
-    fn timer_ticks_count_fast_clock_and_acknowledgements() {
-        let ioc = Ioc::new(false);
+    fn timer_ticks_count_both_clocks_and_acknowledgements() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
         let hz = Arc::new(AtomicU64::new(0));
-        ioc.set_clock_ticks(hz.clone());
-        let cb = |source| IocTimerCallback { state: ioc.state.clone(), source, ticks: ioc.clock_ticks.clone() };
+        ioc.set_clock_ticks(hz.clone(), Arc::new(AtomicU64::new(0)));
+        let cb = |source| timer_tick(ioc.state.clone(), source, ioc.clock_ticks.clone());
         let (t0, t1) = (cb(IocInterrupt::Mappable0), cb(IocInterrupt::Mappable1));
 
-        t0.callback();
-        t1.callback();
-        t1.callback(); // lands on the pending one
-        assert_eq!(hz.load(Ordering::Relaxed), 2, "only timer 1 counts toward Hz");
+        t0();
+        t1();
+        t1(); // lands on the pending one
+        assert_eq!(hz.load(Ordering::Relaxed), 3, "both timers count");
 
         let mut s = ioc.state.lock();
         s.clear_timers(0x2);
@@ -1411,6 +1439,28 @@ mod tests {
         assert_eq!(s.map_stat & 0x3, 0);
     }
 
+    /// The rate the status bar measures the ticks against follows the 8254
+    /// as IRIX programs it through the IOC: 100 Hz system clock, plus the
+    /// 1 kHz fast clock while it runs.
+    #[test]
+    fn clock_rate_follows_the_8254() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+        let rate = Arc::new(AtomicU64::new(0));
+        ioc.set_clock_ticks(Arc::new(AtomicU64::new(0)), rate.clone());
+        let program = |ch: u8, count: u16| {
+            ioc.pit().write(3, (ch << 6) | (3 << 4) | (2 << 1));
+            ioc.pit().write(ch as u32, count as u8);
+            ioc.pit().write(ch as u32, (count >> 8) as u8);
+        };
+        program(0, 50);
+        program(2, 200);
+        assert_eq!(rate.load(Ordering::Relaxed), 100_000);
+        program(1, 5);
+        assert_eq!(rate.load(Ordering::Relaxed), 1_100_000);
+        program(1, 0);
+        assert_eq!(rate.load(Ordering::Relaxed), 100_000);
+    }
+
     /// `ioc ticks` reports the window and starts a new one.
     #[test]
     fn ioc_ticks_reports_and_resets_the_window() {
@@ -1420,7 +1470,7 @@ mod tests {
             fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().extend_from_slice(b); Ok(b.len()) }
             fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
         }
-        let ioc = Ioc::new(false);
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
         {
             let mut s = ioc.state.lock();
             s.ticks[1].fire();
@@ -1447,13 +1497,138 @@ mod tests {
             (CAUSE_IP2 | CAUSE_IP3 | CAUSE_IP4 | CAUSE_IP5 | CAUSE_IP6) as u64,
             "the IOC drives IP2..IP6; IP7 and bit 63 belong to the CPU");
 
-        let ioc = Ioc::new(false);
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
         let word = AtomicU64::new(u64::MAX); // every line pending, including the CPU's
         ioc.set_interrupts(&word);
         ioc.power_on();
 
         assert_eq!(word.load(Ordering::SeqCst), !IOC_OWNED_LINES,
             "a reset clears the IOC's own lines and nothing else");
+    }
+
+    fn l0(ioc: &Ioc) -> u8 { ioc.state.lock().l0_stat }
+    fn l1(ioc: &Ioc) -> u8 { ioc.state.lock().l1_stat }
+
+    /// Two sources on one status bit: the bit stays set until both let go.
+    #[test]
+    fn shared_status_bit_is_the_or_of_its_sources() {
+        use IocInterrupt::*;
+        let cases: &[(IocInterrupt, IocInterrupt, fn(&Ioc) -> u8, u8)] = &[
+            (GioSgFifo, GioS0Fifo, l0, l0_regs::FIFO_FULL),
+            (GioSgGraphics, GioS1Graphics, l0, l0_regs::GRAPHICS),
+            (GioS0Retrace, GioS1Retrace, l1, l1_regs::VERTICAL_RETRACE),
+            (FifoFull, GioS1Fifo, l0, l0_regs::FIFO_FULL),
+            (Graphics, GioS0Graphics, l0, l0_regs::GRAPHICS),
+            (VerticalRetrace, GioSgRetrace, l1, l1_regs::VERTICAL_RETRACE),
+        ];
+        for &(a, b, stat, bit) in cases {
+            for (first, second) in [(a, b), (b, a)] {
+                let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+                ioc.set_interrupt(first, true);
+                ioc.set_interrupt(second, true);
+                ioc.set_interrupt(first, false);
+                assert_ne!(stat(&ioc) & bit, 0, "{first:?} let go, {second:?} still asserts");
+                // A source already low deasserting again changes nothing.
+                ioc.set_interrupt(first, false);
+                assert_ne!(stat(&ioc) & bit, 0, "{first:?} low twice, {second:?} still asserts");
+                ioc.set_interrupt(second, false);
+                assert_eq!(stat(&ioc) & bit, 0, "{first:?} and {second:?} both low");
+            }
+        }
+    }
+
+    /// The EXT_IO bits keep naming each Indigo2 slot while the shared bit is
+    /// the OR of them.
+    #[test]
+    fn ext_io_names_each_slot_under_a_shared_bit() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+        let ext = |ioc: &Ioc| ioc.state.lock().ext_io;
+        ioc.set_interrupt(IocInterrupt::GioSgGraphics, true);
+        ioc.set_interrupt(IocInterrupt::GioS0Graphics, true);
+        assert_eq!(ext(&ioc) & (ext_io_regs::SG_IRQ_1 | ext_io_regs::S0_IRQ_1), 0);
+        ioc.set_interrupt(IocInterrupt::GioSgGraphics, false);
+        assert_eq!(ext(&ioc) & ext_io_regs::SG_IRQ_1, ext_io_regs::SG_IRQ_1, "SG idle");
+        assert_eq!(ext(&ioc) & ext_io_regs::S0_IRQ_1, 0, "S0 still pending");
+        assert_ne!(l0(&ioc) & l0_regs::GRAPHICS, 0);
+        // Slot 1 has no EXT_IO bit; it leaves the word alone.
+        ioc.set_interrupt(IocInterrupt::GioS1Graphics, true);
+        assert_eq!(ext(&ioc) & ext_io_regs::SG_IRQ_1, ext_io_regs::SG_IRQ_1);
+    }
+
+    /// The CPU line follows the OR too: IP2 stays up while one slot asserts.
+    #[test]
+    fn cpu_line_stays_up_while_one_slot_asserts() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+        let word = Box::leak(Box::new(AtomicU64::new(0)));
+        ioc.set_interrupts(word);
+        ioc.state.lock().l0_mask = l0_regs::FIFO_FULL;
+        ioc.set_interrupt(IocInterrupt::GioSgFifo, true);
+        ioc.set_interrupt(IocInterrupt::GioS0Fifo, true);
+        ioc.set_interrupt(IocInterrupt::GioSgFifo, false);
+        assert_ne!(word.load(Ordering::SeqCst) & CAUSE_IP2 as u64, 0);
+        ioc.set_interrupt(IocInterrupt::GioS0Fifo, false);
+        assert_eq!(word.load(Ordering::SeqCst) & CAUSE_IP2 as u64, 0);
+    }
+
+    /// PORT_CONFIG clears one slot's retrace latch; LIO_GIO_2 stays up while
+    /// the other slot's is set, and drops once both are cleared.
+    #[test]
+    fn port_config_clears_one_slot_retrace_at_a_time() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), false);
+        let all = pcon_regs::CLR_SG_RETRACE_N | pcon_regs::CLR_S0_RETRACE_N;
+        ioc.set_interrupt(IocInterrupt::GioSgRetrace, true);
+        ioc.set_interrupt(IocInterrupt::GioS0Retrace, true);
+        ioc.int2_write8(7 << 2, all & !pcon_regs::CLR_SG_RETRACE_N);
+        assert_ne!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0, "S0 latch still set");
+        assert_eq!(ioc.state.lock().ext_io & ext_io_regs::SG_RETRACE, ext_io_regs::SG_RETRACE);
+        ioc.int2_write8(7 << 2, all & !pcon_regs::CLR_S0_RETRACE_N);
+        assert_eq!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0);
+        // Both strobes at once, as IRIX acks them.
+        ioc.set_interrupt(IocInterrupt::GioSgRetrace, true);
+        ioc.set_interrupt(IocInterrupt::GioS0Retrace, true);
+        ioc.int2_write8(7 << 2, 0);
+        assert_eq!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0);
+        assert_eq!(ioc.state.lock().ext_io, ext_io_regs::IDLE);
+    }
+
+    /// The Indy GR2 retrace latch: the board raises it, GEN_CNTL bit 0 low
+    /// clears it, and the next rising edge sets it again.
+    #[test]
+    fn gen_cntl_clears_indy_retrace_latch() {
+        let ioc = Ioc::new(&Arc::new(TimerManager::new()), true);
+        ioc.set_gen_cntl_retrace_ack(true);
+        let gen = (IOC_BASE + IOC_GEN_CNTL) as u64;
+        ioc.set_interrupt(IocInterrupt::VerticalRetrace, true);
+        assert_ne!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0);
+        ioc.write8(gen, 0);
+        assert_eq!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0);
+        ioc.set_interrupt(IocInterrupt::VerticalRetrace, true);
+        assert_ne!(l1(&ioc) & l1_regs::VERTICAL_RETRACE, 0);
+    }
+
+    /// Levels survive a snapshot; a snapshot from before they were saved
+    /// loads with every source low and the status bits as saved.
+    #[test]
+    fn levels_round_trip_and_old_snapshots_load() {
+        let src = Ioc::new(&Arc::new(TimerManager::new()), false);
+        src.set_interrupt(IocInterrupt::GioSgFifo, true);
+        src.set_interrupt(IocInterrupt::GioS0Fifo, true);
+        let v = src.save_state();
+        let dst = Ioc::new(&Arc::new(TimerManager::new()), false);
+        dst.load_state(&v).unwrap();
+        dst.set_interrupt(IocInterrupt::GioSgFifo, false);
+        assert_ne!(l0(&dst) & l0_regs::FIFO_FULL, 0, "S0 level came through the snapshot");
+        assert_eq!(dst.state.lock().ext_io & ext_io_regs::S0_IRQ_2, 0);
+
+        let mut old = v.as_table().unwrap().clone();
+        old.remove("levels");
+        old.remove("ext_io");
+        let dst = Ioc::new(&Arc::new(TimerManager::new()), false);
+        dst.load_state(&toml::Value::Table(old)).unwrap();
+        assert_eq!(dst.state.lock().levels, 0);
+        assert_ne!(l0(&dst) & l0_regs::FIFO_FULL, 0, "saved status kept");
+        dst.set_interrupt(IocInterrupt::GioS0Fifo, false);
+        assert_eq!(l0(&dst) & l0_regs::FIFO_FULL, 0, "first change recomputes the bit");
     }
 
     /// Phase 1.7 round-trip: a fresh IOC loaded from a captured save_state must
@@ -1463,7 +1638,7 @@ mod tests {
     fn save_load_round_trip() {
         // new_ci uses null serial backends — avoids TCP port binding under
         // concurrent test runs.
-        let src = Ioc::new(true);
+        let src = Ioc::new(&Arc::new(TimerManager::new()), true);
         {
             let mut s = src.state.lock();
             s.l0_stat   = 0x12; s.l0_mask  = 0x34;
@@ -1473,6 +1648,7 @@ mod tests {
             s.gc_select = 0x0f; s.gen_cntl = 0xa5; s.panel = 0x5a;
             s.read_reg  = 0xff; s.dma_sel  = 0x33;
             s.reset_reg = 0x77; s.write_reg = 0xee;
+            s.levels    = 0x0040_0005; s.ext_io = 0xfbff;
             // load_state re-runs update_interrupts, so the saved snapshot must
             // already reflect the cascade-derived bits (MAP_INT0/MAP_INT1) for
             // v1 to round-trip cleanly. In a real save these are always
@@ -1482,7 +1658,7 @@ mod tests {
         }
         let v1 = src.save_state();
 
-        let dst = Ioc::new(true);
+        let dst = Ioc::new(&Arc::new(TimerManager::new()), true);
         dst.load_state(&v1).expect("load_state");
         let v2 = dst.save_state();
 

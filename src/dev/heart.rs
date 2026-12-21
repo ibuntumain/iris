@@ -23,8 +23,10 @@ use std::sync::Arc;
 
 use parking_lot::Mutex;
 
+use crate::clock::Clock;
 use crate::cpu::smp::{current_cpu, ParkSlot, HOLD_HEART, MAX_CPUS};
 use crate::dev::w1;
+use crate::devlog::LogModule;
 use crate::snapshot::{field, field_bool, field_u32, field_u32s, field_u64, field_u64s, StateTable};
 use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, Saveable, BUS_ERR, BUS_OK};
 
@@ -37,6 +39,10 @@ pub const WIDGET_REG_SIZE: u64 = 0x1000;
 pub const BANKS: usize = 4;
 
 const COUNT_MASK: u64 = (1 << 52) - 1;
+/// The counter's PIU offset.
+const COUNTER: u32 = 0x20000;
+/// The `heart` log shows one counter read in this many.
+const COUNTER_SAMPLE: u64 = 256;
 /// The counter ticks at 12.5 MHz.
 const COUNT_NS: u64 = 80;
 
@@ -83,13 +89,13 @@ struct Regs {
     ecc_cause: u64,
     ecc_address: u64,
     ecc_data: u64,
-    /// The counter is `saved_count` plus the ticks since `epoch_ns`, or
-    /// just `saved_count` while the machine is stopped.
+    /// The counter is `saved_count` plus the ticks since `epoch_ns` on the
+    /// machine clock, which holds still while the machine is stopped.
     saved_count: u64,
     epoch_ns: u64,
-    /// When the machine was stopped, if it is: the counter holds still, as
-    /// the CPU's Count does, so a stop costs the guest no time.
-    paused_at: Option<u64>,
+    /// The largest count handed out: CPU threads on different sockets read the machine clock (host
+    /// TSC) a few hundred ns apart, but one counter never goes back.
+    last_count: std::cell::Cell<u64>,
     widget_control: u32,
     widget_request_timeout: u32,
     widget_error_mask: u32,
@@ -119,7 +125,7 @@ impl Regs {
             ecc_data: 0,
             saved_count: 0,
             epoch_ns: now,
-            paused_at: None,
+            last_count: std::cell::Cell::new(0),
             widget_control: 0,
             widget_request_timeout: 0,
             widget_error_mask: 0,
@@ -132,8 +138,9 @@ impl Regs {
     }
 
     fn counter(&self, now: u64) -> u64 {
-        let now = self.paused_at.unwrap_or(now);
-        (self.saved_count + now.saturating_sub(self.epoch_ns) / COUNT_NS) & COUNT_MASK
+        let count = (self.saved_count + now.saturating_sub(self.epoch_ns) / COUNT_NS).max(self.last_count.get());
+        self.last_count.set(count);
+        count & COUNT_MASK
     }
 
     /// What processor `cpu`'s IP2..IP6 should be: its mask over the pending
@@ -171,7 +178,7 @@ pub struct HeartConfig {
     /// The whole identification word, when the machine pins it; 0 builds it
     /// from the revision.
     pub widget_id_64: u64,
-    /// Processors fitted, from 0 up: the status register's active bits, and
+    /// Processors populated, from 0 up: the status register's active bits, and
     /// the outputs driven.
     pub cpus: u8,
 }
@@ -181,15 +188,6 @@ impl HeartConfig {
     pub fn octane(banks: [u64; BANKS]) -> Self {
         Self { banks, widget_revision: 4, widget_id_64: 0x4c00_106d, cpus: 1 }
     }
-}
-
-/// Nanoseconds from some fixed point, for the counter and the MicroLAN slot
-/// timing. The machine uses the host clock; tests step their own.
-pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
-
-pub fn host_clock() -> Clock {
-    let start = std::time::Instant::now();
-    Arc::new(move || start.elapsed().as_nanos() as u64)
 }
 
 pub struct Heart {
@@ -214,11 +212,13 @@ pub struct Heart {
     unsupported_full: AtomicBool,
     /// Packets that reached HEART's interrupt register, for the monitor.
     pub packets: AtomicU64,
+    /// Counter reads while the `heart` log is on, for its sampling.
+    counter_reads: AtomicU64,
 }
 
 impl Heart {
     pub fn new(cfg: HeartConfig, clock: Clock) -> Self {
-        let now = clock();
+        let now = clock.now();
         Self {
             regs: Mutex::new(Regs::new(now)),
             cfg,
@@ -231,6 +231,7 @@ impl Heart {
             unsupported: Mutex::new(Vec::new()),
             unsupported_full: AtomicBool::new(false),
             packets: AtomicU64::new(0),
+            counter_reads: AtomicU64::new(0),
         }
     }
 
@@ -285,7 +286,7 @@ impl Heart {
         }
     }
 
-    /// The status register: which processors are fitted, and HEART's widget id.
+    /// The status register: which processors are populated, and HEART's widget id.
     fn status(&self) -> u64 {
         let active = (1u64 << self.cfg.cpus) - 1;
         (active << 4) | 8
@@ -323,9 +324,7 @@ impl Heart {
         }
         let mut u = self.unsupported.lock();
         if !u.iter().any(|&(o, s, w)| o == off && s as usize == size && w == write) {
-            if trace() {
-                eprintln!("ip30: HEART: unsupported {size}-byte {} at {off:#x}", if write { "write" } else { "read" });
-            }
+            crate::dlog!(LogModule::Heart, "heart: unsupported {size}-byte {} at {off:#x}", if write { "write" } else { "read" });
             u.push((off, size as u8, write));
             if u.len() == 64 {
                 self.unsupported_full.store(true, Ordering::Relaxed);
@@ -392,11 +391,11 @@ impl Heart {
         r.onewire_control = command & !(ONEWIRE_DONE | ONEWIRE_LEVEL);
         r.onewire_level = w1::slot::slot(&mut self.mlan.lock(), pulse, sample);
         r.onewire_busy = true;
-        r.onewire_deadline_ns = (self.clock)() + (pulse + sample) as u64 * 1000;
+        r.onewire_deadline_ns = self.clock.now() + (pulse + sample) as u64 * 1000;
     }
 
     fn onewire_refresh(&self, r: &mut Regs) {
-        if r.onewire_busy && (self.clock)() >= r.onewire_deadline_ns {
+        if r.onewire_busy && self.clock.now() >= r.onewire_deadline_ns {
             r.onewire_busy = false;
             r.onewire_control |= ONEWIRE_DONE;
             if r.onewire_level {
@@ -444,7 +443,7 @@ impl Heart {
                 // The reader's own mask: a CPU services what it enabled.
                 0x10038 => Some(r.pending & r.mask[current_cpu()]),
                 0x10040 => Some(r.ecc_cause),
-                0x20000 => Some(r.counter((self.clock)())),
+                COUNTER => Some(r.counter(self.clock.now())),
                 0x30000 => Some(r.compare as u64),
                 // Who is asking.
                 0x50000 => Some(current_cpu() as u64),
@@ -492,9 +491,7 @@ impl Heart {
                     // ECC generation and forced writes plant errors in
                     // memory, which this model does not do.
                     if val & (MODE_ECC_GENERATE | MODE_ECC_DOUBLE | MODE_ECC_FORCE_WRITE) != 0 {
-                        if trace() {
-                            eprintln!("ip30: HEART: mode {val:#x} asks for ECC error injection");
-                        }
+                        crate::dlog!(LogModule::Heart, "heart: mode {val:#x} asks for ECC error injection");
                         drop(r);
                         self.note(off, size, true);
                         r = self.regs.lock();
@@ -607,6 +604,7 @@ impl Heart {
     }
 
     fn set_vector(&self, vector: u8, set: bool) {
+        crate::dlog!(LogModule::Heart, "heart: vector {vector} {}", if set { "raised" } else { "lowered" });
         self.packets.fetch_add(1, Ordering::Relaxed);
         let mut r = self.regs.lock();
         if set {
@@ -617,31 +615,9 @@ impl Heart {
         self.update_irq(&mut r);
     }
 
-    /// The machine stopped: hold the counter (and any MicroLAN slot in
-    /// progress) still until [`Heart::resume`].
-    pub fn pause(&self) {
-        let now = (self.clock)();
-        let mut r = self.regs.lock();
-        if r.paused_at.is_none() {
-            r.paused_at = Some(now);
-        }
-    }
-
-    /// The machine runs again: the counter continues from where it held,
-    /// and a MicroLAN slot's deadline moves out by the time stopped.
-    pub fn resume(&self) {
-        let now = (self.clock)();
-        let mut r = self.regs.lock();
-        if let Some(at) = r.paused_at.take() {
-            let stopped = now.saturating_sub(at);
-            r.epoch_ns += stopped;
-            r.onewire_deadline_ns += stopped;
-        }
-    }
-
     /// The counter, for the monitor.
     pub fn counter(&self) -> u64 {
-        self.regs.lock().counter((self.clock)())
+        self.regs.lock().counter(self.clock.now())
     }
 
     /// The register block `addr` (a full physical address) falls in: the
@@ -658,18 +634,26 @@ impl Heart {
     }
 
     fn bus_read(&self, addr: u64, size: usize) -> Option<u64> {
-        match Self::block(addr)? {
-            (true, off) => self.piu_read(off, size),
-            (false, off) => self.widget_read(off, size),
+        let (piu, off) = Self::block(addr)?;
+        let v = if piu { self.piu_read(off, size) } else { self.widget_read(off, size) };
+        if crate::devlog::devlog_is_active(LogModule::Heart) {
+            if !(piu && off & !7 == COUNTER) {
+                crate::devlog::devlog().write(LogModule::Heart, format_args!("heart: read {} {off:#x} /{size} -> {}",
+                    if piu { "piu" } else { "widget" }, v.map_or("bus error".to_string(), |v| format!("{v:#x}"))));
+            } else if self.counter_reads.fetch_add(1, Ordering::Relaxed) % COUNTER_SAMPLE == 0 {
+                // The counter is read too often to log every read; one in
+                // COUNTER_SAMPLE, with the host's clock, shows its rate.
+                crate::devlog::devlog().write(LogModule::Heart, format_args!("heart: counter read -> {:#x} at host {} ns (1 in {COUNTER_SAMPLE})",
+                    v.unwrap_or(0), self.clock.now()));
+            }
         }
+        v
     }
 
     fn bus_write(&self, addr: u64, size: usize, val: u64) -> u32 {
-        let ok = match Self::block(addr) {
-            Some((true, off)) => self.piu_write(off, size, val),
-            Some((false, off)) => self.widget_write(off, size, val),
-            None => false,
-        };
+        let Some((piu, off)) = Self::block(addr) else { return BUS_ERR };
+        crate::dlog!(LogModule::Heart, "heart: write {} {off:#x} /{size} {val:#x}", if piu { "piu" } else { "widget" });
+        let ok = if piu { self.piu_write(off, size, val) } else { self.widget_write(off, size, val) };
         if ok {
             BUS_OK
         } else {
@@ -730,14 +714,12 @@ impl BusDevice for Heart {
 /// it is reachable until the PROM (or the machine) sets them again.
 impl crate::traits::Resettable for Heart {
     fn power_on(&self) {
-        let now = (self.clock)();
+        let now = self.clock.now();
         let mut r = self.regs.lock();
-        // A reset with the machine stopped leaves the counter held at zero.
-        let paused_at = r.paused_at.map(|_| now);
+        let at = now;
         let out = r.out;
         let old_mode = r.mode;
         *r = Regs::new(now);
-        r.paused_at = paused_at;
         r.out = out;
         // Every processor is served again.
         self.apply_disables(old_mode, 0);
@@ -748,26 +730,14 @@ impl crate::traits::Resettable for Heart {
     }
 }
 
-fn trace() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("IRIS_IP30_TRACE").is_some())
-}
-
-/// HEART has no thread. Stopping it holds its counter, as a stopped
-/// machine's CPU Count holds; starting it lets the counter run on.
+/// HEART has no thread. Its counter holds while the machine is stopped
+/// because the machine clock does.
 impl crate::traits::Device for Heart {
     fn step(&self, _cycles: u64) {}
-    fn stop(&self) {
-        self.pause();
-    }
-    fn start(&self) {
-        self.resume();
-    }
+    fn stop(&self) {}
+    fn start(&self) {}
     fn is_running(&self) -> bool {
-        self.regs.lock().paused_at.is_none()
-    }
-    fn get_clock(&self) -> u64 {
-        0
+        true
     }
 
     fn register_commands(&self) -> Vec<(String, String)> {
@@ -787,7 +757,7 @@ impl crate::traits::Device for Heart {
                     r.pending,
                     r.mask[0],
                     r.out[0],
-                    r.counter((self.clock)()),
+                    r.counter(self.clock.now()),
                     self.packets.load(Ordering::Relaxed)
                 );
                 let park = self.cpu_park.lock();
@@ -807,7 +777,7 @@ impl crate::traits::Device for Heart {
                 }
                 drop(park);
                 for (i, d) in r.descriptor[..BANKS].iter().enumerate() {
-                    s.push_str(&format!("bank {i}: descriptor {d:#010x}, {} MiB fitted\n", self.cfg.banks[i] >> 20));
+                    s.push_str(&format!("bank {i}: descriptor {d:#010x}, {} MiB installed\n", self.cfg.banks[i] >> 20));
                 }
                 s
             }
@@ -823,19 +793,18 @@ impl crate::traits::Device for Heart {
 }
 
 // HEART's state for a snapshot: its registers, the counter and the
-// MicroLAN. The counter runs on the host clock: it is saved as its value
+// MicroLAN. The counter runs on the machine clock: it is saved as its value
 // and how far into its tick it was, and resumes from there at the load, as
 // the CPU's Count does, so the guest sees no jump. A MicroLAN slot in
-// progress keeps the time it had left. After a load HEART drives every
+// progress keeps its deadline in machine time, which a restore puts back first. After a load HEART drives every
 // processor's pins from the loaded registers, holds or releases the
 // processors its mode disables, and has memory placed from the loaded
 // descriptors.
 impl Saveable for Heart {
     fn save_state(&self) -> toml::Value {
-        let now = (self.clock)();
+        let now = self.clock.now();
         let r = self.regs.lock();
-        let at = r.paused_at.unwrap_or(now);
-        let elapsed = at.saturating_sub(r.epoch_ns);
+        let elapsed = now.saturating_sub(r.epoch_ns);
         StateTable::new()
             .u64s("words", &[
                 r.mode, r.sdram_mode, r.mem_refresh, r.mem_req_arb, r.clock_divider, r.pending,
@@ -845,10 +814,10 @@ impl Saveable for Heart {
             .u32("compare", r.compare)
             .u32s("descriptor", &r.descriptor)
             .u64s("mask", &r.mask)
-            .u64("count", r.counter(at))
+            .u64("count", r.counter(now))
             .u64("phase", elapsed % COUNT_NS)
             .u32s("widget", &[r.widget_control, r.widget_request_timeout, r.widget_error_mask])
-            .u64("onewire_left", if r.onewire_busy { r.onewire_deadline_ns.saturating_sub(at) } else { 0 })
+            .u64("onewire_at", r.onewire_deadline_ns)
             .bool("onewire_level", r.onewire_level)
             .bool("onewire_busy", r.onewire_busy)
             .value("microlan", self.mlan.lock().save_state())
@@ -862,11 +831,9 @@ impl Saveable for Heart {
         let [widget_control, widget_request_timeout, widget_error_mask] = field_u32s::<3>(v, "widget")?;
         let phase = field_u64(v, "phase")?;
         self.mlan.lock().load_state(field(v, "microlan")?).map_err(|e| format!("MicroLAN: {e}"))?;
-        let now = (self.clock)();
+        let now = self.clock.now();
         let mut r = self.regs.lock();
-        let at = r.paused_at.unwrap_or(now);
         let old_mode = r.mode;
-        let paused_at = r.paused_at;
         let out = r.out;
         *r = Regs {
             mode, sdram_mode, mem_refresh, mem_req_arb, clock_divider, pending, ecc_cause,
@@ -876,11 +843,11 @@ impl Saveable for Heart {
             descriptor: field_u32s(v, "descriptor")?,
             mask: field_u64s(v, "mask")?,
             saved_count: field_u64(v, "count")?,
+            last_count: std::cell::Cell::new(0),
             // A clock still inside its first tick cannot carry the phase.
-            epoch_ns: at.checked_sub(phase).unwrap_or(at),
-            paused_at,
+            epoch_ns: now.checked_sub(phase).unwrap_or(now),
             widget_control, widget_request_timeout, widget_error_mask,
-            onewire_deadline_ns: at.saturating_add(field_u64(v, "onewire_left")?),
+            onewire_deadline_ns: field_u64(v, "onewire_at")?,
             onewire_level: field_bool(v, "onewire_level")?,
             onewire_busy: field_bool(v, "onewire_busy")?,
             out,
@@ -907,21 +874,19 @@ mod tests {
 
     struct Fixture {
         heart: Heart,
-        now: Arc<AtomicU64>,
+        clock: crate::clock::Clock,
     }
 
     impl Fixture {
         fn step_us(&self, us: u64) {
-            self.now.fetch_add(us * 1000, Ordering::SeqCst);
+            self.clock.step(us * 1000);
         }
     }
 
     fn heart() -> Fixture {
-        let now = Arc::new(AtomicU64::new(0));
-        let n = now.clone();
-        let clock: Clock = Arc::new(move || n.load(Ordering::SeqCst));
-        let heart = Heart::new(HeartConfig::octane([128 << 20, 0, 0, 0]), clock);
-        Fixture { heart, now }
+        let clock = crate::clock::Clock::stepped();
+        let heart = Heart::new(HeartConfig::octane([128 << 20, 0, 0, 0]), clock.clone());
+        Fixture { heart, clock }
     }
 
     fn wq(h: &Heart, off: u32, v: u64) {
@@ -943,9 +908,9 @@ mod tests {
     fn two_cpu_heart() -> TwoCpus {
         let mut cfg = HeartConfig::octane([128 << 20, 0, 0, 0]);
         cfg.cpus = 2;
-        let h = Heart::new(cfg, Arc::new(|| 0));
+        let h = Heart::new(cfg, Clock::stepped());
         let words = Box::new([AtomicU64::new(0), AtomicU64::new(0)]);
-        let slots = [Arc::new(ParkSlot::new(&words[0])), Arc::new(ParkSlot::new(&words[1]))];
+        let slots = [Arc::new(ParkSlot::new(0, &words[0])), Arc::new(ParkSlot::new(1, &words[1]))];
         for cpu in 0..2 {
             h.set_cpu_interrupts(cpu, &words[cpu]);
             h.set_cpu_park(cpu, slots[cpu].clone());
@@ -1221,7 +1186,7 @@ mod tests {
         let f = heart();
         let h = &f.heart;
         assert_eq!(rq(h, 0x80), 0x18);
-        f.now.fetch_add(800, Ordering::SeqCst);
+        f.clock.step(800);
         assert_eq!(rq(h, 0x20000), 10);
         wq(h, 0x10000, 1 << 16);
         wq(h, 0x10020, 1 << 16);
@@ -1231,24 +1196,6 @@ mod tests {
         assert_eq!(rq(h, 0x10030), 0);
         assert!(!h.pin(3));
         assert_eq!(h.piu_read(0x20, 4), Some(0));
-    }
-
-    #[test]
-    fn the_counter_holds_still_while_the_machine_is_stopped() {
-        use crate::traits::Device;
-        let f = heart();
-        let h = &f.heart;
-        f.now.fetch_add(800, Ordering::SeqCst);
-        assert_eq!(rq(h, 0x20000), 10);
-        h.stop();
-        f.now.fetch_add(30_000_000_000, Ordering::SeqCst);
-        assert_eq!(rq(h, 0x20000), 10, "30 s stopped are not counted");
-        h.start();
-        assert_eq!(rq(h, 0x20000), 10);
-        f.now.fetch_add(800, Ordering::SeqCst);
-        assert_eq!(rq(h, 0x20000), 20, "and it runs on from there");
-        h.start();
-        assert_eq!(rq(h, 0x20000), 20, "a second start changes nothing");
     }
 
     #[test]
@@ -1299,20 +1246,30 @@ mod tests {
         assert_eq!(h.piu_read(0xbc, 4).unwrap() & 3, 2, "presence pulls the wire low");
     }
 
-    /// A slot in progress when the machine stops completes as long after
-    /// the restart as it had left to run.
+    /// A slot in flight is saved as an absolute deadline: on a restored clock it completes when it would have.
     #[test]
-    fn a_microlan_slot_waits_out_a_stop() {
-        let f = heart();
-        let h = &f.heart;
-        assert!(h.piu_write(0xbc, 4, (6 << 10) | (13 << 2)));
-        f.step_us(10);
-        h.pause();
-        f.step_us(1_000_000);
-        h.resume();
-        assert_eq!(h.piu_read(0xbc, 4).unwrap() & 2, 0, "9 us still to go");
-        f.step_us(9);
-        assert_eq!(h.piu_read(0xbc, 4).unwrap() & 2, 2);
+    fn a_saved_microlan_slot_completes_at_its_deadline() {
+        let src = heart();
+        let read = (6 << 10) | (13 << 2);
+        assert!(src.heart.piu_write(0xbc, 4, read));
+        src.step_us(10);
+        let v = src.heart.save_state();
+        let dst = heart();
+        dst.clock.restore(src.clock.now());
+        dst.heart.load_state(&v).expect("load_state");
+        dst.step_us(8);
+        assert_eq!(dst.heart.piu_read(0xbc, 4).unwrap() & 3, 0, "still inside the slot");
+        dst.step_us(1);
+        assert_eq!(dst.heart.piu_read(0xbc, 4), Some(read | 3));
+    }
+
+    /// A reading taken on another socket can sit a few hundred ns behind the last one.
+    #[test]
+    fn the_counter_never_reads_below_the_last_reading() {
+        let r = Regs::new(0);
+        assert_eq!(r.counter(8_000), 100);
+        assert_eq!(r.counter(7_900), 100);
+        assert_eq!(r.counter(8_080), 101);
     }
 
     /// A saved HEART loads into a fresh one: its registers come back, and
@@ -1323,17 +1280,14 @@ mod tests {
         let src = heart();
         wq(&src.heart, 0x10000, 0b101);
         src.step_us(1000);
-        src.heart.pause();
         let count = src.heart.counter();
         let v = src.heart.save_state();
         let dst = heart();
         dst.step_us(5_000_000);
-        dst.heart.pause();
         dst.heart.load_state(&v).expect("load_state");
         assert_eq!(v, dst.heart.save_state());
         assert_eq!(dst.heart.counter(), count);
         assert_eq!(rq(&dst.heart, 0x10000), 0b101);
-        dst.heart.resume();
         dst.step_us(8);
         assert_eq!(dst.heart.counter(), count + 100, "it runs on from there, one tick each 80 ns");
     }

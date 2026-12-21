@@ -2,7 +2,7 @@ use std::sync::{Arc, Weak, OnceLock};
 use parking_lot::{Mutex, Condvar};
 use std::sync::atomic::{AtomicBool, Ordering};
 use crate::devlog::LogModule;
-use std::sync::mpsc;
+use crate::traits::MachineEvents;
 use std::thread;
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, BusDevice, Device, Signal, Resettable, Saveable, MachineEvent};
 use crate::snapshot::{get_field, u32_slice_to_toml, load_u32_slice, toml_u32, toml_bool, hex_u32};
@@ -57,8 +57,8 @@ struct MemoryControllerState {
     user_semaphores: [bool; 16],
     
     // Timer state
-    last_host_ticks: u64,
-    host_freq: u64,
+    clock: crate::clock::Clock,
+    last_ns: u64,
     /// The clock the refresh, watchdog and RPSS counters count (see
     /// `set_clock_hz`).
     clock_hz: u64,
@@ -67,7 +67,20 @@ struct MemoryControllerState {
     cpu: Option<Weak<dyn Device>>,
     /// The GIO DMA engine's interrupt (the IOC's MC DMA line).
     dma_irq: Option<IrqLine>,
+    /// Every value written to CTRLD, oldest first, capped at
+    /// `CTRLD_LOG_LEN`, and the total number of writes (`mc regs` shows
+    /// both). Firmware and IRIX each reprogram the refresh preload.
+    ctrld_writes: Vec<u32>,
+    ctrld_write_count: u64,
 }
+
+/// How many CTRLD writes `mc regs` keeps.
+const CTRLD_LOG_LEN: usize = 16;
+
+/// Where one RAM bank answers after a MEMCFG write:
+/// `(base, addr_mask, limit, subbank_span)`. See
+/// [`MemoryController::memcfg_bank_info`].
+pub type BankPlacement = (u32, u32, u32, u32);
 
 #[derive(Clone)]
 pub struct MemoryController {
@@ -85,15 +98,11 @@ pub struct MemoryController {
     /// Actual SIMM sizes in MB for each bank (index 0..3). Used by parse_memcfg to
     /// derive addr_mask (for aliasing) and limit (for device_map range).
     ram_sizes: Arc<[u32; 4]>,
-    /// Invoked on every MEMCFG write with per-bank (base, addr_mask, limit) triples.
+    /// Invoked on every MEMCFG write with each bank's placement.
     /// None = bank invalid/empty.
-    memcfg_callback: Arc<OnceLock<Box<dyn Fn([Option<(u32, u32, u32)>; 4]) + Send + Sync>>>,
+    memcfg_callback: Arc<OnceLock<Box<dyn Fn([Option<BankPlacement>; 4]) + Send + Sync>>>,
     /// Channel to send async machine events (HardReset, PowerOff) to the machine thread.
-    event_tx: Arc<OnceLock<mpsc::SyncSender<MachineEvent>>>,
-    /// Set when `mc vdma on` is active; gates the per-transfer logging in dma_worker.
-    vdma_debug: Arc<AtomicBool>,
-    /// Log file for VDMA transactions (set when vdma_debug is enabled).
-    vdma_log: Arc<Mutex<Option<std::fs::File>>>,
+    event_tx: Arc<OnceLock<MachineEvents>>,
     /// Staging buffer for the batched VDMA paths (see `VDMA_CHUNK_QWORDS`).
     ///
     /// Allocated once and reused: the transfer path gathers into it and hands
@@ -102,12 +111,15 @@ pub struct MemoryController {
     /// is per-controller, not per-transfer — uncontended in practice, since
     /// only that one thread runs transfers.
     vdma_stage: Arc<Mutex<Box<[u64]>>>,
+    /// Cleared by the `gio_timeout_aborts = false` quirk: a GIO timeout is then
+    /// recorded but never aborts, whatever CPUCTRL1.ABORT_EN says.
+    gio_aborts: Arc<AtomicBool>,
 }
 
 impl MemoryController {
     /// An IP22/IP24 memory controller.
     pub fn new(eeprom: Arc<Mutex<Eeprom93c56>>, guinness: bool, ram_sizes: [u32; 4]) -> Self {
-        Self::new_for_profile(eeprom, guinness, ram_sizes, false)
+        Self::new_for_profile(eeprom, guinness, ram_sizes, false, crate::clock::Clock::new())
     }
 
     /// `ip28` selects the IP28 decodes: a 24-bit MEMCFG base shift and an MC
@@ -117,11 +129,11 @@ impl MemoryController {
         guinness: bool,
         ram_sizes: [u32; 4],
         ip28: bool,
+        clock: crate::clock::Clock,
     ) -> Self {
         let base_shift = if ip28 { 24 } else { 22 };
         let regs = Self::init_registers_for(guinness, base_shift);
-        let host_freq = crate::platform::get_host_tick_frequency();
-        let last_host_ticks = crate::platform::get_host_ticks();
+        let last_ns = clock.now();
 
         Self {
             state: Arc::new(Mutex::new(MemoryControllerState {
@@ -129,13 +141,15 @@ impl MemoryController {
                 eeprom,
                 sys_semaphore: false,
                 user_semaphores: [false; 16],
-                last_host_ticks,
-                host_freq,
+                clock,
+                last_ns,
                 clock_hz: DEFAULT_CLOCK_HZ,
                 cpu_cycle_acc: 0,
                 rpss_cycle_acc: 0,
                 cpu: None,
                 dma_irq: None,
+                ctrld_writes: Vec::new(),
+                ctrld_write_count: 0,
             })),
             giodma: Arc::new(GioDma::new()),
             phys: Arc::new(OnceLock::new()),
@@ -146,10 +160,9 @@ impl MemoryController {
             ram_sizes: Arc::new(ram_sizes),
             memcfg_callback: Arc::new(OnceLock::new()),
             event_tx: Arc::new(OnceLock::new()),
-            vdma_debug: Arc::new(AtomicBool::new(false)),
-            vdma_log: Arc::new(Mutex::new(None)),
             vdma_stage: Arc::new(Mutex::new(
                 vec![0u64; crate::dev::mc_vdma::VDMA_CHUNK_QWORDS].into_boxed_slice())),
+            gio_aborts: Arc::new(AtomicBool::new(true)),
         }
     }
 
@@ -172,7 +185,7 @@ impl MemoryController {
         // diagnostic reads this and demands "rev B or greater" (fails hard
         // with "Check or replace: CPU base board" otherwise) — we previously
         // reported Rev A (0) here for fullhouse, which fails that check.
-        // Bit 4 is documented as "EISA bus present" in docs/mc.pdf — on Indy
+        // Bit 4 is documented as "EISA bus present" in docs/datasheets/indy/mc.pdf — on Indy
         // that's clear per the spec — but the IRIX 5.3 vino driver's
         // vino_init() checks bit 4 of SYSID at 0xBFA0001C as a gate before
         // any further probing, and silently bails if it's clear (see
@@ -253,11 +266,11 @@ impl MemoryController {
         let _ = self.phys.set(phys);
     }
 
-    pub fn set_memcfg_callback(&self, cb: Box<dyn Fn([Option<(u32, u32, u32)>; 4]) + Send + Sync>) {
+    pub fn set_memcfg_callback(&self, cb: Box<dyn Fn([Option<BankPlacement>; 4]) + Send + Sync>) {
         let _ = self.memcfg_callback.set(cb);
     }
 
-    pub fn set_event_sender(&self, tx: mpsc::SyncSender<MachineEvent>) {
+    pub fn set_event_sender(&self, tx: MachineEvents) {
         let _ = self.event_tx.set(tx);
     }
 
@@ -325,13 +338,15 @@ impl MemoryController {
     fn memcfg_size_rank_at(shift: u32, size_mb: u32) -> Option<(u32, u32)> {
         if shift == 24 {
             // 16 MB granule. All five size bits are usable: field 31
-            // describes a 512 MB bank. POST sizes it as two 256 MB
-            // subbanks, so BNK must participate in alias detection.
+            // describes a 512 MB bank. The MC specification's size table
+            // makes every other size two subbanks (fields 1, 7 and 31), and
+            // the IP28 PROM sizes 32, 128 and 512 MB banks that way: it finds
+            // the subbank with BNK clear and the second one with BNK set.
             return match size_mb {
                 16  => Some((0,  0)),
-                32  => Some((1,  0)),
+                32  => Some((1,  1)),
                 64  => Some((3,  0)),
-                128 => Some((7,  0)),
+                128 => Some((7,  1)),
                 256 => Some((15, 0)),
                 512 => Some((31, 1)),
                 _   => None,
@@ -368,13 +383,21 @@ impl MemoryController {
         )
     }
 
-    pub fn memcfg_bank_info(half: u16, size_mb: u32) -> Option<(u32, u32, u32)> {
+    pub fn memcfg_bank_info(half: u16, size_mb: u32) -> Option<BankPlacement> {
         Self::memcfg_bank_info_at(22, half, size_mb)
     }
 
     /// `memcfg_bank_info` with the granule passed in. See
     /// [`memcfg_size_rank_at`](Self::memcfg_size_rank_at).
-    fn memcfg_bank_info_at(shift: u32, half: u16, size_mb: u32) -> Option<(u32, u32, u32)> {
+    ///
+    /// The fourth value, `subbank_span`, is nonzero when BNK places a
+    /// two-subbank bank's subbanks `subbank_span` bytes apart and that is not
+    /// the length of one installed subbank. Each subbank then answers in its
+    /// own span, mirrored at its own size, which `addr_mask` cannot say. The
+    /// IP28 PROM's POST writes such a value (BNK with the largest size field,
+    /// 0x7f20) while it sizes a bank. Only the 16 MB-granule rows describe
+    /// real subbank sizes, so IP22/IP24 always get 0.
+    fn memcfg_bank_info_at(shift: u32, half: u16, size_mb: u32) -> Option<BankPlacement> {
         if size_mb == 0 { return None; }
         if (half >> 13) & 1 == 0 { return None; }
 
@@ -394,7 +417,9 @@ impl MemoryController {
         // BNK=1 (subbank/walkingbit): wrap at full bank size so both ranks are independent
         let addr_mask = if conf_rank == 0 { minus_size - 1 } else { plus_size - 1 };
         let limit = conf_size << (conf_rank & simm_rank);
-        Some((base, addr_mask, limit))
+        let subbank_span =
+            if shift == 24 && conf_rank & simm_rank == 1 && conf_size != minus_size { conf_size } else { 0 };
+        Some((base, addr_mask, limit, subbank_span))
     }
 
     /// Map the RAM banks at their conventional bases exactly as the PROM's POST
@@ -417,9 +442,9 @@ impl MemoryController {
         self.write32((MC_BASE + REG_MEMCFG0) as u64, memcfg0) == BUS_OK
     }
 
-    /// Parse MEMCFG0/1 registers into 4 bank (base, addr_mask, limit) triples using the
+    /// Parse MEMCFG0/1 registers into 4 bank placements using the
     /// configured ram_sizes. Returns None for invalid/empty banks.
-    pub fn parse_memcfg(&self, memcfg0: u32, memcfg1: u32) -> [Option<(u32, u32, u32)>; 4] {
+    pub fn parse_memcfg(&self, memcfg0: u32, memcfg1: u32) -> [Option<BankPlacement>; 4] {
         let halves = [
             (memcfg0 >> 16) as u16,    // bank 0: high half of MEMCFG0
             (memcfg0 & 0xFFFF) as u16, // bank 1: low  half of MEMCFG0
@@ -483,10 +508,6 @@ impl MemoryController {
                 new_memcfg1,
                 self.ram_sizes
             );
-            eprintln!(
-                "MC: synthesized MEMCFG1 for extended RAM (banks {:?})",
-                self.ram_sizes
-            );
         }
         changed
     }
@@ -510,16 +531,22 @@ impl MemoryController {
 
     /// A GIO access nobody answered. Returns whether the MC aborts it with a
     /// bus error (`CPUCTRL1.ABORT_EN`, which the PROM sets at power-on).
+    /// The `gio_timeout_aborts` quirk: `false` stops GIO timeouts aborting reads.
+    /// CPUCTRL1 still reads back as written.
+    pub fn set_gio_timeout_aborts(&self, on: bool) {
+        self.gio_aborts.store(on, Ordering::Relaxed);
+    }
+
     pub fn report_gio_timeout(&self, addr: u64) -> bool {
         let mut state = self.state.lock();
         state.regs[(REG_GIO_ERROR_ADDR / 4) as usize] = addr as u32;
         // TIME bit (10) only set when ABORT_EN (CPUCTRL1 bit 4) is enabled
-        let abort_en = (state.regs[(REG_CPUCTRL1 / 4) as usize] & (1 << 4)) != 0;
+        let abort_en = (state.regs[(REG_CPUCTRL1 / 4) as usize] & (1 << 4)) != 0
+            && self.gio_aborts.load(Ordering::Relaxed);
         if abort_en {
             state.regs[(REG_GIO_ERROR_STAT / 4) as usize] = 1u32 << 10; // TIME: GIO bus timeout
         }
-        dlog_dev!(LogModule::Mc, "MC: GIO Timeout at {:08x} (abort_en={})", addr, abort_en);
-        eprintln!("MC: GIO Timeout at {:08x}", addr);
+        dlog!(LogModule::Mc, "MC: GIO Timeout at {:08x} (abort_en={})", addr, abort_en);
         abort_en
     }
 
@@ -539,42 +566,39 @@ impl MemoryController {
 
     pub(crate) fn dma_running(&self) -> bool { self.running.load(Ordering::Relaxed) }
 
-    pub(crate) fn vdma_debug_enabled(&self) -> bool { self.vdma_debug.load(Ordering::Relaxed) }
-
-    pub(crate) fn vdma_log(&self) -> &Mutex<Option<std::fs::File>> { &self.vdma_log }
-
     pub(crate) fn vdma_stage(&self) -> &Mutex<Box<[u64]>> { &self.vdma_stage }
 
     pub fn register_locks(&self) {
-        use crate::locks::register_lock_fn;
-        let giodma = self.giodma.clone();
-        register_lock_fn("mc::giodma_state", move || giodma.state.is_locked());
-        let state = self.state.clone();
-        register_lock_fn("mc::state",        move || state.is_locked());
-        let threads = self.threads.clone();
-        register_lock_fn("mc::threads",      move || threads.is_locked());
+        use crate::locks::{register_mutex, register_mutex_fn};
+        register_mutex_fn("mc::giodma_state", &self.giodma, |g| g.state.is_locked());
+        register_mutex("mc::state", &self.state);
+        register_mutex("mc::threads", &self.threads);
         // Held across REX3 bus calls (which take REX3's own locks and can
         // wait_idle), so it must be visible to the deadlock detector even
         // though only the MC-DMA thread ever acquires it.
-        let stage = self.vdma_stage.clone();
-        register_lock_fn("mc::vdma_stage",   move || stage.is_locked());
+        register_mutex("mc::vdma_stage", &self.vdma_stage);
     }
 }
 
 impl MemoryControllerState {
     fn update_timers(&mut self) {
-        let now = crate::platform::get_host_ticks();
-        // Handle potential wrap-around, though unlikely with u64 ticks
-        let diff = now.wrapping_sub(self.last_host_ticks);
-        self.last_host_ticks = now;
+        let now = self.clock.now();
+        // A reading a few hundred ns behind the last (another socket's TSC) is no time passing.
+        let diff = match now.wrapping_sub(self.last_ns) {
+            d if d > u64::MAX / 2 => 0,
+            d => d,
+        };
+        if diff > 0 {
+            self.last_ns = now;
+        }
 
         // Scale to cycles of the MC clock (`clock_hz`).
-        // cycles = (diff * clock_hz) / host_freq
+        // cycles = (diff * clock_hz) / 1e9
         // Use accumulator to maintain precision over many small updates
         // Use u128 to prevent overflow during multiplication
         let total_ticks = (diff as u128) * (self.clock_hz as u128) + (self.cpu_cycle_acc as u128);
-        let cpu_cycles = (total_ticks / (self.host_freq as u128)) as u64;
-        self.cpu_cycle_acc = (total_ticks % (self.host_freq as u128)) as u64;
+        let cpu_cycles = (total_ticks / 1_000_000_000) as u64;
+        self.cpu_cycle_acc = (total_ticks % 1_000_000_000) as u64;
 
         if cpu_cycles == 0 { return; }
 
@@ -611,7 +635,6 @@ impl MemoryControllerState {
             // Watchdog is 20-bit
             if dogc > 0xFFFFF {
                  // In a real system this resets the machine. For now we just wrap/clamp or log.
-                 // println!("MC: Watchdog Timer Expired!"); 
                  self.regs[dogc_idx] = 0; 
             } else {
                 self.regs[dogc_idx] = dogc as u32;
@@ -774,10 +797,18 @@ impl BusDevice for MemoryController {
                         }
                     }
                 }
+                // GRR (bit 10, active low) holds the graphics boards in reset; no board is reset by it.
+                if val & (1 << 10) == 0 && state.regs[(REG_CPUCTRL0 / 4) as usize] & (1 << 10) != 0 {
+                    dlog_dev!(LogModule::Mc, "MC: CPUCTRL0 graphics reset asserted; not modelled, no board is reset");
+                }
                 state.regs[(REG_CPUCTRL0 / 4) as usize] = val;
                 BUS_OK
             }
             REG_CPUCTRL1 => {
+                // EXP0_FX and EXP0_LITTLE (bits 14, 15): slot 0 DMA byte order is not modelled.
+                if val & 0xC000 != 0 {
+                    dlog_dev!(LogModule::Mc, "MC: CPUCTRL1 EXP0 endian bits {:#x} set; slot 0 DMA byte order is not modelled", val & 0xC000);
+                }
                 state.regs[(REG_CPUCTRL1 / 4) as usize] = val;
                 BUS_OK
             }
@@ -795,6 +826,11 @@ impl BusDevice for MemoryController {
             }
             REG_CTRLD => {
                 state.regs[(REG_CTRLD / 4) as usize] = val;
+                state.ctrld_write_count += 1;
+                if state.ctrld_writes.len() == CTRLD_LOG_LEN {
+                    state.ctrld_writes.remove(0);
+                }
+                state.ctrld_writes.push(val);
                 BUS_OK
             }
             REG_REF_CTR => {
@@ -814,18 +850,12 @@ impl BusDevice for MemoryController {
                 BUS_OK
             }
             REG_MEMCFG0 => {
-                if self.base_shift != 22 {
-                    eprintln!("iris: ip28: guest writes MEMCFG0 = {val:#010x}");
-                }
                 dlog_dev!(LogModule::Mc, "MC: Write MEMCFG0 = {:08x}", val);
                 state.regs[(REG_MEMCFG0 / 4) as usize] = val;
                 self.on_memcfg_updated(&mut state);
                 BUS_OK
             }
             REG_MEMCFG1 => {
-                if self.base_shift != 22 {
-                    eprintln!("iris: ip28: guest writes MEMCFG1 = {val:#010x}");
-                }
                 dlog_dev!(LogModule::Mc, "MC: Write MEMCFG1 = {:08x}", val);
                 state.regs[(REG_MEMCFG1 / 4) as usize] = val;
                 self.on_memcfg_updated(&mut state);
@@ -1055,22 +1085,19 @@ impl Device for MemoryController {
 
     fn start(&self) {
         if self.running.swap(true, Ordering::SeqCst) { return; }
-        // A stale anchor makes the first update_timers bill the guest for the
-        // pause. Catches every mc.stop()/start() pair; a CPU-only pause is
-        // still billed, since it never stops the MC.
-        self.state.lock().last_host_ticks = crate::platform::get_host_ticks();
+        // Don't bill the guest for the time since construction.
+        { let mut st = self.state.lock(); st.last_ns = st.clock.now(); }
         let mc = self.clone();
         self.threads.lock().push(thread::Builder::new().name("MC-DMA".to_string()).spawn(move || {
             mc.dma_worker();
         }).unwrap());
     }
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
-            ("mc".to_string(), "Memory Controller commands: mc dma, mc dma xlate [vaddr] [w], mc regs, mc vdma <on|off>".to_string()),
-            ("eeprom".to_string(), "CPU/MC EEPROM commands (93C56 @ 0x1fa00030, CPU boot config incl. CACHSZ_REG @ word 0x11 — NOT the NVRAM/MAC chip, see `nveeprom`): eeprom <on|off> | eeprom dump | eeprom r <word> | eeprom w <word> <val>".to_string()),
+            ("mc".to_string(), "Memory Controller commands: mc dma, mc dma xlate [vaddr] [w], mc regs".to_string()),
+            ("eeprom".to_string(), "CPU/MC EEPROM commands (93C56 @ 0x1fa00030, CPU boot config incl. CACHSZ_REG @ word 0x11 — NOT the NVRAM/MAC chip, see `nveeprom`): eeprom dump | eeprom r <word> | eeprom w <word> <val>".to_string()),
         ]
     }
 
@@ -1103,7 +1130,7 @@ impl Device for MemoryController {
                             Some(i) => writeln!(writer, "  µTLB[{i}] hi={:08x} lo={:08x} valid={}  pte_base={:08x}",
                                 tlb_hi[i], tlb_lo[i], tlb_lo[i] & 2 != 0, w.pte_base).unwrap(),
                             None => writeln!(writer, "  no µTLB entry for VPNhi {:08x} (entries {:08x?})",
-                                vaddr & 0xffc0_0000, tlb_hi).unwrap(),
+                                vaddr & if w.pte_8byte { 0xffe0_0000 } else { 0xffc0_0000 }, tlb_hi).unwrap(),
                         }
                         if w.entry.is_some() && w.pte_addr != 0 {
                             writeln!(writer, "  vpn_lo={:#x}  pte_addr={:08x}  pte={}", w.vpn_lo, w.pte_addr,
@@ -1173,7 +1200,9 @@ impl Device for MemoryController {
                     writeln!(writer, "  CPUCTRL1     : {:08x}", reg(REG_CPUCTRL1)).unwrap();
                     writeln!(writer, "  SYSID        : {:08x}", reg(REG_SYSID)).unwrap();
                     writeln!(writer, "  RPSS_DIVIDER : {:08x}", reg(REG_RPSS_DIVIDER)).unwrap();
-                    writeln!(writer, "  CTRLD        : {:08x}", reg(REG_CTRLD)).unwrap();
+                    writeln!(writer, "  CTRLD        : {:08x}  ({} writes, last {}: {})", reg(REG_CTRLD),
+                        s.ctrld_write_count, s.ctrld_writes.len(),
+                        s.ctrld_writes.iter().map(|v| format!("{v:x}")).collect::<Vec<_>>().join(" ")).unwrap();
                     writeln!(writer, "  REF_CTR      : {:08x}", reg(REG_REF_CTR)).unwrap();
                     writeln!(writer, "  GIO64_ARB    : {:08x}", reg(REG_GIO64_ARB)).unwrap();
                     writeln!(writer, "  CPU_TIME     : {:08x}", reg(REG_CPU_TIME)).unwrap();
@@ -1189,41 +1218,17 @@ impl Device for MemoryController {
                     writeln!(writer, "  SYS_SEMA     : {}", s.sys_semaphore as u8).unwrap();
                     writeln!(writer, "  LOCK_MEM     : {:08x}", reg(REG_LOCK_MEMORY)).unwrap();
                     writeln!(writer, "  EISA_LOCK    : {:08x}", reg(REG_EISA_LOCK)).unwrap();
-                } else if !args.is_empty() && args[0] == "vdma" {
-                    let val = match args.get(1).map(|s| *s) {
-                        Some("on") => true,
-                        Some("off") => false,
-                        _ => return Err("Usage: mc vdma <on|off>".to_string()),
-                    };
-                    self.vdma_debug.store(val, Ordering::Relaxed);
-                    let mut log = self.vdma_log.lock();
-                    if val {
-                        match std::fs::File::create("vdma.log") {
-                            Ok(f) => { *log = Some(f); writeln!(writer, "VDMA debug enabled, logging to vdma.log").unwrap(); }
-                            Err(e) => { writeln!(writer, "VDMA debug enabled but failed to open log: {}", e).unwrap(); }
-                        }
-                    } else {
-                        *log = None;
-                        writeln!(writer, "VDMA debug disabled").unwrap();
-                    }
                 } else {
                     writeln!(writer, "MC Status: OK").unwrap();
                     writeln!(writer, "  Usage: mc dma                    — show GIO DMA + µTLB status").unwrap();
                     writeln!(writer, "         mc regs                   — show MC control registers").unwrap();
-                    writeln!(writer, "         mc vdma <on|off>          — log VDMA transactions to vdma.log").unwrap();
                 }
             }
             "eeprom" => {
                 if args.is_empty() {
-                    return Err("Usage: eeprom <on|off|dump|r|w> ...".to_string());
+                    return Err("Usage: eeprom <dump|r|w> ...".to_string());
                 }
                 match args[0] {
-                    "on" | "1" | "off" | "0" => {
-                        let debug = matches!(args[0], "on" | "1");
-                        let state = self.state.lock();
-                        state.eeprom.lock().set_debug(debug);
-                        writeln!(writer, "EEPROM debug {}", if debug { "enabled" } else { "disabled" }).unwrap();
-                    }
                     "dump" => {
                         let state = self.state.lock();
                         let eeprom = state.eeprom.lock();
@@ -1262,7 +1267,7 @@ impl Device for MemoryController {
                         state.eeprom.lock().set_word(addr, val);
                         writeln!(writer, "{:02X}: {:04X}", addr, val).unwrap();
                     }
-                    _ => return Err("Usage: eeprom <on|off|dump|r|w> ...".to_string()),
+                    _ => return Err("Usage: eeprom <dump|r|w> ...".to_string()),
                 }
             }
             _ => return Err(format!("Unknown MC command: {}", cmd)),
@@ -1357,6 +1362,13 @@ impl Saveable for MemoryController {
             state.eeprom.lock().load_state_mut(e)?;
         }
 
+        // Place the banks as a MEMCFG write does: a machine restored before
+        // its PROM ran still has the reset decode.
+        drop(dma);
+        if let Some(cb) = self.memcfg_callback.get() {
+            let (m0, m1) = (state.regs[(REG_MEMCFG0 / 4) as usize], state.regs[(REG_MEMCFG1 / 4) as usize]);
+            cb(self.parse_memcfg(m0, m1));
+        }
         Ok(())
     }
 }
@@ -1364,6 +1376,7 @@ impl Saveable for MemoryController {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clock::Clock;
 
     #[test]
     fn sysid_matches_guinness_profile() {
@@ -1379,6 +1392,16 @@ mod tests {
         assert_eq!(sysid, 0x0000_0013, "Indigo2-class (fullhouse) SYSID — Rev C on both profiles, see MAME mc.cpp");
         let gio_arb = fullhouse.read32((MC_BASE + REG_GIO64_ARB) as u64).data;
         assert_eq!(gio_arb & 0x400, 0, "fullhouse dual GIO — ONE_GIO clear");
+    }
+
+    #[test]
+    fn the_quirk_keeps_gio_timeouts_from_aborting() {
+        let mc = MemoryController::new(Arc::new(Mutex::new(Eeprom93c56::new())), false, [0u32; 4]);
+        mc.write32((MC_BASE + REG_CPUCTRL1) as u64, 0x16);
+        assert!(mc.report_gio_timeout(0x1f46_a07c), "ABORT_EN aborts a timed-out read");
+        mc.set_gio_timeout_aborts(false);
+        assert!(!mc.report_gio_timeout(0x1f46_a07c), "the quirk keeps the read from aborting");
+        assert_eq!(mc.read32((MC_BASE + REG_CPUCTRL1) as u64).data, 0x16, "CPUCTRL1 reads back as written");
     }
 
     #[test]
@@ -1438,15 +1461,64 @@ mod tests {
         assert_eq!(v1, v2, "MemoryController save_state mismatch after load_state round-trip");
     }
 
+    #[test]
+    fn a_reading_behind_the_last_is_no_time_passing() {
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
+        let clock = Clock::stepped();
+        clock.step(2_000_000);
+        let mc = MemoryController::new_for_profile(eeprom, true, [0u32; 4], false, clock);
+        let mut st = mc.state.lock();
+        st.last_ns = 3_000_000;
+        st.update_timers();
+        assert_eq!(st.last_ns, 3_000_000);
+    }
+
+    /// A stopped machine clock holds the counters.
+    #[test]
+    fn counters_hold_while_the_machine_clock_is_stopped() {
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
+        let clock = Clock::new();
+        let mc = MemoryController::new_for_profile(eeprom, true, [0u32; 4], false, clock.clone());
+        let ref_ctr = || {
+            mc.state.lock().update_timers();
+            mc.state.lock().regs[(REG_REF_CTR / 4) as usize]
+        };
+        clock.stop();
+        let held = ref_ctr();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert_eq!(ref_ctr(), held);
+    }
+
+    /// A restore into a machine whose PROM never ran must place the saved
+    /// banks, or RAM reads as unmapped after the guest resumes.
+    #[test]
+    fn load_state_places_the_saved_banks() {
+        use crate::ip22_bus::{BANK_SIZE, LOMEM_BASE};
+        let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
+        let src = MemoryController::new(eeprom.clone(), true, [128, 128, 0, 0]);
+        let h0 = MemoryController::encode_memcfg_half(LOMEM_BASE, 128).unwrap();
+        let h1 = MemoryController::encode_memcfg_half(LOMEM_BASE + BANK_SIZE, 128).unwrap();
+        let _ = src.write32((MC_BASE + REG_MEMCFG0) as u64, ((h0 as u32) << 16) | h1 as u32);
+        let saved = src.save_state();
+
+        let dst = MemoryController::new(eeprom, true, [128, 128, 0, 0]);
+        let placed = Arc::new(Mutex::new(None));
+        let sink = placed.clone();
+        dst.set_memcfg_callback(Box::new(move |banks| *sink.lock() = Some(banks)));
+        dst.load_state(&saved).expect("load_state");
+        let banks = placed.lock().expect("load_state did not place the banks");
+        assert_eq!(banks[0].map(|b| b.0), Some(LOMEM_BASE));
+        assert_eq!(banks[1].map(|b| b.0), Some(LOMEM_BASE + BANK_SIZE));
+    }
+
     /// Fails at 1.5e9 counts without the re-anchor in `start()`.
     #[test]
     fn start_reanchors_timebase() {
         let eeprom = Arc::new(Mutex::new(Eeprom93c56::new()));
-        let mc = MemoryController::new(eeprom, true, [0u32; 4]);
-
-        let freq = crate::platform::get_host_tick_frequency();
-        mc.state.lock().last_host_ticks =
-            crate::platform::get_host_ticks().wrapping_sub(freq * 100);
+        let clock = Clock::stepped();
+        clock.step(100_000_000_000);
+        let mc = MemoryController::new_for_profile(eeprom, true, [0u32; 4], false, clock);
+        mc.state.lock().last_ns = 0;
 
         mc.start();
         let rpss = mc.read32((MC_BASE + REG_RPSS_CTR) as u64).data;
@@ -1509,12 +1581,12 @@ mod tests {
         assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2000_0000, 64), Some(h0));
         assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2400_0000, 64), Some(h1));
 
-        let (base0, mask0, limit0) = MemoryController::memcfg_bank_info_at(24, h0, 64).unwrap();
+        let (base0, mask0, limit0, _) = MemoryController::memcfg_bank_info_at(24, h0, 64).unwrap();
         assert_eq!(base0, 0x2000_0000);
         assert_eq!(limit0, 64 << 20, "a 64 MB bank must not claim more");
         assert_eq!(mask0, (64 << 20) - 1, "and must alias within its own 64 MB");
 
-        let (base1, _, limit1) = MemoryController::memcfg_bank_info_at(24, h1, 64).unwrap();
+        let (base1, _, limit1, _) = MemoryController::memcfg_bank_info_at(24, h1, 64).unwrap();
         assert_eq!(base1, 0x2400_0000);
         assert_eq!(base1, base0 + limit0, "banks 0 and 1 are contiguous, not overlapping");
         assert_eq!(limit1, 64 << 20);
@@ -1530,7 +1602,7 @@ mod tests {
         for bank in 0..4 {
             let half = MemoryController::encode_memcfg_half_at(24, next, 64)
                 .unwrap_or_else(|| panic!("bank {bank} did not encode"));
-            let (base, _, limit) = MemoryController::memcfg_bank_info_at(24, half, 64).unwrap();
+            let (base, _, limit, _) = MemoryController::memcfg_bank_info_at(24, half, 64).unwrap();
             assert_eq!(base, next, "bank {bank} base");
             assert_eq!(limit, 64 << 20, "bank {bank} limit");
             next = base + limit;
@@ -1542,18 +1614,18 @@ mod tests {
     fn ip28_512_mb_banks_probe_and_decode() {
         use crate::ppmem::PpMemory;
         let mc = MemoryController::new_for_profile(
-            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true,
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [512, 512, 0, 0], true, Clock::new(),
         );
         // Real POST probes 0x3f20, then 0x7f20. With BNK clear,
         // the second subbank aliases the first; setting BNK exposes both.
-        let (base, mask, limit) = mc.parse_memcfg(0x3f20_0000, 0)[0].unwrap();
-        assert_eq!((base, mask, limit), (0x2000_0000, 0x0fff_ffff, 0x2000_0000));
+        let (base, mask, limit, span) = mc.parse_memcfg(0x3f20_0000, 0)[0].unwrap();
+        assert_eq!((base, mask, limit, span), (0x2000_0000, 0x0fff_ffff, 0x2000_0000, 0));
         let bank = PpMemory::new(512);
         bank.set_addr_mask(mask);
         bank.write32(base as u64, 0x1234_5678);
         assert_eq!(bank.read32(base as u64 + (256 << 20)).data, 0x1234_5678);
-        let (_, mask, limit) = mc.parse_memcfg(0x7f20_0000, 0)[0].unwrap();
-        assert_eq!((mask, limit), (0x1fff_ffff, 0x2000_0000));
+        let (_, mask, limit, span) = mc.parse_memcfg(0x7f20_0000, 0)[0].unwrap();
+        assert_eq!((mask, limit, span), (0x1fff_ffff, 0x2000_0000, 0), "256 MB subbanks 256 MB apart are contiguous");
         bank.set_addr_mask(mask);
         bank.write32(base as u64 + (256 << 20), 0x8765_4321);
         assert_eq!(bank.read32(base as u64).data, 0x1234_5678);
@@ -1566,11 +1638,39 @@ mod tests {
         let (m0, m1) = mc.get_memcfg();
         assert_eq!(m1, 0, "IP28 must leave the other banks to the PROM");
         assert_eq!(mc.parse_memcfg(m0, m1), [
-            Some((0x2000_0000, 0x1fff_ffff, 0x2000_0000)),
-            Some((0x4000_0000, 0x1fff_ffff, 0x2000_0000)),
+            Some((0x2000_0000, 0x1fff_ffff, 0x2000_0000, 0)),
+            Some((0x4000_0000, 0x1fff_ffff, 0x2000_0000, 0)),
             None, None,
         ]);
         assert_eq!(MemoryController::memcfg_bank_info_at(22, 0x3f20, 512), None);
+    }
+
+    /// A 128 MB IP28 bank is two 64 MB subbanks. The PROM sizes a subbank
+    /// with BNK clear (0x3f20) and looks for the second one with BNK set
+    /// (0x7f20), then writes 0x6720: size field 7 with BNK, as the MC
+    /// specification lists the two-subbank sizes. Decoded as one 128 MB
+    /// subbank, the PROM sized the bank as 256 MB and its data test failed.
+    #[test]
+    fn ip28_128_mb_banks_are_two_subbanks() {
+        assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2000_0000, 128), Some(0x6720));
+        assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2800_0000, 128), Some(0x6728));
+        assert_eq!(MemoryController::encode_memcfg_half_at(24, 0x2000_0000, 32), Some(0x6120));
+        let mc = MemoryController::new_for_profile(
+            Arc::new(Mutex::new(Eeprom93c56::new())), false, [128, 128, 0, 0], true, Clock::new(),
+        );
+        // BNK clear: only the first subbank answers, every 64 MB.
+        let (base, mask, limit, span) = mc.parse_memcfg(0x3f20_0000, 0)[0].unwrap();
+        assert_eq!((base, mask, limit, span), (0x2000_0000, 0x03ff_ffff, 0x2000_0000, 0));
+        // BNK set with the largest size: the subbanks answer 256 MB apart,
+        // each mirrored at 64 MB. One mask cannot say that; the span does.
+        let (_, mask, limit, span) = mc.parse_memcfg(0x7f20_0000, 0)[0].unwrap();
+        assert_eq!((mask, limit, span), (0x07ff_ffff, 0x2000_0000, 0x1000_0000));
+        // What the PROM settles on: 128 MB, contiguous, bank 1 straight after.
+        assert_eq!(mc.parse_memcfg(0x6720_6728, 0), [
+            Some((0x2000_0000, 0x07ff_ffff, 0x0800_0000, 0)),
+            Some((0x2800_0000, 0x07ff_ffff, 0x0800_0000, 0)),
+            None, None,
+        ]);
     }
 
     /// The IP22 encodings are unchanged by the granule work.
@@ -1580,7 +1680,7 @@ mod tests {
             assert_eq!(MemoryController::memcfg_size_rank_at(22, size_mb), Some(want), "{size_mb} MB");
         }
         let half = MemoryController::encode_memcfg_half_at(22, crate::ip22_bus::LOMEM_BASE, 64).unwrap();
-        let (base, _, limit) = MemoryController::memcfg_bank_info_at(22, half, 64).unwrap();
+        let (base, _, limit, _) = MemoryController::memcfg_bank_info_at(22, half, 64).unwrap();
         assert_eq!(base, crate::ip22_bus::LOMEM_BASE);
         assert_eq!(limit, 64 << 20);
     }

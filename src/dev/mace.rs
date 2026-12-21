@@ -36,13 +36,13 @@ pub struct Mace {
     /// and count accesses per offset.
     pub regs: Stub,
     /// The PCI host bridge: its registers here, its windows outside MACE.
-    pub pci: MacePci,
+    pub pci: Arc<MacePci>,
     pub ust: Arc<MaceUst>,
     pub rtc: MaceRtc,
     pub ps2: MacePs2,
     pub id: MaceId,
-    pub com0: MaceUart,
-    pub com1: MaceUart,
+    pub com0: Arc<MaceUart>,
+    pub com1: Arc<MaceUart>,
     /// The serial ports' DMA rings, which IRIX's console runs on.
     pub sdma: MaceSerialDma,
     /// The audio interface and its AD1843 (dev/mace_audio.rs).
@@ -55,21 +55,21 @@ impl Mace {
     /// MACE with its blocks reset, its interrupts wired into `crime`: the
     /// Ethernet straight in, the ISA peripherals (the PS/2 ports, audio, the
     /// console UART while driven by PIO, serial DMA) through the ISA block.
-    pub fn new(ram: Arc<O2Memory>, crime: Arc<Crime>, ust: Arc<MaceUst>) -> Self {
+    pub fn new(ram: Arc<O2Memory>, crime: Arc<Crime>, ust: Arc<MaceUst>, pci: &'static crate::pci::IntxRouting, tm: &Arc<crate::hptimer::TimerManager>) -> Self {
         let isa = Arc::new(MaceIsa::new(crime.clone()));
         let mace = Self {
             isa,
             regs: Stub::new("mace"),
-            pci: MacePci::new(crime.clone(), ram.clone()),
+            pci: MacePci::new(pci, crime.clone(), ram.clone()),
             ust,
-            rtc: MaceRtc::new(),
+            rtc: MaceRtc::new(tm.clock().clone()),
             ps2: MacePs2::new(),
             // A locally-administered address; nothing depends on the value yet.
             id: MaceId::new(DEFAULT_MAC),
-            com0: MaceUart::named("com0"),
-            com1: MaceUart::named("com1"),
+            com0: MaceUart::named("com0", tm),
+            com1: MaceUart::named("com1", tm),
             sdma: MaceSerialDma::new(),
-            audio: MaceAudio::new(),
+            audio: MaceAudio::new(tm.clock().clone()),
             mec: Arc::new(Mec::new(ram.clone())),
             ram,
         };
@@ -95,12 +95,8 @@ impl Mace {
         self.ps2.connect_irq(self.isa.clone());
     }
 
-    /// What time and the outside world have done since the last call: the
-    /// Ethernet's frames, the consoles' typing, audio and serial DMA.
+    /// What time has done since the last call: audio and serial DMA.
     pub fn service(&self) {
-        self.mec.poll();
-        self.com0.pump();
-        self.com1.pump();
         self.audio.poll(&self.audio_io());
         if self.sdma.any_owned() {
             self.sdma.poll(&self.sdma_io());
@@ -111,7 +107,7 @@ impl Mace {
     /// commands through on the Indigo2.
     pub fn devices(&self) -> Vec<&dyn crate::traits::Device> {
         vec![
-            &self.pci, &*self.ust, &self.rtc, &self.ps2, &self.id, &self.com0, &self.com1, &self.sdma,
+            &*self.pci, &*self.ust, &self.rtc, &self.ps2, &self.id, &*self.com0, &*self.com1, &self.sdma,
             &self.audio, &*self.mec, &*self.isa,
         ]
     }
@@ -129,7 +125,7 @@ impl Mace {
     fn sdma_io(&self) -> SdmaIo<'_> {
         SdmaIo {
             ram: &self.ram,
-            com: [&self.com0, &self.com1],
+            com: [&*self.com0, &*self.com1],
             ring_base: (self.regs.cell(MACE_ISA_RING_BASE) & sdma::RING_BASE_MASK) as u32,
         }
     }
@@ -138,17 +134,14 @@ impl Mace {
         (MACE_SDMA..MACE_SDMA + MACE_SDMA_SIZE).contains(&addr)
     }
 
-    /// A serial DMA register, read. Counted with MACE's other offsets, so a
-    /// guest polling one shows up where every other hot register does.
+    /// A serial DMA register, read.
     fn sdma_read(&self, addr: u32) -> u64 {
         self.regs.r();
-        self.regs.hit(addr, false);
         self.sdma.read(addr)
     }
 
     fn sdma_write(&self, addr: u32, val: u64) -> u32 {
         self.regs.w();
-        self.regs.hit(addr, true);
         self.sdma.write(addr, val, &self.sdma_io());
         // A pointer or control write moves the levels, and may hand the port
         // back to (or take it from) the 16550's own interrupt.
@@ -161,7 +154,6 @@ impl Mace {
     /// not as of the last service tick.
     fn isa_reading(&self, addr: u32) {
         self.regs.r();
-        self.regs.hit(addr, false);
         if self.sdma.any_owned() {
             self.sdma.update_irq();
         }
@@ -276,12 +268,12 @@ impl Mace {
         [
             ("ust", &*self.ust),
             ("regs", &self.regs),
-            ("pci", &self.pci),
+            ("pci", &*self.pci),
             ("rtc", &self.rtc),
             ("ps2", &self.ps2),
             ("id", &self.id),
-            ("com0", &self.com0),
-            ("com1", &self.com1),
+            ("com0", &*self.com0),
+            ("com1", &*self.com1),
             ("sdma", &self.sdma),
             ("audio", &self.audio),
             ("mec", &*self.mec),
@@ -317,7 +309,6 @@ impl BusDevice for Mace {
             return self.rtc.read8(addr);
         }
         if MaceAudio::contains(a) {
-            self.audio.catch_up(&self.audio_io());
             return BusDevice::read8(&self.audio, addr);
         }
         if Self::in_sdma(a) {
@@ -351,7 +342,6 @@ impl BusDevice for Mace {
             return self.rtc.read16(addr);
         }
         if MaceAudio::contains(a) {
-            self.audio.catch_up(&self.audio_io());
             return BusDevice::read16(&self.audio, addr);
         }
         if Self::in_sdma(a) {
@@ -395,7 +385,6 @@ impl BusDevice for Mace {
             return self.rtc.read32(addr);
         }
         if MaceAudio::contains(a) {
-            self.audio.catch_up(&self.audio_io());
             return BusDevice::read32(&self.audio, addr);
         }
         if Self::in_sdma(a) {
@@ -440,7 +429,6 @@ impl BusDevice for Mace {
             return self.rtc.read64(addr);
         }
         if MaceAudio::contains(a) {
-            self.audio.catch_up(&self.audio_io());
             return BusDevice::read64(&self.audio, addr);
         }
         if Self::in_sdma(a) {
@@ -487,7 +475,6 @@ impl BusDevice for Mace {
         }
         if MaceIsa::contains(a) {
             self.regs.w();
-            self.regs.hit(a, true);
             let r = BusDevice::write8(&*self.isa, addr, val);
             self.isa_wrote(a);
             return r;
@@ -527,7 +514,6 @@ impl BusDevice for Mace {
         }
         if MaceIsa::contains(a) {
             self.regs.w();
-            self.regs.hit(a, true);
             let r = BusDevice::write16(&*self.isa, addr, val);
             self.isa_wrote(a);
             return r;
@@ -580,7 +566,6 @@ impl BusDevice for Mace {
         }
         if MaceIsa::contains(a) {
             self.regs.w();
-            self.regs.hit(a, true);
             let r = BusDevice::write32(&*self.isa, addr, val);
             self.isa_wrote(a);
             return r;
@@ -630,7 +615,6 @@ impl BusDevice for Mace {
         }
         if MaceIsa::contains(a) {
             self.regs.w();
-            self.regs.hit(a, true);
             let r = BusDevice::write64(&*self.isa, addr, val);
             self.isa_wrote(a);
             return r;

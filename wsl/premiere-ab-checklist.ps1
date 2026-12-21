@@ -18,16 +18,16 @@ Write-Host "  Expect: lower idle CPU with idle-pause; rex-jit speeds up REX3 dra
 Write-Host "  Optional: rebuild with --features ...,jitv2 to try the region JIT (experimental)"
 Write-Host ""
 
-Write-Host "TAKE B-alt (in-process GUI with premiere core + GL capture)" -ForegroundColor Green
+Write-Host "TAKE B-alt (in-process GUI with premiere core)" -ForegroundColor Green
 Write-Host "  Run:    wsl\run-iris-gui-premiere.bat"
-Write-Host "  Sets:   IRIS_GUI_GL=1, lightning+idle-pause build"
+Write-Host "  Sets:   lightning+idle-pause build"
 Write-Host "  Note:   Still slower than CLI OpenGL for heavy 3D"
 Write-Host ""
 
 Write-Host "Verify (telnet 127.0.0.1 8888):" -ForegroundColor Cyan
 Write-Host "  perf snapshot   (Phase 3 aggregate: REX3, HAL2, affinity)"
 Write-Host "  rex jit status"
-Write-Host "  hal2 status   (cpal underruns should stay low; codec A uses dedicated pump thread)"
+Write-Host "  audio status   (cpal underruns should stay low; codec A uses dedicated pump thread)"
 Write-Host ""
 Write-Host "Benchmark helper: wsl\profile.ps1"
 Write-Host "CI smoke:         wsl\smoke-premiere.ps1"

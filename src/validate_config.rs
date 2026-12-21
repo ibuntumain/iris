@@ -11,6 +11,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use crate::config::{MachineConfig, MachineProfile, ScsiKind, DEFAULT_PROM};
+use crate::dev::serial_host::End;
+use crate::devices::DeviceModel;
 
 fn missing_file(what: &str, path: &str, problems: &mut Vec<String>) {
     match std::fs::metadata(path) {
@@ -39,15 +41,12 @@ fn missing_parent(what: &str, path: &str, problems: &mut Vec<String>) {
     }
 }
 
-/// What the machine would warn about and carry on: a PROM file named by
-/// `prom` that is not there, on a machine with a built-in one.
+/// What the machine would warn about and carry on: an audio card placed
+/// with `no_audio` set.
 pub fn warnings(cfg: &MachineConfig) -> Vec<String> {
     let mut warnings = Vec::new();
-    if cfg.machine.profile.has_embedded_prom() && cfg.prom != DEFAULT_PROM {
-        missing_file("prom", &cfg.prom, &mut warnings);
-        for w in &mut warnings {
-            w.push_str("; the built-in PROM would run");
-        }
+    if cfg.has_device("ice1724") && cfg.no_audio {
+        warnings.push(crate::devices::AUDIO_WITH_NO_AUDIO.to_string());
     }
     warnings
 }
@@ -60,18 +59,16 @@ pub fn problems(cfg: &MachineConfig) -> Vec<String> {
     }
     let profile = cfg.machine.profile;
 
-    // The PROM: the Indy and Indigo2 run a built-in one when the file is
-    // missing (see `warnings`); the others read a file, the Octane and O2
-    // trying the name their releases shipped under first.
-    if !profile.has_embedded_prom() {
-        missing_file("prom", &profile.prom_path(&cfg.prom), &mut problems);
+    // The PROM: one the user named must be there. Left at the default, or "(embedded)",
+    // the machine runs the PROM built into iris.
+    if cfg.prom != DEFAULT_PROM && !crate::dev::prom_image::is_embedded_keyword(&cfg.prom) {
+        missing_file("prom", &cfg.prom, &mut problems);
     }
 
-    let mut keys: Vec<_> = cfg.scsi.keys().copied().collect();
-    keys.sort();
-    for key in keys {
-        let dev = &cfg.scsi[&key];
-        let what = format!("scsi.{key}");
+    let placement = crate::topology::DevicePlacement::lenient(cfg, &cfg.devices);
+    for (i, d) in cfg.devices.iter().enumerate() {
+        let (Some(dev), Some(at)) = (d.device.scsi(), placement.at(i)) else { continue };
+        let what = format!("{} at {at}", d.device.spec().name);
         match dev.kind() {
             ScsiKind::Daynaport => {}
             ScsiKind::Cdrom => {
@@ -100,28 +97,59 @@ pub fn problems(cfg: &MachineConfig) -> Vec<String> {
         }
     }
 
-    let outputs = [("serial_log", &cfg.serial_log), ("serial_log_a", &cfg.serial_log_a), ("serial_log_b", &cfg.serial_log_b)];
-    let sockets = [("serial_socket_a", &cfg.serial_socket_a), ("serial_socket_b", &cfg.serial_socket_b)];
-    for (what, path) in outputs.into_iter().chain(sockets) {
-        if let Some(path) = path {
-            missing_parent(what, path, &mut problems);
-        }
+    if let Some(path) = &cfg.serial_log {
+        missing_parent("serial_log", path, &mut problems);
     }
 
     // TCP ports iris listens on. A port two of them share leaves the second
     // without its listener (a console or the monitor), which a run only says
-    // on stderr.
-    let [a, b] = cfg.serial_ports();
-    let mut ports = vec![("serial_port_a", a), ("serial_port_b", b), ("monitor_port", cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT))];
+    // on stderr. A serial line's Unix sockets and logs need a directory, and each socket one line.
+    let mut ports = vec![("monitor_port".to_string(), cfg.monitor_port.unwrap_or(crate::monitor::DEFAULT_PORT))];
     if let Some(gdb) = cfg.gdb_port {
-        ports.push(("gdb_port", gdb));
+        ports.push(("gdb_port".into(), gdb));
     }
-    let mut seen: BTreeMap<u16, &str> = BTreeMap::new();
+    let l1 = |p: Option<u16>| ("machine.l1_port".to_string(), p.unwrap_or(8882));
+    match cfg.machine.profile {
+        MachineProfile::FuelIp34 => ports.push(l1(cfg.fuel.l1_port)),
+        MachineProfile::TezroIp53 => ports.push(l1(cfg.tezro.l1_port)),
+        MachineProfile::Origin3200Ip35 | MachineProfile::Onyx3000Ip35 => ports.push(l1(cfg.ip35_section().l1_port)),
+        _ => {}
+    }
+    let mut sockets: BTreeMap<String, String> = BTreeMap::new();
+    for (d, at) in placement.placed() {
+        let DeviceModel::Serial(line) = &d.device else { continue };
+        let what = format!("serial at {at}");
+        // Under `--ci` no default end listens on its port (the console has none, the others take any free one).
+        for end in crate::dev::serial_host::ends(&line.backend).unwrap_or_default() {
+            match end {
+                End::Tcp(port) if !(d.default && cfg.ci) => ports.push((what.clone(), port)),
+                End::Unix(path) => {
+                    missing_parent(&what, &path, &mut problems);
+                    if let Some(other) = sockets.insert(path.clone(), what.clone()) {
+                        problems.push(format!("{what} and {other} both name {path}"));
+                    }
+                }
+                End::Log(path) => missing_parent(&what, &path, &mut problems),
+                End::Tcp(_) => {}
+            }
+        }
+    }
+    let virtio = cfg.devices.iter().find_map(|d| match &d.device {
+        crate::devices::DeviceModel::VirtioSerial(v) => Some(v),
+        _ => None,
+    }).unwrap_or(&cfg.virtio_serial);
+    if virtio.enabled {
+        let default = [crate::dev::virtio::console::DEFAULT_TCP_PORT];
+        let tcp = virtio.ports.iter().filter_map(|p| p.tcp_port);
+        ports.extend(if virtio.ports.is_empty() { default.to_vec() } else { tcp.collect() }.into_iter().map(|p| ("virtio_serial tcp_port".to_string(), p)));
+    }
+    ports.extend(cfg.port_forward.iter().filter(|f| f.proto == crate::config::ForwardProto::Tcp).map(|f| ("port_forward host_port".to_string(), f.host_port)));
+    let mut seen: BTreeMap<u16, String> = BTreeMap::new();
     for (setting, port) in ports {
         if port == 0 {
             continue;
         }
-        if let Some(other) = seen.insert(port, setting) {
+        if let Some(other) = seen.insert(port, setting.clone()) {
             problems.push(format!("{setting} and {other} both use port {port}"));
         }
     }
@@ -149,7 +177,7 @@ pub fn report(path: &str, cfg: &MachineConfig) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{banks_from4, CpuModel};
+    use crate::config::banks_from4;
 
     fn dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("iris-check-{name}-{}", std::process::id()));
@@ -189,9 +217,9 @@ mod tests {
         let cfg = MachineConfig::try_load(d.join("absent.toml").to_str().unwrap()).unwrap();
         let wanted = problems(&cfg);
         // (Both are there if the test is run beside such files.)
-        assert!(wanted.iter().all(|p| p.starts_with("scsi.1 scsi1.raw") || p.starts_with("scsi.4 cdrom4.iso")), "{wanted:?}");
+        assert!(wanted.iter().all(|p| p.starts_with("hdd at hpc3/c0/t1 scsi1.raw") || p.starts_with("cdrom at hpc3/c0/t4 cdrom4.iso")), "{wanted:?}");
         let mut cfg = cfg;
-        cfg.scsi.clear();
+        cfg.devices.clear();
         assert!(problems(&cfg).is_empty());
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -216,23 +244,23 @@ mod tests {
         let d = dir("bad");
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::OctaneIp30;
-        cfg.machine.cpu = CpuModel::R4400;
+        cfg.machine.cpu = Some("r4400".into());
         cfg.banks = banks_from4([128, 0, 0, 0]);
         cfg.prom = d.join("no-prom").to_string_lossy().into_owned();
-        cfg.scsi.clear();
-        cfg.scsi.insert(1, toml::from_str(&format!("path = {:?}", d.join("no-disk").to_str().unwrap())).unwrap());
-        cfg.scsi.insert(2, toml::from_str("path = \"\"").unwrap());
+        cfg.devices.clear();
+        cfg.set_disk(1, toml::from_str(&format!("path = {:?}", d.join("no-disk").to_str().unwrap())).unwrap());
+        cfg.set_disk(2, toml::from_str("path = \"\"").unwrap());
         cfg.serial_log = Some(d.join("nowhere").join("log").to_string_lossy().into_owned());
         cfg.monitor_port = Some(8880);
         let all = problems(&cfg).join("\n");
         for want in [
-            "an Octane has an R10000",
+            "SGI Octane (IP30) takes [machine] cpu = ",
             "prom ",
-            "scsi.1 ",
-            "scsi.2: a disk needs a path",
+            "hdd at xio15/pci0/0/t1 ",
+            "hdd at xio15/pci0/0/t2: a disk needs a path",
             "serial_log ",
             "directory ",
-            "monitor_port and serial_port_a both use port 8880",
+            "serial at serial1 and monitor_port both use port 8880",
         ] {
             assert!(all.contains(want), "no {want:?} in:\n{all}");
         }
@@ -240,23 +268,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// The Indy and Indigo2 run their built-in PROM when `prom` names a file
-    /// that is not there, so `--validate` warns and still passes; a machine
-    /// with no built-in PROM fails.
+    /// A serial entry's TCP port, even a default one, joins the clash check, and each Unix socket has one line.
     #[test]
-    fn a_missing_prom_is_a_warning_where_the_machine_has_its_own() {
+    fn the_serial_ports_join_the_clash_check() {
+        let load = |text: &str| MachineConfig::from_toml_str(&format!("[machine]\nprofile = \"tezro_ip53\"\nl1_port = 8880\n{text}")).unwrap();
+        let mut cfg = load("");
+        assert!(problems(&cfg).iter().any(|p| p == "serial at serial1 and machine.l1_port both use port 8880"), "{:?}", problems(&cfg));
+        cfg.tezro.l1_port = None;
+        assert!(!problems(&cfg).iter().any(|p| p.contains("both use port")), "{:?}", problems(&cfg));
+        cfg.ci = true;
+        cfg.monitor_port = Some(8881);
+        assert!(!problems(&cfg).iter().any(|p| p.contains("both use port")), "under --ci no default end listens: {:?}", problems(&cfg));
+        cfg.ci = false;
+        cfg.monitor_port = None;
+        cfg.virtio_serial.enabled = true;
+        cfg.devices.push(crate::devices::ConfiguredDevice::from_arg("serial@serial1,backend=tcp:8890").unwrap());
+        assert!(problems(&cfg).iter().any(|p| p.starts_with("virtio_serial tcp_port and serial at")), "{:?}", problems(&cfg));
+        cfg.devices = ["serial@serial1", "serial@serial2"].map(|d| crate::devices::ConfiguredDevice::from_arg(&format!("{d},backend=unix:/nowhere/x.sock")).unwrap()).into();
+        let all = problems(&cfg).join("\n");
+        assert!(all.contains("both name /nowhere/x.sock") && all.contains("directory /nowhere does not exist"), "{all}");
+    }
+
+    /// A `prom` the user names must be there, on every machine; "(embedded)" and the
+    /// default ask for the built-in PROM.
+    #[test]
+    fn a_named_prom_must_exist() {
         let mut cfg = MachineConfig::default();
-        cfg.scsi.clear();
+        cfg.devices.clear();
         cfg.prom = "no-such-prom.bin".into();
-        assert!(problems(&cfg).is_empty());
-        assert_eq!(warnings(&cfg).len(), 1, "{:?}", warnings(&cfg));
-        assert!(warnings(&cfg)[0].contains("built-in PROM"));
-        assert_eq!(report("indy.toml", &cfg), 0);
+        assert!(problems(&cfg).iter().any(|p| p.starts_with("prom ")), "{:?}", problems(&cfg));
+        assert_eq!(report("indy.toml", &cfg), 1);
         cfg.machine.profile = MachineProfile::OctaneIp30;
-        cfg.machine.cpu = CpuModel::R10000;
+        cfg.machine.cpu = Some("r10000".into());
         cfg.banks = banks_from4([128, 0, 0, 0]);
-        assert!(warnings(&cfg).is_empty());
         assert!(problems(&cfg).iter().any(|p| p.starts_with("prom ")));
+        cfg.prom = "(embedded)".into();
+        assert!(problems(&cfg).is_empty(), "{:?}", problems(&cfg));
+    }
+
+    /// The audio card with `no_audio` set is present and silent; that
+    /// is worth saying, and not an error.
+    #[test]
+    fn the_tezro_audio_card_with_no_audio_is_a_warning() {
+        let mut cfg = MachineConfig::default();
+        cfg.machine.profile = MachineProfile::TezroIp53;
+        cfg.set_device("ice1724", true);
+        assert!(warnings(&cfg).is_empty());
+        cfg.no_audio = true;
+        assert!(warnings(&cfg).iter().any(|w| w.contains("plays to nowhere")), "{:?}", warnings(&cfg));
+        cfg.set_device("ice1724", false);
+        assert!(warnings(&cfg).is_empty());
     }
 
     /// A scratch volume only needs its directory and an empty CD-ROM tray is
@@ -266,13 +327,13 @@ mod tests {
         let d = dir("lenient");
         let mut cfg = MachineConfig::default();
         cfg.machine.profile = MachineProfile::OctaneIp30;
-        cfg.machine.cpu = CpuModel::R10000;
+        cfg.machine.cpu = Some("r10000".into());
         cfg.banks = banks_from4([128, 0, 0, 0]);
         cfg.prom = d.join("absent-prom").to_string_lossy().into_owned();
         assert!(problems(&cfg).iter().any(|p| p.starts_with("prom ")), "{:?}", problems(&cfg));
-        cfg.scsi.clear();
-        cfg.scsi.insert(1, toml::from_str(&format!("scratch = true\npath = {:?}", d.join("scratch.img").to_str().unwrap())).unwrap());
-        cfg.scsi.insert(4, toml::from_str("cdrom = true").unwrap());
+        cfg.devices.clear();
+        cfg.set_disk(1, toml::from_str(&format!("scratch = true\npath = {:?}", d.join("scratch.img").to_str().unwrap())).unwrap());
+        cfg.set_disk(4, toml::from_str("cdrom = true").unwrap());
         cfg.prom = file(&d, "prom");
         assert_eq!(problems(&cfg), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&d);

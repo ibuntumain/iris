@@ -1,4 +1,6 @@
 #![allow(dead_code, unused_variables, unused_imports)]
+// `regs!` recurses once per constant, and the Hub register file has 133.
+#![recursion_limit = "256"]
 
 #[cfg(all(feature = "lightning", feature = "developer"))]
 compile_error!(
@@ -49,15 +51,11 @@ compile_error!(
 
 #[cfg(feature = "r5ksc_triton")]
 compile_error!(
-    "`r5ksc_triton` models the O2's on-die R5000 L2, not a machine IRIS \
-     emulates (IRIS targets Indy/Indigo2; an Indy R5000 board has the \
-     external R4600SC-style secondary cache instead — that's `r5ksc`, which \
-     is ALSO currently broken and separately refused below). It's also \
-     unfinished on its own terms: `cargo test --features r5ksc_triton` \
-     fails mips_cache_v2::tests::cache_op_index_inv_l1i. Refusing to build \
-     rather than silently shipping a broken cache model for a machine this \
-     emulator doesn't target. See src/cpu/mips_cache_v2.rs and \
-     clanker/cpu/r5k-l1i-cache-bugs.md."
+    "`r5ksc_triton` is an unfinished O2/Triton R5000 secondary-cache model. \
+     It is not the cache used by the supported O2 profile and cannot be \
+     enabled: cache_op_index_inv_l1i fails with this model. The separate \
+     external R5000 secondary-cache model (`r5ksc`) is also disabled. See \
+     iris-cpu/src/mips_cache_v2.rs and clanker/cpu/r5k-l1i-cache-bugs.md."
 );
 
 #[cfg(feature = "r5ksc")]
@@ -66,7 +64,7 @@ compile_error!(
      R5000 board has) does not currently work: `cargo test --features \
      r5ksc` fails mips_cache_v2's L1I tests. There is currently no working \
      R5000 secondary-cache configuration. Refusing to build rather than silently \
-     shipping a broken cache model. See src/cpu/mips_cache_v2.rs and \
+     shipping a broken cache model. See iris-cpu/src/mips_cache_v2.rs and \
      clanker/cpu/r5k-l1i-cache-bugs.md. The R5000 without a secondary \
      cache (`--cpu r5000`) is unaffected."
 );
@@ -142,8 +140,6 @@ pub mod build_features {
             ("pcap", cfg!(feature = "pcap")),
             ("ci_clock", cfg!(feature = "ci_clock")),
             ("developer", cfg!(feature = "developer")),
-            ("developer_ip7", cfg!(feature = "developer_ip7")),
-            ("debug_cache", cfg!(feature = "debug_cache")),
             ("jitv2_lockstep", cfg!(feature = "jitv2_lockstep")),
             ("jitv2_smc_check", cfg!(feature = "jitv2_smc_check")),
             ("fetchverify", cfg!(feature = "fetchverify")),
@@ -161,90 +157,124 @@ pub mod build_features {
     }
 }
 
+// The bottom layer lives in iris-base; these keep its modules at their old
+// paths (`crate::traits`, `crate::cpu::smp`, `crate::dev::gl`, ...).
+#[macro_use]
+extern crate iris_base;
+pub use iris_base::{
+    chunk_store, clock, gfifo, gpu_fault, host_simd, hptimer, hptimer_tests, irq, locks,
+    platform, select_pattern, sync, trace_sink, trace_writer, traits,
+};
+#[cfg(feature = "perfetto")]
+pub use iris_base::perfetto;
+pub use iris_base::{PfBits, PfLevel, PfValue};
+pub use iris_base::{pf_begin, pf_bits, pf_counter, pf_end, pf_instant, pf_level, pf_scope, pf_value};
+pub use iris_base::{dlog, dlog_dev, dlog_unconditional, notice};
+#[cfg(test)]
+pub(crate) use iris_base::test_board;
+
 pub mod validate_config;
 pub mod config;
-pub mod traits;
+pub mod backend;
+pub mod devices;
+pub mod slot_path;
+pub mod topology;
+pub mod tree;
+pub mod identity;
 #[macro_use]
 pub mod devlog;
-pub mod prombin;
-pub mod prombini2;
-pub mod prombinip28;
-pub mod ppmem;
+pub use iris_mem::ppmem;
 pub mod memory_map;
 pub mod machine;
 pub mod workstation;
 /// The SGI O2 (IP32): its bus and devices -- see `docs/o2-ip32.md` (and, for how it was built, `clanker/devices/ip32-o2-bringup-log.md`).
 /// Not yet wired into `Physical`; `ip32_machine` drives the CPU against it.
 pub mod ip32;
-pub mod ip32_screen;
 pub mod ip32_machine;
-/// The SGI Octane (IP30): its bus and machine -- see `docs/Octane/ip30-address-map.md`.
+/// The SGI Octane (IP30): its bus and machine -- see `docs/octane-ip30-address-map.md`.
 pub mod ip30;
 pub mod ip30_machine;
+/// The IP27 node: its processor bus, memory and uncached views. The Origin 200 and
+/// the Origin 2000 and Onyx2 desksides are built from it.
+pub mod ip27;
+pub mod ip27_machine;
+pub mod ip29_machine;
+/// Fuel has an IP34 board and uses the IP35 software platform and processor views.
+pub mod ip35;
+pub mod ip34_machine;
+pub mod ip35_machine;
+pub mod ip53_machine;
+/// Bounded MMIO windows and the sparse map of them the SN machines place in
+/// an address map, and the physical address masks they share.
+pub mod window_map;
+/// The Scalable Node (SN) layer both IP27 and IP35 boards build on: nodes, their memory and uncached views.
+pub mod sn;
 pub mod machine_state;
-pub mod platform;
-pub mod physical;
+pub use iris_mem::physical;
 pub mod ip22_bus;
 pub mod monitor;
-pub mod locks;
+pub mod console_edit;
+#[cfg(feature = "tui")]
+pub mod tui;
 pub mod net;
 pub mod bench_report;
 pub mod benchsuite;
 pub mod bench_runner;
+pub mod junit;
+pub mod guest_steps;
 pub mod cow_disk;
 pub mod chd_disk;
 pub mod block_node;
+pub mod http_disk;
 pub mod scsi;
 pub mod scsi_monitor;
-pub mod irq;
 pub mod host_audio;
 pub mod pci;
+pub mod xtalk;
+// The emulator's own window; on iOS the app around it draws the picture.
+#[cfg(not(target_os = "ios"))]
 pub mod ui;
-pub mod cpu;
+pub use iris_cpu as cpu;
+pub use iris_cpu::with_cpu;
+/// The environment-variable registry, for hosts that embed iris (iris-gui
+/// turns `IRIS_EXIT_ON_POWEROFF` and `IRIS_GFX_JIT` off through it).
+pub use iris_env as env_vars;
 pub mod dev;
-pub mod gfifo;
-pub mod trace_writer;
-pub mod gfx_display;
+#[cfg(feature = "wgpu")]
+pub use iris_display::wgpu;
+pub use iris_display::{disp, display, gfx_display, status, vga_font};
 pub mod hostinput;
 pub mod keysym;
 pub mod vnc;
-pub mod compositor;
-pub mod gl_compositor;
-pub mod headless_gl;
-pub mod debug_overlay;
-pub mod disp;
-pub mod exp;
+pub mod ports;
+pub use iris_cpu::exp;
 pub mod gdb_stub;
 pub mod snapshot;
 pub mod sgi_vh;
-pub mod elf;
-pub mod chunk_store;
+pub use iris_base::elf;
 pub mod validate;
 pub mod registry;
-pub mod thread_affinity;
+pub use iris_base::thread_affinity;
 pub mod perf_monitor;
 pub mod ci;
-pub mod hptimer;
-pub mod hptimer_tests;
-pub mod vga_font;
 pub mod video_source;
 pub mod ultra_proto;
 pub mod crash_diag;
 mod nv_storage;
-pub mod hwwatch;
-#[macro_use]
-mod perfetto_macros;
-pub use perfetto_macros::{PfBits, PfLevel, PfValue};
-#[cfg(feature = "perfetto")]
-pub mod perfetto;
 
 #[cfg(test)]
 mod display_stop_tests;
 #[cfg(test)]
 mod platform_profile_tests;
 #[cfg(test)]
+mod vpro_attach_tests;
+#[cfg(all(test, feature = "wgpu"))]
+mod newport_tests;
+#[cfg(test)]
 mod exit_persistence_tests;
+#[cfg(test)]
+mod chime_tests;
 #[cfg(test)]
 mod block_node_sync_bench;
 #[cfg(test)]
-pub(crate) mod test_board;
+pub(crate) mod test_temp;

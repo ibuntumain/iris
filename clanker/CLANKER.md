@@ -3,10 +3,12 @@
 `CLAUDE.md` and `AGENTS.md` at the repository root are links to this file.
 Paths below are relative to the repository root.
 
-IRIS is an SGI Indy (IP24) and Indigo2 (IP22/IP28) emulator written in Rust, with an
-R4400, R5000, or R10000 CPU selected at runtime. It boots IRIX 6.5 and 5.3 to a usable
-system (shell, networking, X11). It is **not** cycle-accurate
-— IRIX doesn't need it and accuracy would only make it slower.
+IRIS is an SGI workstation and server emulator written in Rust. Its twelve
+profiles cover Indy (IP24), Indigo2 (IP22/IP28), O2 (IP32), Octane (IP30),
+Origin 200 (IP29), Origin 2000/Onyx2 (IP27), Fuel (IP34), Tezro (IP53), and
+Origin 3200/Onyx 3000 (IP35). R4400 through R16000 CPUs are selected at
+runtime from each profile's module table. It runs IRIX 6.5 and 5.3, with
+boot/desktop support varying by profile. It is **not** cycle-accurate.
 
 ## Two kinds of documentation
 
@@ -18,10 +20,16 @@ Know which one you are reading and which one you are writing.
 `TESTING.md`, `iris-gui-README.md`, `CHANGELOG.md`, and in `docs/` the
 per-device guides, the design records, the references we aggregated from
 datasheets, SGI sources, MAME and the BSDs (`interrupt_map.md`,
-`docs/Indy/*.md`), and the datasheets themselves (PDFs). They describe the
+`docs/dev/*.md`), and the datasheets themselves (PDFs in `docs/datasheets/`). They describe the
 emulator as it is, in prose a newcomer can follow. When you change behaviour
 they describe, update them, and keep them readable: no session logs, no
 "I tried X", no agent shorthand.
+
+**`CHANGELOG.md` entries** are for someone deciding whether to update. One
+bullet per change, one or two lines: what a user or developer now sees, and on
+which machines. No mechanism, no reasoning, no test list. That is the commit's
+job; link a hash if it helps. Internal refactors with no visible effect get no
+entry.
 
 **For agents** (`clanker/`): findings, gotchas, investigation logs,
 measurements, plans and task briefs, the backlog, skills and the MCP server.
@@ -61,12 +69,13 @@ found or what to watch out for while changing code, it goes in `clanker/`.
 | `clanker/cpu/`, `jitv2/` | CPU architecture findings; the MIPS JIT |
 | `clanker/devices/`, `scsi/`, `net/`, `video/` | device models, storage, the NAT stack and its services, VINO/IndyCam |
 | `clanker/vnc/` | the VNC server, the host input layer (`screen`/`ptr`/`key`) and pointer steering |
-| `clanker/rex3/`, `gr2/`, `mgras/`, `odyssey/`, `hostgl/` | graphics boards and host GL (`odyssey/` is references only) |
+| `clanker/rex3/`, `gr2/`, `mgras/`, `odyssey/`, `hostgl/`, `wgpu/` | graphics boards, host GL and the host-GPU raster path (`odyssey/` is references only) |
 | `clanker/gui/`, `macos/` | front-ends and platform packaging |
 | `clanker/snapshot/`, `perf/`, `testing/`, `build/` | snapshots and `iris-ci`, host performance, test harnesses, builds |
 | `clanker/irix/` | the guest: install guide (`irix-install.md`), network setup, shell quirks |
 | `clanker/plans/` | plans, task briefs and reviews; each has its own status line |
 | `clanker/TODO.md` | the feature-completion backlog |
+| `clanker/env.md` | every environment variable iris reads, generated from `iris-env/src/vars.rs` |
 | `clanker/skills/` | agent skills (see below) |
 | `clanker/iris_mcp.py` | MCP server exposing the monitor as tools |
 
@@ -95,10 +104,15 @@ references as `clanker/...`.
   subcommands), update `debug.md` in the same change. It is the reference
   people and agents use; a command missing from it does not exist for them.
   Update `clanker/iris_mcp.py` too if an MCP tool wraps the command.
-- **Architecture**: when you change a trait in `src/traits.rs`, the threading
+- **Architecture**: when you change a trait in `iris-base/src/traits.rs`, the threading
   of a device, the locking scheme, the GFIFO, or how jitv2 publishes and
   invalidates code, update `HACKING.md`.
 - **Configuration and features**: `FEATURES.md` and `HELP.md`.
+- **Environment variables**: add or change them only in `iris-env/src/vars.rs`
+  and read them through its statics, never `std::env::var`; then regenerate
+  `clanker/env.md` (`cargo run -p iris-env > clanker/env.md`). Name them
+  `IRIS_<AREA>_<WHAT>`; a switch that is on by default is turned off with `0`,
+  never named `NO_`.
 
 ## Inspecting a running machine
 
@@ -133,7 +147,7 @@ Start with `debug.md`. In short:
 | Skill | Use it for |
 |---|---|
 | `irix-guest-loop` | running commands in the IRIX guest: boot, telnet, NFS share, autologin, MIPSpro builds, library testing, shutdown |
-| `irix-gfx-loop` | graphics debugging on Newport (REX3), GR2 and IMPACT: test programs, monitor traces, pixel checks, recordings, offline replay, input injection |
+| `irix-gfx-loop` | graphics debugging on Newport (REX3), GR2, IMPACT, the O2 and VPro: test programs, monitor traces, pixel checks, recordings, offline replay, input injection |
 | `irix-inst-packaging` | building and testing IRIX inst packages, tardists and patches |
 | `irix-kernel-debug` | debugging the guest kernel from the monitor: symbols, boot verbosity, panics, kernel breakpoints, device discovery |
 
@@ -177,7 +191,7 @@ plain files, so agents will not find the skills; point your agent at
 
 ```
 cargo run --release                                       # interpreter
-cargo run --release --features lightning,gpujit           # recommended for speed (gpujit = rex-jit,gr4-jit,gr2-jit)
+cargo run --release --features lightning,gpujit           # recommended for speed (gpujit = rex-jit,gr4-jit,gr2-jit,crm-jit)
 cargo run --release --features jitv2,gpujit               # enable MIPS JIT v2 (experimental)
 cargo run --release -- --cpu r5000                        # CPU is a runtime choice, not a feature
 cargo run -p iris-gui --release                           # GUI front-end
@@ -189,8 +203,9 @@ build.
 
 Binaries: `iris` (the emulator), `iris-ci` (CI/automation socket client),
 `iris-bench` (benchmark driver), `coffdump`, `mkvh` (SGI volume headers),
-`chd-extract` (`chd`), `jitv2-analyze`/`jitv2-verify`/`jitv2-pcp-dump`
-(`jitv2`), and `iris-gui` in the workspace. Feature flags are documented in
+`chd-extract`, `jitv2-analyze`/`jitv2-verify`/`jitv2-pcp-dump` (`jitv2`), and
+in the workspace `iris-gui` and `iris-prom` (downloads, packs, shows and
+extracts the built-in PROMs in `data/proms`). Feature flags are documented in
 `FEATURES.md`.
 
 ## Testing and benchmarking
@@ -204,7 +219,8 @@ Binaries: `iris` (the emulator), `iris-ci` (CI/automation socket client),
 - `bench/` — bare-metal benchmark suite. "How fast is this build, and is it
   still right after ten million of them." Reports throughput, guest MIPS and an
   accuracy score per kernel; `iris-bench matrix` sweeps R4400/R5000 x
-  interpreter/jitv2. Read `clanker/testing/benchmark-suite-gotchas.md` before
+  interpreter/jitv2, plus R4400 `lightning` cells and interpreter cells for
+  the R10000 family. Read `clanker/testing/benchmark-suite-gotchas.md` before
   adding a kernel — the accuracy check catches endianness, uninitialised
   memory and out-of-bounds reads, and every one of those has already happened.
 - Both share `cpu-tests/harness` (toolchain probe, SCC console, startup and

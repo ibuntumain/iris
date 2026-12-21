@@ -1,7 +1,9 @@
-//! SGI Octane onboard RAD audio (PCI 10a9:0005, revision 0xc0) on Bridge
-//! slot 3.
+//! SGI RAD1 audio (PCI 10a9:0005): the Octane's onboard part (revision
+//! 0xc0) on Bridge slot 3, and the Onyx2 BaseIO-G's MediaIO daughtercard
+//! (revision 0x70, [`RAD1_REVISION_MEDIAIO`]) at PCI device 7. The register
+//! offsets and fixed words live in `regs.rs`.
 //!
-//! This is the Octane variant of our RAD1 model: the register file the
+//! The model covers the register file the
 //! driver's start-up programs, the free-running UST counter and its control
 //! word, the DMA descriptor words, status-DMA control and the analog output
 //! enable. Behaviour that no source establishes is kept as the model
@@ -16,9 +18,9 @@
 //! * The start-up words, the AES3 subcode window and the descriptor bank
 //!   store what was written and return it. No reset values or masks are
 //!   established beyond zero; the few writes the model refuses (see
-//!   [`Rad1::write`]) are refused because no supported guest makes them.
+//!   `Inner::write`) are refused because no supported guest makes them.
 //! * The analog input and output run at the rates their clock generators
-//!   (0 and 1) are programmed for; see [`Rate`]. Until a guest programs
+//!   (0 and 1) are programmed for; see `Rate`. Until a guest programs
 //!   one, its rate is 44.1 kHz: the power-on rate is unknown.
 //! * The engines move frames at the sample rate. Frames are moved when
 //!   something looks (a position or status read, a status completion) and,
@@ -28,13 +30,13 @@
 //!   silence: host audio input is not connected.
 //! * Output plays as the model's mixer does: each ring frame is two
 //!   little-endian words, left then right, each a 24-bit signed sample in
-//!   bits [23:0]; the host sample is bits [23:8]. The channel order and the
-//!   use of bits [23:8] are the model's inference, not confirmed.
+//!   bits \[23:0\]; the host sample is bits \[23:8\]. The channel order and the
+//!   use of bits \[23:8\] are the model's inference, not confirmed.
 //! * The AES3 subcode channel runs at 48000/192 Hz with empty records: no
 //!   capture times them, the rate is inferred from the record layout.
 //! * UST ticks every 960 ns, a selected board policy; the physical rate is
 //!   unmeasured.
-//! * The sample clock, UST and status schedule run on host wall time, less
+//! * The sample clock, UST, output pump and status schedule run on the machine clock, less
 //!   the time the machine was stopped; they are not tied to the emulated
 //!   CPU's progress.
 //! * Hold-up approximation, an emulator policy with no hardware
@@ -42,14 +44,26 @@
 //!   interval late means the host held up the timer thread that also
 //!   delivers the clock interrupt IRIX refills the ring from, so the card's
 //!   clock is set back to the completion's due time (see
-//!   [`Inner::absorb_stall`]). The clock, output rate and UST fall behind
-//!   wall time by the hold-ups; on-time completions win 1/32 of an interval
-//!   back each, and at most 200 ms is held back. Time the guest has read is
-//!   never taken back.
+//!   [`CardClock::absorb_stall`]). Register accesses and the timer's
+//!   rescheduling are held back the same way. The clock, output rate and UST
+//!   fall behind wall time by the hold-ups; on-time completions win 1/32 of
+//!   an interval back each, and at most 200 ms is held back. Time the guest
+//!   has read is never taken back.
 //! * The relay (0x88 = 2) and DAC (0x8c = 3) mute words silence the host
 //!   output while the transfer runs on. That they mute is inferred from
 //!   when the PROM, IRIX and Linux write them; the power-on state is
-//!   unknown and taken as not muted.
+//!   unknown and taken as not muted. The Onyx2's MediaIO card does not
+//!   take them as mutes: IRIX shifts serial words out through 0x8c and 0x88
+//!   there and rewrites 0x8c with 2 and 3 in turn about once a second.
+//! * The counter at 0x30 starts on the control word at 0x40 on the Octane
+//!   card: the values the Octane driver writes are 0x0e then 0x0a to enable
+//!   and 0x02 to disable. Reading them as hold, run and stop, and taking run
+//!   only after hold, is the model's; no source gives the bits' meaning. The
+//!   MediaIO card's driver never writes the control word and needs the
+//!   counter to advance, so there it runs from reset and a card reset does
+//!   not stop it.
+//! * Registers no source gives a meaning (see the `REG_UNSOURCED_*` names)
+//!   store what is written and read it back.
 //! * A BAR0 access the model does not recognise is logged and reads zero.
 //!   The model fails the bus access instead, which the PCI bus layer here
 //!   cannot express.
@@ -57,151 +71,76 @@
 //! Ported from hw/audio/sgi-rad1-audio.c in jamesbraid/qemu-sgi-origami.
 
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 use parking_lot::Mutex;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use crate::config::AudioConfig;
+use crate::dev::audio_dump::AudioDump;
+use crate::dev::host_pcm::{CardClock, Sink, PCM_CHANNELS};
 use crate::devlog::LogModule;
-use crate::host_audio::{HostOut, Resampler};
-use crate::hptimer::{TimerId, TimerManager, TimerReturn};
+use crate::host_audio::{Meter, Output, Skip};
+use crate::hptimer::{Timer, TimerManager};
 use crate::snapshot::{field, field_bool, field_u32, field_u32s, field_u64, field_u64_vec, field_u64s, field_u8, StateTable};
 use crate::traits::{Device, Saveable};
-use crate::pci::{Bar, PciBusDevice, PciConfig, PciDma};
+use crate::pci::{Bar, PciConfig, PciFunction, PciFunctionState};
 
 pub const PCI_VENDOR_SGI: u16 = 0x10a9;
 pub const PCI_DEVICE_RAD1: u16 = 0x0005;
 pub const RAD1_REVISION: u8 = 0xc0;
+/// The revision byte of the RAD1 on the Onyx2's MediaIO daughtercard: IRIX
+/// lists it as "RAD revision 7.0", the Octane's onboard part as 12.0.
+pub const RAD1_REVISION_MEDIAIO: u8 = 0x70;
 /// "Not defined" (base class 0), as the model has it.
 const PCI_CLASS_NOT_DEFINED: u32 = 0;
 pub const BAR0_SIZE: u32 = 0x2000;
 
-const REG_UST_COUNTER: u32 = 0x30;
-const REG_UST_CONTROL: u32 = 0x40;
-const REG_AES_INPUT_CTRL: u32 = 0x48;
-const REG_ANALOG_INPUT_CTRL: u32 = 0x4c;
-const REG_ANALOG_OUT_EN: u32 = 0x58;
-const REG_STATUS_DMA_CTRL: u32 = 0x5c;
-const REG_CLOCKGEN_CTRL: u32 = 0xa0;
-const REG_CLOCKGEN_REM: u32 = 0xa4;
-/// Four master-clock selects, one per clock generator, generator 3 first.
-const REG_CLOCKGEN_MUX_FIRST: u32 = 0xa8;
-const REG_CLOCKGEN_MUX_LAST: u32 = 0xb4;
+mod regs;
+use regs::*;
 
-const POS_FIRST: u32 = 0x04;
-const POS_LAST: u32 = 0x2c;
 const POS_WORDS: usize = ((POS_LAST - POS_FIRST) / 4 + 1) as usize;
 
-const DMA_BANK_FIRST: u32 = 0x400;
-const DMA_BANK_LAST: u32 = 0x528;
 const DMA_BANK_WORDS: usize = ((DMA_BANK_LAST - DMA_BANK_FIRST) / 4 + 1) as usize;
 
-/// A descriptor set is three registers (address low, address high, control)
-/// for set A, then the same for set B.
-type RingRegs = [u32; 6];
-const RING_STATUS: RingRegs = [0x500, 0x528, 0x504, 0x4b4, 0x4b8, 0x4bc];
-const RING_INPUT: RingRegs = [0x4d0, 0x510, 0x4d4, 0x400, 0x404, 0x408];
-const RING_OUTPUT: RingRegs = [0x4f8, 0x524, 0x4fc, 0x40c, 0x410, 0x414];
-const RING_AES_SUB: RingRegs = [0x4e0, 0x518, 0x4e4, 0x448, 0x44c, 0x450];
-const RINGS: [RingRegs; 4] = [RING_STATUS, RING_INPUT, RING_OUTPUT, RING_AES_SUB];
-
-/// The start-up words: stored and read back. Unsupported interfaces stay
-/// disabled (see the refused values in [`Rad1::write`]).
-const STARTUP_OFFSETS: [u32; 26] = [
-    0x44, 0x48, 0x4c, 0x50, 0x54, 0x70, 0x74, 0x78, 0x7c, 0x80, 0x88, 0x8c, 0x90, 0xa0, 0xa4,
-    0xa8, 0xac, 0xb0, 0xb4, 0xb8, 0xbc, 0x4c0, 0x4c8, 0x4d8, 0x4e8, 0x4f0,
-];
-
-const SUBCODE_FIRST: u32 = 0x1000;
-const SUBCODE_LAST: u32 = 0x1218;
 const SUBCODE_WORDS: usize = ((SUBCODE_LAST - SUBCODE_FIRST) / 8 + 1) as usize;
 
-const ENABLE_BIT: u32 = 1;
-const SUBCODE_ENABLE_BIT: u32 = 4;
-/// Control word bits 6:3: the index of the next descriptor in the descriptor
-/// RAM (mediaio-rad1-audio, output channel). The old channel-type tags are
-/// those indices.
-const CTRL_NEXT_SHIFT: u32 = 3;
-const CTRL_NEXT_MASK: u32 = 0xf;
-/// Control word bit 2: end of descriptor; the transfer stops after it.
-const CTRL_EOD: u32 = 4;
 /// The descriptor RAM: 16 entries of three words from 0x400, all stored. A
 /// link to an entry still all zero is in no source and stops the output (see
 /// [`State::descriptor_end`]).
 const DESC_RAM_ENTRY_BYTES: u32 = 12;
 const DESC_RAM_ENTRIES: u32 = 16;
 const DESC_RAM_LAST: u32 = DMA_BANK_FIRST + DESC_RAM_ENTRIES * DESC_RAM_ENTRY_BYTES - 4;
-/// The analog output's enable register: bit 0 starts the channel, bit 29 or
-/// 30 picks generator 1 or 2 (mediaio-rad1-audio, output channel). The
-/// "bit 28 + n" pattern is inferred from those two; other bits are unknown.
-const OUT_SELECT_GEN1: u32 = 1 << 29;
-const OUT_SELECT_GEN2: u32 = 1 << 30;
-/// The relay (0x88) and DAC (0x8c) mute words: the values the Octane PROM
-/// and IRIX write. Other values change no mute state.
-const REG_RELAY: u32 = 0x88;
-const REG_DAC_MUTE: u32 = 0x8c;
-const RELAY_RELEASE: u32 = 3;
-const RELAY_MUTE: u32 = 2;
-const DAC_MUTE: u32 = 3;
-const DAC_UNMUTE: u32 = 2;
-const CTRL_LEN_SHIFT: u32 = 7;
-const CTRL_LEN_MASK: u32 = 0x1ff_ffff;
-const DMA_UNIT_BYTES: u64 = 128;
 /// Largest ring walked; only stops a garbage control word naming gigabytes.
 const DMA_MAX_BYTES: u64 = 1 << 20;
 
-const STATUS_START: u32 = 0x40003;
-const STATUS_ONESHOT_START: u32 = 0x40001;
-const STATUS_STOP: u32 = 0x1fffc;
-
 const UST_NS_PER_TICK: i64 = 960;
-/// Most of the card's clock held back for hold-ups, and the share of an
-/// interval won back per on-time completion (see [`Inner::absorb_stall`]).
-const STALL_MAX_NS: i64 = 200_000_000;
-const STALL_REPAY_DIV: i64 = 32;
-
 const NS_PER_SEC: u64 = 1_000_000_000;
 /// The rate of a clock generator no guest has programmed.
 const FREQ_ANALOG: u64 = 44100;
-/// The WAV capture's rate.
-const WAV_RATE: u32 = 44100;
 const FREQ_AES_SUB: u64 = 48000 / 192;
 /// Ring bytes moved per DMA access; a whole number of frames of any type.
 const CHUNK_BYTES: u64 = 1024;
 /// How often the pump moves output frames to the host.
-const PUMP_MS: u64 = 10;
+const PUMP_NS: u64 = 10_000_000;
 const POS_FIELD_MASK: u32 = 0x3fff;
 const UST_LATCH_MASK: u32 = 0x3_ffff;
 
-/// Status-DMA descriptor slots: 0x80 bytes apart, at most 0x80 of them.
-const SLOT_STRIDE: u64 = 0x80;
-const SLOT_MAX: u64 = 0x80;
-const SLOT_LIMIT_BASE: i64 = 0x78;
-const SLOT_MIRROR_OFFSET: u64 = 0x40;
-const SLOT_FLAGS_OFFSET: u64 = 0x78;
-const SLOT_DONE_OFFSET: u64 = 0x7c;
-/// Done, with the AES3 "no input connected" bit set.
-const SLOT_DONE_WORD: u32 = 0x8000_0000 | 0x0008_0000;
 const STATUS_CLOCK_HZ: u64 = 33_000_000;
-const STATUS_INTERVAL_SHIFT: u32 = 2;
-const STATUS_INTERVAL_MASK: u32 = 0x7fff;
 
-/// A 16-bit host sample sits in bits [23:8] of its 24-bit ring sample.
+/// A 16-bit host sample sits in bits \[23:8\] of its 24-bit ring sample.
 const SAMPLE_SHIFT: u32 = 8;
-/// Words a host frame carries: the mixer takes two channels.
-const PCM_CHANNELS: usize = 2;
 /// The analog rings' words per frame.
 const ANALOG_WORDS: usize = 2;
 
-/// One ring word's 24-bit sample as a 16-bit host sample, bits [23:8].
+/// One ring word's 24-bit sample as a 16-bit host sample, bits \[23:8\].
 fn word_to_sample(word: u32) -> i16 {
     (word >> SAMPLE_SHIFT) as i16
 }
 
-/// One 16-bit host sample as a ring word: bits [23:8], sign-extended
-/// through [31:24], bits [7:0] zero.
+/// One 16-bit host sample as a ring word: bits \[23:8\], sign-extended
+/// through \[31:24\], bits \[7:0\] zero.
 fn sample_to_word(sample: i16) -> u32 {
     (i32::from(sample) << SAMPLE_SHIFT) as u32
 }
@@ -292,124 +231,6 @@ impl Rate {
     }
 }
 
-/// Where decoded output goes: the host stream (through the shared resampler),
-/// an optional 44.1 kHz WAV file of what the card played, and for tests a
-/// plain buffer of the card's own frames.
-struct Sink {
-    host: Option<(HostOut, Resampler)>,
-    /// When the host stream was last tried and failed to open.
-    host_failed_at: Option<Instant>,
-    wav: Option<Wav>,
-    tap: Option<Arc<Mutex<Vec<i16>>>>,
-}
-
-/// How long to wait before trying to open the host stream again.
-const HOST_RETRY: Duration = Duration::from_secs(1);
-
-impl Sink {
-    /// Whether the host stream, wanted but not open, is due another try.
-    fn host_retry_due(&self, now: Instant) -> bool {
-        self.host.is_none() && self.host_failed_at.is_none_or(|t| now.duration_since(t) >= HOST_RETRY)
-    }
-
-    /// Play stereo frames the card produced at `rate` Hz. A muted output
-    /// still moves the ring; the host and the WAV get silence. Returns the
-    /// host ring's free and total samples.
-    fn play(&mut self, pcm: &[i16], rate: u32, muted: bool) -> Option<(usize, usize)> {
-        let silence;
-        let host_pcm = if muted {
-            silence = vec![0i16; pcm.len()];
-            &silence[..]
-        } else {
-            pcm
-        };
-        if let Some((out, rs)) = self.host.as_mut() {
-            if rs.in_rate != rate {
-                *rs = Resampler::new(rate, out.stream_rate);
-            }
-            for p in host_pcm.chunks_exact(PCM_CHANNELS) {
-                rs.push(p[0], p[1], &mut out.producer);
-            }
-        }
-        if let Some(w) = self.wav.as_mut() {
-            w.play(host_pcm, rate);
-        }
-        if let Some(t) = self.tap.as_ref() {
-            t.lock().extend_from_slice(pcm);
-        }
-        self.host.as_ref().map(|(out, _)| (out.producer.slots(), out.producer.buffer().capacity()))
-    }
-}
-
-/// A 44.1 kHz stereo 16-bit WAV of the output, converted from the card's
-/// rate, its sizes rewritten after every append so a file from a killed run
-/// still plays. A debugging aid: `IRIS_OCTANE_AUDIO_WAV`.
-struct Wav {
-    file: std::fs::File,
-    data_bytes: u32,
-    rs: Resampler,
-}
-
-impl Wav {
-    fn create(path: &std::ffi::OsStr) -> Option<Self> {
-        let file = std::fs::File::create(path).ok()?;
-        let mut w = Self { file, data_bytes: 0, rs: Resampler::new(WAV_RATE, WAV_RATE) };
-        w.header().ok()?;
-        Some(w)
-    }
-
-    /// Append frames the card produced at `rate` Hz.
-    fn play(&mut self, pcm: &[i16], rate: u32) {
-        if self.rs.in_rate != rate {
-            self.rs = Resampler::new(rate, WAV_RATE);
-        }
-        if self.rs.passthrough() {
-            self.append(pcm);
-            return;
-        }
-        // The resampler writes into a ring; take its output back out.
-        let frames = pcm.len() / PCM_CHANNELS;
-        let room = (frames * WAV_RATE as usize / rate.max(1) as usize + 2) * PCM_CHANNELS;
-        let (mut prod, mut cons) = rtrb::RingBuffer::<i16>::new(room);
-        for p in pcm.chunks_exact(PCM_CHANNELS) {
-            self.rs.push(p[0], p[1], &mut prod);
-        }
-        let out: Vec<i16> = std::iter::from_fn(|| cons.pop().ok()).collect();
-        self.append(&out);
-    }
-
-    fn header(&mut self) -> std::io::Result<()> {
-        use std::io::{Seek, SeekFrom, Write};
-        let rate = WAV_RATE;
-        let mut h = Vec::with_capacity(44);
-        h.extend_from_slice(b"RIFF");
-        h.extend_from_slice(&(36 + self.data_bytes).to_le_bytes());
-        h.extend_from_slice(b"WAVEfmt ");
-        h.extend_from_slice(&16u32.to_le_bytes());
-        h.extend_from_slice(&1u16.to_le_bytes());
-        h.extend_from_slice(&(PCM_CHANNELS as u16).to_le_bytes());
-        h.extend_from_slice(&rate.to_le_bytes());
-        h.extend_from_slice(&(rate * 4).to_le_bytes());
-        h.extend_from_slice(&4u16.to_le_bytes());
-        h.extend_from_slice(&16u16.to_le_bytes());
-        h.extend_from_slice(b"data");
-        h.extend_from_slice(&self.data_bytes.to_le_bytes());
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(&h)?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
-    }
-
-    fn append(&mut self, pcm: &[i16]) {
-        use std::io::Write;
-        let bytes: Vec<u8> = pcm.iter().flat_map(|s| s.to_le_bytes()).collect();
-        if self.file.write_all(&bytes).is_ok() {
-            self.data_bytes = self.data_bytes.wrapping_add(bytes.len() as u32);
-            let _ = self.header();
-        }
-    }
-}
-
 /// Channel types, as indices into [`State::chan`]. Only the three the
 /// Octane supports are modelled.
 const CH_IN: usize = 0;
@@ -444,25 +265,21 @@ struct ChanInfo {
     slot_ptr: u64,
 }
 
-/// Pointer words in a status slot for the channel types the Octane does not
-/// run: written as zero.
-const SLOT_PTR_UNUSED: [u64; 5] = [0x00, 0x08, 0x18, 0x28, 0x30];
-
 const CHAN_INFO: [ChanInfo; NUM_CH] = [
     ChanInfo {
         name: "analog input", ring: RING_INPUT, tag: 0, frame_bytes: 8, enable_bit: ENABLE_BIT,
-        output: false, clockgen: Some(0), freq: 0, pos_a: 0x14, pos_a_shift: 18, pos_b: 0x18,
-        pos_b_shift: 18, pos_b_parent: false, slot_ptr: 0x10,
+        output: false, clockgen: Some(0), freq: 0, pos_a: REG_POS_ANALOG_IN_A, pos_a_shift: 18, pos_b: REG_POS_ANALOG_B,
+        pos_b_shift: 18, pos_b_parent: false, slot_ptr: SLOT_PTR_ANALOG_IN,
     },
     ChanInfo {
         name: "analog output", ring: RING_OUTPUT, tag: 1, frame_bytes: 8, enable_bit: ENABLE_BIT,
-        output: true, clockgen: Some(1), freq: 0, pos_a: 0x2c, pos_a_shift: 18, pos_b: 0x18,
-        pos_b_shift: 4, pos_b_parent: false, slot_ptr: 0x38,
+        output: true, clockgen: Some(1), freq: 0, pos_a: REG_POS_ANALOG_OUT_A, pos_a_shift: 18, pos_b: REG_POS_ANALOG_B,
+        pos_b_shift: 4, pos_b_parent: false, slot_ptr: SLOT_PTR_ANALOG_OUT,
     },
     ChanInfo {
         name: "AES3-input subcode", ring: RING_AES_SUB, tag: 6, frame_bytes: 256,
-        enable_bit: SUBCODE_ENABLE_BIT, output: false, clockgen: None, freq: FREQ_AES_SUB, pos_a: 0x10,
-        pos_a_shift: 4, pos_b: 0x10, pos_b_shift: 18, pos_b_parent: true, slot_ptr: 0x20,
+        enable_bit: SUBCODE_ENABLE_BIT, output: false, clockgen: None, freq: FREQ_AES_SUB, pos_a: REG_POS_AES_SUB,
+        pos_a_shift: 4, pos_b: REG_POS_AES_SUB, pos_b_shift: 18, pos_b_parent: true, slot_ptr: SLOT_PTR_AES_SUB,
     },
 ];
 
@@ -497,7 +314,7 @@ struct Desc {
 }
 
 struct State {
-    startup: [u32; 26],
+    startup: [u32; STARTUP_OFFSETS.len()],
     subcode: [u64; SUBCODE_WORDS],
     dma_bank: [u32; DMA_BANK_WORDS],
     sample_pos: [u32; POS_WORDS],
@@ -529,16 +346,16 @@ struct State {
     status_done: u64,
     status_cursor: u32,
     status_slots: u32,
-    /// The recurring timer pumping the analog output while it runs with
-    /// host audio enabled, and the one-shot for the next status completion.
-    audio_timer: Option<TimerId>,
-    status_timer: Option<TimerId>,
+    /// The output pump is armed: the analog output runs with host audio enabled.
+    pumping: bool,
+    /// When `Inner::status` is due, in machine nanoseconds.
+    status_due: Option<u64>,
 }
 
 impl State {
-    fn new(now: i64) -> Self {
+    fn new(now: i64, ust_free_running: bool) -> Self {
         Self {
-            startup: [0; 26],
+            startup: [0; STARTUP_OFFSETS.len()],
             subcode: [0; SUBCODE_WORDS],
             dma_bank: [0; DMA_BANK_WORDS],
             sample_pos: [0; POS_WORDS],
@@ -553,7 +370,7 @@ impl State {
             clock: [Rate::hz(FREQ_ANALOG); NUM_CG],
             ust_count: 0,
             ust_phase: 0,
-            ust_enabled: false,
+            ust_enabled: ust_free_running,
             ust_armed: false,
             ust_last_ns: now,
             status_gen: 0,
@@ -562,8 +379,8 @@ impl State {
             status_done: 0,
             status_cursor: 0,
             status_slots: 0,
-            audio_timer: None,
-            status_timer: None,
+            pumping: false,
+            status_due: None,
         }
     }
 
@@ -644,7 +461,7 @@ impl State {
         if (self.bank(ring[0]) == 0 && self.bank(ring[1]) == 0) || self.bank(ring[2]) != limit {
             return false;
         }
-        if is_status && limit == 0xffff_fffc {
+        if is_status && limit == CTRL_START_STATUS_ONESHOT {
             return true;
         }
         self.bank(ring[0]) == self.bank(ring[3])
@@ -789,15 +606,16 @@ impl Deref for Rad1 {
     }
 }
 
-impl Default for Rad1 {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl Rad1 {
-    pub fn new() -> Self {
-        Self { inner: Arc::new_cyclic(|me| Inner::new(me.clone())) }
+    pub fn new(tm: &Arc<TimerManager>) -> Self {
+        Self { inner: Arc::new_cyclic(|me| Inner::new(me.clone(), tm, RAD1_REVISION)) }
+    }
+
+    /// The RAD1 on the Onyx2's MediaIO daughtercard. Its PCI revision byte
+    /// differs from the Octane's, and 0x88 and 0x8c do not mute it; the rest
+    /// of the model is the same.
+    pub fn mediaio(tm: &Arc<TimerManager>) -> Self {
+        Self { inner: Arc::new_cyclic(|me| Inner::new(me.clone(), tm, RAD1_REVISION_MEDIAIO)) }
     }
 }
 
@@ -805,85 +623,81 @@ impl Rad1 {
     /// Name the card's state lock in the lock registry, which holds only a
     /// weak reference to it.
     pub fn register_locks(&self) {
-        let me = Arc::downgrade(&self.inner);
-        crate::locks::register_lock("rad1::state", move || me.upgrade().is_some_and(|i| i.state.is_locked()));
+        crate::locks::register_mutex_fn("rad1::state", &self.inner, |i| i.state.is_locked());
     }
 }
 
-/// Lock order: `tick_pass`, then `stopped_at` (a leaf, taken by `now`),
-/// then `state`. Rings and status slots are moved with `state` held: the
-/// DMA goes down through the Bridge and HEART, which never call back into
-/// the card, and a catch-up moves at most two revolutions of a ring.
+/// Lock order: `tick_pass`, then `state`, then `stopped_at` (a leaf, taken by
+/// `now`; both in [`CardClock`]). Rings and status slots are moved with
+/// `state` held: the DMA goes down through the Bridge and HEART, which never
+/// call back into the card, and a catch-up moves at most two revolutions of a
+/// ring.
 pub struct Inner {
-    pci: PciConfig,
+    pci: PciFunctionState,
     state: Mutex<State>,
-    start: Instant,
-    /// When not `i64::MIN`, the clock in nanoseconds, for tests; no timer
-    /// is armed then.
-    fake_ns: AtomicI64,
-    /// Nanoseconds the card's clock stood still while the machine was
-    /// stopped, and when the current stop began: the sample clock, the UST
-    /// and the status schedule do not run on while the guest cannot see
-    /// them.
-    stopped_ns: AtomicI64,
-    stopped_at: Mutex<Option<Instant>>,
-    /// Nanoseconds taken off the card's clock for timer hold-ups (see
-    /// [`Inner::absorb_stall`]), and the latest time it has handed out.
-    stalled_ns: AtomicI64,
-    seen_ns: AtomicI64,
-    /// Held across each timer callback's work, so a stop can wait one out.
-    tick_pass: Mutex<()>,
-    timers: OnceLock<Arc<TimerManager>>,
-    /// Between `Device::start` and `Device::stop`: timers are armed only
-    /// then.
-    armed: AtomicBool,
-    dma: OnceLock<Arc<dyn PciDma>>,
-    /// `[audio]` settings once host output is enabled; `None` (tests,
+    /// The sample clock, its stops and hold-ups, and the timer bookkeeping
+    /// shared with other audio cards; reached through `Deref`.
+    clock: CardClock,
+    /// The next status completion, in machine nanoseconds.
+    status: Timer,
+    /// The next output pump tick, in machine nanoseconds.
+    pump: Timer,
+    /// The `audio` settings once host output is enabled; `None` (tests,
     /// `no_audio`) keeps the output channel running silently.
     audio_cfg: Mutex<Option<AudioConfig>>,
     sink: Mutex<Option<Sink>>,
+    /// What the analog channels moved and skipped (`audio status`).
+    meter: Arc<Meter>,
     /// Opens the host stream; tests put their own ring behind it.
-    open_host: fn(&Inner, &AudioConfig) -> Option<HostOut>,
-    /// Whether the host ring is full, so each run of dropped output is
+    open_host: fn(&Inner, &AudioConfig) -> Option<Output>,
+    /// Whether the host stream is full, so each run of dropped output is
     /// logged once.
     host_full: AtomicBool,
-    underruns: Arc<AtomicU64>,
+    /// Whether 0x88 and 0x8c mute the output: the Octane's card only.
+    mute_words: bool,
+    /// Whether the counter at 0x30 runs from reset, with no control write:
+    /// the MediaIO card only. Its driver never writes the control word, yet
+    /// requires the counter to advance.
+    ust_free_running: bool,
     me: Weak<Inner>,
 }
 
-/// The host stream: 200 ms of stereo ring at the stream's rate.
-fn open_host_output(card: &Inner, cfg: &AudioConfig) -> Option<HostOut> {
-    let ring = |rate: u32| rate as usize * 2 / 5;
-    crate::host_audio::open_output(cfg, card.underruns.clone(), Arc::new(AtomicBool::new(true)), ring, "Octane audio", "IRIS_OCTANE_AUDIO_CAPTURE")
+/// The host stream, at the analog output's power-on rate until the guest
+/// sets another.
+fn open_host_output(_card: &Inner, cfg: &AudioConfig) -> Option<Output> {
+    crate::host_audio::open_output(cfg, "Octane audio", PCM_CHANNELS, FREQ_ANALOG as u32, &iris_env::AUDIO_CAPTURE_RAD1)
+}
+
+impl Deref for Inner {
+    type Target = CardClock;
+    fn deref(&self) -> &CardClock {
+        &self.clock
+    }
 }
 
 impl Inner {
-    fn new(me: Weak<Inner>) -> Self {
+    fn new(me: Weak<Inner>, tm: &Arc<TimerManager>, revision: u8) -> Self {
+        let ust_free_running = revision == RAD1_REVISION_MEDIAIO;
         Self {
-            pci: PciConfig::new(
+            pci: PciFunctionState::new(PciConfig::new(
                 PCI_VENDOR_SGI,
                 PCI_DEVICE_RAD1,
                 PCI_CLASS_NOT_DEFINED,
-                RAD1_REVISION,
+                revision,
                 [Bar::Mem(BAR0_SIZE), Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused],
                 0,
-            ),
-            state: Mutex::new(State::new(0)),
-            start: Instant::now(),
-            fake_ns: AtomicI64::new(i64::MIN),
-            stopped_ns: AtomicI64::new(0),
-            stalled_ns: AtomicI64::new(0),
-            seen_ns: AtomicI64::new(i64::MIN),
-            stopped_at: Mutex::new(None),
-            tick_pass: Mutex::new(()),
-            timers: OnceLock::new(),
-            armed: AtomicBool::new(false),
-            dma: OnceLock::new(),
+            )),
+            state: Mutex::new(State::new(0, ust_free_running)),
+            clock: CardClock::new(tm.clock().clone()),
+            status: Timer::new(tm, &me, |i: &Inner, due| i.status_timer_tick(due)),
+            pump: Timer::new(tm, &me, |i: &Inner, due| i.pump_tick(due)),
             audio_cfg: Mutex::new(None),
             sink: Mutex::new(None),
+            meter: Meter::new(if ust_free_running { "RAD1 (MediaIO)" } else { "RAD1" }, &["analog in", "analog out"]),
             open_host: open_host_output,
             host_full: AtomicBool::new(false),
-            underruns: Arc::new(AtomicU64::new(0)),
+            mute_words: revision != RAD1_REVISION_MEDIAIO,
+            ust_free_running,
             me,
         }
     }
@@ -896,55 +710,40 @@ impl Inner {
     /// runs, so a host slow to open or to take its first samples is ready
     /// before the guest plays.
     ///
-    /// The card's clock runs on wall time: frames falling due before the
-    /// host drains its 200 ms ring are dropped. A failed open is retried
-    /// when the output starts and then once a second.
+    /// The card's clock runs on the machine clock: frames falling due faster than
+    /// the host stream takes them are dropped. The stream opens whether or
+    /// not the host has a sound device at that moment, and follows one
+    /// that appears later.
     pub fn enable_output(&self, audio: AudioConfig) {
         *self.audio_cfg.lock() = Some(audio);
         let mut s = self.state.lock();
         self.arm_audio(&mut s);
     }
 
-    /// Whether timers may be armed: started, on a real clock, with a
-    /// manager.
-    fn timers_live(&self) -> Option<&Arc<TimerManager>> {
-        if !self.armed.load(Ordering::SeqCst) || self.fake_ns.load(Ordering::Relaxed) != i64::MIN {
-            return None;
-        }
-        self.timers.get()
-    }
-
     /// Run the output pump exactly while the analog output channel runs with
     /// host audio enabled. Called with the state lock held after anything
     /// that can start or stop the channel.
     fn arm_audio(&self, s: &mut State) {
-        let want = s.chan[CH_OUT].running && self.audio_cfg.lock().is_some();
-        match (want, s.audio_timer) {
-            (true, None) => {
-                let Some(tm) = self.timers_live() else { return };
-                let me = self.me.clone();
-                let period = Duration::from_millis(PUMP_MS);
-                s.audio_timer = Some(tm.add_recurring(Instant::now() + period, period, (), move |_| {
-                    let Some(i) = me.upgrade() else { return TimerReturn::Delete };
-                    i.pump()
-                }));
+        let want = s.chan[CH_OUT].running && self.audio_cfg.lock().is_some() && self.armed.load(Ordering::SeqCst);
+        match (want, s.pumping) {
+            (true, false) => {
+                s.pumping = true;
+                self.pump.set_due(Some(self.pump.now() + PUMP_NS));
             }
-            (false, Some(id)) => {
-                s.audio_timer = None;
-                if let Some(tm) = self.timers.get() {
-                    tm.remove(id);
-                }
+            (false, true) => {
+                s.pumping = false;
+                self.pump.set_due(None);
             }
             _ => {}
         }
     }
 
-    /// One tick of the output timer: move the frames the sample clock has
-    /// produced, and end the timer when the channel has stopped.
-    fn pump(&self) -> TimerReturn {
+    /// One tick of the output pump: move the frames the sample clock has
+    /// produced, and end the pump when the channel has stopped.
+    fn pump_tick(&self, due: u64) {
         let _pass = self.tick_pass.lock();
-        if self.stopped() {
-            return TimerReturn::Continue;
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
         }
         // Status completions move the output while they run; a pump read
         // inside a hold-up would keep the late completion from absorbing it.
@@ -954,141 +753,68 @@ impl Inner {
             self.sync_chan(&mut s, CH_OUT, now);
         }
         if s.chan[CH_OUT].running {
-            if self.sink.lock().as_ref().is_some_and(|sk| sk.host_retry_due(Instant::now())) {
-                self.open_sink(false);
-            }
-            TimerReturn::Continue
+            // From the deadline, so the cadence keeps its grid; never into the past.
+            self.pump.set_due(Some((due + PUMP_NS).max(self.pump.now())));
         } else {
-            s.audio_timer = None;
-            TimerReturn::Delete
+            s.pumping = false;
         }
     }
 
-    /// Give the card the machine's timers. Called before `Device::start`.
-    pub fn set_timer_manager(&self, tm: Arc<TimerManager>) {
-        let _ = self.timers.set(tm);
-    }
-
-    /// Open the output sink when host output is enabled, and retry a failed
-    /// host stream open so an early sound is not lost for the run. `force`
-    /// skips the wait between tries.
-    fn open_sink(&self, force: bool) {
+    /// Open the output sink, once, when host output is enabled.
+    fn open_sink(&self) {
         let mut sink = self.sink.lock();
+        if sink.is_some() {
+            return;
+        }
         let Some(cfg) = self.audio_cfg.lock().clone() else {
             return;
         };
         let now = Instant::now();
-        match sink.as_mut() {
-            Some(sk) if !(sk.host_retry_due(now) || force && sk.host.is_none()) => return,
-            _ => {}
-        }
         let host = (self.open_host)(self, &cfg);
         crate::dlog!(LogModule::Rad1, "rad1: host audio open took {:.1} ms ({})", now.elapsed().as_secs_f64() * 1e3, if host.is_some() { "open" } else { "failed" });
-        let host = host.map(|out| {
-            let rs = Resampler::new(FREQ_ANALOG as u32, out.stream_rate);
-            (out, rs)
-        });
-        let failed_at = host.is_none().then_some(now);
-        match sink.as_mut() {
-            Some(sk) => {
-                sk.host = host;
-                sk.host_failed_at = failed_at;
-            }
-            None => {
-                let wav = std::env::var_os("IRIS_OCTANE_AUDIO_WAV").and_then(|p| Wav::create(&p));
-                *sink = Some(Sink { host, host_failed_at: failed_at, wav, tap: None });
-            }
-        }
+        *sink = Some(Sink { host, dump: AudioDump::from_env(), tap: None });
     }
 
-    fn now(&self) -> i64 {
-        let at = self.stopped_at.lock();
-        let t = self.clock_locked(&at);
-        self.seen_ns.fetch_max(t, Ordering::SeqCst);
-        t
+    /// Times the host stream ran dry while the card was playing.
+    pub fn underruns(&self) -> u64 {
+        self.sink.lock().as_ref().and_then(|sk| sk.host.as_ref()).map_or(0, |o| o.stats().underruns)
     }
 
-    /// The card's clock, with `stopped_at` held; not recorded as seen.
-    fn clock_locked(&self, at: &Option<Instant>) -> i64 {
-        let t = match self.fake_ns.load(Ordering::Relaxed) {
-            i64::MIN => {
-                let at = at.unwrap_or_else(Instant::now);
-                at.duration_since(self.start).as_nanos() as i64 - self.stopped_ns.load(Ordering::SeqCst)
-            }
-            t => t,
-        };
-        t - self.stalled_ns.load(Ordering::SeqCst)
+    /// Frames due that the chain end or DMA failure will never move: dropped
+    /// once, and counted in the channel so they are not owed again.
+    fn lost(&self, s: &mut State, idx: usize, frames: u64) {
+        s.chan[idx].frames += frames;
+        self.meter.skipped(idx, Skip::Dry, frames);
     }
 
-    /// The card's clock as a status completion due at `due` sees it. One
-    /// more than `interval` late means the host held up the timer thread and
-    /// the guest's clock interrupt with it; crediting that would carry the
-    /// pointer past IRIX's write point (36 to 90 frames ahead) and replay a
-    /// stale lap. So the clock goes back to `due`, at most [`STALL_MAX_NS`]
-    /// in all and never behind a time already handed out. An on-time one
-    /// wins back `interval / STALL_REPAY_DIV` of what is held back.
-    /// Emulator approximation; see the module notes.
-    fn absorb_stall(&self, due: i64, interval: i64) -> i64 {
-        let at = self.stopped_at.lock();
-        let t = self.clock_locked(&at);
-        let held = self.stalled_ns.load(Ordering::SeqCst);
-        let late = t - due;
-        let shift = if late > interval {
-            let floor = self.seen_ns.load(Ordering::SeqCst);
-            -late.min(STALL_MAX_NS - held).min(t.saturating_sub(floor)).max(0)
-        } else {
-            held.min(interval / STALL_REPAY_DIV)
-        };
-        self.stalled_ns.fetch_sub(shift, Ordering::SeqCst);
-        let t = t + shift;
-        self.seen_ns.fetch_max(t, Ordering::SeqCst);
-        t
-    }
-
-    /// Stop the card's clock and hold the timers off guest memory while the
-    /// machine is stopped. Once this returns no timer callback is under way.
+    /// Hold the timers off guest memory while the machine is stopped. Once
+    /// this returns no timer callback is under way.
     fn pause(&self) {
-        {
-            let mut at = self.stopped_at.lock();
-            if at.is_none() {
-                *at = Some(Instant::now());
-            }
-        }
         self.disarm();
+        self.pump.stop();
+        self.status.stop();
         drop(self.tick_pass.lock());
     }
 
-    /// Run the clock again from where it stopped. The first start opens the
+    /// Bring the timers back. The first start opens the
     /// host stream (see [`Inner::enable_output`]).
     fn resume(&self) {
-        self.open_sink(false);
-        {
-            let mut at = self.stopped_at.lock();
-            if let Some(t) = at.take() {
-                self.stopped_ns.fetch_add(t.elapsed().as_nanos() as i64, Ordering::SeqCst);
-            }
-        }
+        self.open_sink();
         self.armed.store(true, Ordering::SeqCst);
         let mut s = self.state.lock();
         self.arm_audio(&mut s);
         if s.status_running {
             self.arm_status(&mut s);
         }
+        self.pump.start();
+        self.status.start();
     }
 
-    /// Remove both timers; they come back with [`Inner::resume`].
+    /// Remove the output pump; it comes back with [`Inner::resume`].
     fn disarm(&self) {
         self.armed.store(false, Ordering::SeqCst);
-        let mut s = self.state.lock();
-        for id in [s.audio_timer.take(), s.status_timer.take()].into_iter().flatten() {
-            if let Some(tm) = self.timers.get() {
-                tm.remove(id);
-            }
-        }
-    }
-
-    fn stopped(&self) -> bool {
-        self.stopped_at.lock().is_some()
+        self.state.lock().pumping = false;
+        self.pump.set_due(None);
     }
 
     /// Back to the power-on state.
@@ -1096,13 +822,9 @@ impl Inner {
         let now = self.now();
         let mut s = self.state.lock();
         let gen = s.status_gen + 1;
-        let (audio, status) = (s.audio_timer.take(), s.status_timer.take());
-        for id in [audio, status].into_iter().flatten() {
-            if let Some(tm) = self.timers.get() {
-                tm.remove(id);
-            }
-        }
-        *s = State::new(now);
+        self.pump.set_due(None);
+        self.status.set_due(None);
+        *s = State::new(now, self.ust_free_running);
         s.status_gen = gen;
     }
 
@@ -1120,13 +842,13 @@ impl Inner {
         width == 4
             && off & 3 == 0
             && (SUBCODE_FIRST..=SUBCODE_LAST).contains(&word)
-            && word != 0x1078
-            && word != 0x10f8
+            && word != SUBCODE_GAP_A
+            && word != SUBCODE_GAP_B
     }
 
     fn read(&self, off: u32, width: usize) -> u32 {
-        let now = self.now();
         let mut s = self.state.lock();
+        let now = self.clock_now(&s);
         if width == 4 {
             if let Some(i) = Self::startup_index(off) {
                 return s.startup[i];
@@ -1165,8 +887,8 @@ impl Inner {
     /// fails the bus cycle; this bus layer cannot, so a refused write leaves
     /// the register unchanged.
     fn write(&self, off: u32, val: u32, width: usize) {
-        let now = self.now();
         let mut s = self.state.lock();
+        let now = self.clock_now(&s);
         if self.write_locked(&mut s, off, val, width, now).is_none() {
             crate::dlog!(LogModule::Rad1, "rad1: unsupported {width}-byte BAR0 write at {off:#x} value {val:#x}");
         }
@@ -1178,8 +900,9 @@ impl Inner {
         if width == 4 {
             if let Some(i) = Self::startup_index(off) {
                 let refused = match off {
-                    0x44 => 5,
-                    0x48 | 0x50 | 0x54 => 1,
+                    REG_ADAT_IN_CTRL => REFUSED_ADAT_IN,
+                    REG_AES_INPUT_CTRL => REFUSED_AES_IN,
+                    REG_ADAT_OUT_CTRL | REG_AES_OUT_CTRL => REFUSED_DIGITAL_OUT,
                     _ => 0,
                 };
                 if val & refused != 0 {
@@ -1189,7 +912,7 @@ impl Inner {
                     // The analog input's interface word: bit 0 runs it.
                     if val & ENABLE_BIT != 0
                         && !s.chan[CH_IN].running
-                        && !s.ring_valid(&RING_INPUT, false, 0xffff_f000)
+                        && !s.ring_valid(&RING_INPUT, false, CTRL_START_ANALOG_IN)
                     {
                         return None;
                     }
@@ -1198,7 +921,7 @@ impl Inner {
                     // AES3 input control: bit 2 runs the input subcode channel.
                     if val & SUBCODE_ENABLE_BIT != 0
                         && !s.chan[CH_AES_SUB].running
-                        && !s.ring_valid(&RING_AES_SUB, false, 0xffff_f030)
+                        && !s.ring_valid(&RING_AES_SUB, false, CTRL_START_AES_SUB)
                     {
                         return None;
                     }
@@ -1211,12 +934,12 @@ impl Inner {
                         let cg = NUM_CG - 1 - ((off - REG_CLOCKGEN_MUX_FIRST) / 4) as usize;
                         self.clockgen_reselect(s, cg, now);
                     }
-                    REG_RELAY => match val {
+                    REG_GPIO_A if self.mute_words => match val {
                         RELAY_RELEASE => s.relay_muted = Some(false),
                         RELAY_MUTE => s.relay_muted = Some(true),
                         _ => {}
                     },
-                    REG_DAC_MUTE => match val {
+                    REG_GPIO_B if self.mute_words => match val {
                         DAC_MUTE => s.dac_muted = Some(true),
                         DAC_UNMUTE => s.dac_muted = Some(false),
                         _ => {}
@@ -1251,22 +974,24 @@ impl Inner {
                 return Some(());
             }
         }
+        // The values are the drivers'; hold, run and stop are the model's
+        // reading of them (see the module notes).
         if off == REG_UST_CONTROL && width == 4 {
             self.sync_all(s, now);
             match val {
-                0x0e => {
+                UST_CTRL_HOLD => {
                     s.ust_update(now);
                     s.ust_enabled = false;
                     s.ust_armed = true;
                     return Some(());
                 }
-                0x0a if s.ust_armed => {
+                UST_CTRL_RUN if s.ust_armed => {
                     s.ust_update(now);
                     s.ust_enabled = true;
                     s.ust_armed = false;
                     return Some(());
                 }
-                0x02 => {
+                UST_CTRL_STOP => {
                     s.ust_update(now);
                     s.ust_enabled = false;
                     s.ust_armed = false;
@@ -1353,16 +1078,16 @@ impl Inner {
             self.status_stop(s);
         } else if val == STATUS_ONESHOT_START
             && !s.status_running
-            && s.ring_valid(&RING_STATUS, true, 0xffff_fffc)
+            && s.ring_valid(&RING_STATUS, true, CTRL_START_STATUS_ONESHOT)
         {
             // One completion into the ring's base slot, as a continuous
             // completion would fill it.
             let base = Self::status_base(s);
             self.fill_slot(s, base, now);
-        } else if val & !0x1fffc == STATUS_START
-            && val & 0x1fffc != 0
+        } else if val & !STATUS_INTERVAL_FIELD == STATUS_START
+            && val & STATUS_INTERVAL_FIELD != 0
             && !s.status_running
-            && s.ring_valid(&RING_STATUS, true, 0xffff_c078)
+            && s.ring_valid(&RING_STATUS, true, CTRL_START_STATUS_RING)
         {
             self.status_start(s, val, now);
         } else {
@@ -1378,9 +1103,8 @@ impl Inner {
     }
 
     fn cancel_status(&self, s: &mut State) {
-        if let (Some(id), Some(tm)) = (s.status_timer.take(), self.timers.get()) {
-            tm.remove(id);
-        }
+        s.status_due = None;
+        self.status.set_due(None);
     }
 
     fn status_base(s: &State) -> u64 {
@@ -1421,31 +1145,46 @@ impl Inner {
         self.arm_status(s);
     }
 
-    /// Arm the one-shot for the next completion of the running schedule.
-    /// It reschedules itself from each completion, so one is pending at a
-    /// time; a replaced schedule's callback ends by its generation.
+    /// Arm the timer for the next completion of the running schedule. A
+    /// completion arms the one after, so one is pending at a time.
     fn arm_status(&self, s: &mut State) {
-        self.cancel_status(s);
-        let Some(tm) = self.timers_live() else { return };
-        let gen = s.status_gen;
-        let wait = Self::status_deadline(s, s.status_done + 1) - self.now();
-        let me = self.me.clone();
-        s.status_timer = Some(tm.add_one_shot(Duration::from_nanos(wait.max(0) as u64), (), move |_| {
-            let Some(i) = me.upgrade() else { return TimerReturn::Delete };
-            i.status_timer_tick(gen)
-        }));
+        // The timer counts machine time; the card's clock is that less the time held back.
+        let due = (Self::status_deadline(s, s.status_done + 1) + self.stalled_ns.load(Ordering::SeqCst)).max(0) as u64;
+        s.status_due = Some(due);
+        self.status.set_due(Some(due));
     }
 
-    /// The status timer fired: complete one slot and wait for the next.
-    fn status_timer_tick(&self, gen: u64) -> TimerReturn {
+    /// The status timer fired: complete one slot and arm the next. A fire for
+    /// a deadline the schedule has since replaced does nothing.
+    fn status_timer_tick(&self, due: u64) {
         let _pass = self.tick_pass.lock();
-        if self.stopped() {
-            return TimerReturn::Delete;
+        if !self.armed.load(Ordering::SeqCst) {
+            return;
         }
-        match self.status_tick(gen) {
-            Some(next) => TimerReturn::RescheduleOneShot(Duration::from_nanos((next - self.now()).max(0) as u64)),
-            None => TimerReturn::Delete,
+        let gen = {
+            let s = self.state.lock();
+            if s.status_due != Some(due) {
+                return;
+            }
+            s.status_gen
+        };
+        if self.status_tick(gen).is_some() {
+            let mut s = self.state.lock();
+            if s.status_running && s.status_gen == gen {
+                // Read through the hold-up rule, as the wait for the next completion always was.
+                self.clock_now(&s);
+                self.arm_status(&mut s);
+            }
         }
+    }
+
+    /// The clock for reads other than completions; see [`CardClock::look`].
+    fn clock_now(&self, s: &State) -> i64 {
+        if !s.status_running {
+            return self.now();
+        }
+        let due = Self::status_deadline(s, s.status_done + 1);
+        self.look(due, Self::status_deadline(s, 1) - s.status_start_ns)
     }
 
     /// When completion `k` of the current schedule is due.
@@ -1475,7 +1214,7 @@ impl Inner {
         if !slot.is_some_and(|slot| self.fill_slot(&mut s, slot, now)) {
             // Ring base unmapped: stop rather than spin on a failing DMA.
             s.status_running = false;
-            s.status_timer = None;
+            s.status_due = None;
             return None;
         }
         if s.status_slots != 0 {
@@ -1501,13 +1240,13 @@ impl Inner {
     /// * the flags word, then done last, so the driver never sees a done slot
     ///   with a stale body. No digital input or video reference is connected.
     fn fill_slot(&self, s: &mut State, slot: u64, now: i64) -> bool {
-        let Some(dma) = self.dma.get() else { return false };
+        let Some(dma) = self.pci.dma() else { return false };
         self.sync_all(s, now);
 
         let mut mirror = Vec::with_capacity(13 * 4);
-        for reg in (0x04..=0x34).step_by(4) {
+        for reg in (POS_FIRST..=REG_SYNC_STATUS).step_by(4) {
             let v = match reg {
-                0x04..=0x2c => s.sample_pos[((reg - POS_FIRST) / 4) as usize],
+                POS_FIRST..=POS_LAST => s.sample_pos[((reg - POS_FIRST) / 4) as usize],
                 REG_UST_COUNTER => {
                     s.ust_update(now);
                     s.ust_count
@@ -1519,7 +1258,7 @@ impl Inner {
         // The slot address is the guest's: a word past the top of the bus
         // is a failed transfer, like an unmapped one.
         let put = |off: u64, data: &[u8]| slot.checked_add(off).is_some_and(|a| dma.dma_write(a, data).is_ok());
-        let ok = put(SLOT_MIRROR_OFFSET + 0x04, &mirror);
+        let ok = put(SLOT_MIRROR_OFFSET + u64::from(POS_FIRST), &mirror);
         let mut ptrs: Vec<(u64, u32)> = SLOT_PTR_UNUSED.iter().map(|&o| (o, 0)).collect();
         for (i, info) in CHAN_INFO.iter().enumerate() {
             let c = &s.chan[i];
@@ -1533,7 +1272,24 @@ impl Inner {
         if !ok {
             crate::dlog!(LogModule::Rad1, "rad1: status DMA at {slot:#x} failed");
         }
+        crate::pf_instant!(crate::perfetto::events::RAD_STATUS, s.status_cursor);
+        crate::pf_counter!(crate::perfetto::events::RAD_STATUS_UNREAD, self.status_unread(s));
         ok
+    }
+
+    /// For the trace: the ring's slots whose done bit (bit 31 of the done
+    /// word) the driver has not yet cleared; it consumes a slot by clearing
+    /// that bit.
+    #[cfg(feature = "perfetto")]
+    fn status_unread(&self, s: &State) -> u32 {
+        let Some(dma) = self.pci.dma() else { return 0 };
+        let base = Self::status_base(s);
+        (0..s.status_slots)
+            .filter(|&i| {
+                let mut w = [0u8; 4];
+                base.checked_add(u64::from(i) * SLOT_STRIDE + SLOT_DONE_OFFSET).is_some_and(|a| dma.dma_read(a, &mut w).is_ok()) && u32::from_le_bytes(w) & 0x8000_0000 != 0
+            })
+            .count() as u32
     }
 
     /// A write to a channel's enable register. Its own bit starts and stops
@@ -1543,7 +1299,7 @@ impl Inner {
             if !s.chan[idx].running {
                 s.chan_start(idx, now);
                 if idx == CH_OUT && s.chan[idx].running {
-                    self.open_sink(true);
+                    self.open_sink();
                 }
             }
         } else {
@@ -1558,7 +1314,7 @@ impl Inner {
     /// frames are silence.
     fn chan_move(&self, s: &mut State, idx: usize, mut frames: u64) -> bool {
         let info = &CHAN_INFO[idx];
-        let Some(dma) = self.dma.get() else { return false };
+        let Some(dma) = self.pci.dma() else { return false };
         // A position read after a long look-away would replay every
         // revolution of the ring it missed, a DMA per chunk on the CPU
         // thread. Past one revolution the ring is left as it was found (an
@@ -1571,6 +1327,7 @@ impl Inner {
         if repeats && ring_frames != 0 && frames >= 2 * ring_frames {
             let skip = (frames / ring_frames - 1) * ring_frames;
             s.chan[idx].frames += skip;
+            self.meter.skipped(idx, Skip::Stale, skip);
             s.advance_pos(idx, skip as u32);
             frames -= skip;
         }
@@ -1602,19 +1359,17 @@ impl Inner {
             });
             if !ok {
                 crate::dlog!(LogModule::Rad1, "rad1: {} DMA at {:#x} + {:#x} failed", info.name, c.base, c.offset);
+                self.lost(s, idx, frames);
                 return false;
             }
             if info.output {
                 let samples = &mut pcm[..n as usize * PCM_CHANNELS];
                 frames_to_pcm(buf, samples, ANALOG_WORDS);
                 if let Some(sink) = self.sink.lock().as_mut() {
-                    if let Some((free, size)) = sink.play(samples, s.rate(idx).rounded_hz(), s.muted()) {
-                        let was = self.host_full.load(Ordering::Relaxed);
-                        // Full until half the ring is free again.
-                        let full = if was { free < size / 2 } else { free < PCM_CHANNELS };
-                        if full != was {
-                            self.host_full.store(full, Ordering::Relaxed);
-                            crate::dlog!(LogModule::Rad1, "rad1: host audio ring {}", if full { "full: the host is not taking samples, output is being dropped" } else { "draining again" });
+                    if let Some(took) = sink.play(samples, s.rate(idx).rounded_hz(), s.muted()) {
+                        let full = !took;
+                        if full != self.host_full.swap(full, Ordering::Relaxed) {
+                            crate::dlog!(LogModule::Rad1, "rad1: host audio stream {}", if full { "full: the host is not taking samples, output is being dropped" } else { "taking samples again" });
                         }
                     }
                 }
@@ -1623,12 +1378,14 @@ impl Inner {
             c.offset += chunk;
             c.frames += n;
             let done = c.offset >= c.len;
+            self.meter.add(idx, n);
             s.advance_pos(idx, n as u32);
             frames -= n;
             if done && !s.descriptor_end(idx) {
                 break;
             }
         }
+        self.lost(s, idx, frames);
         true
     }
 
@@ -1657,11 +1414,27 @@ impl Device for Rad1 {
     fn start(&self) { self.inner.resume() }
     fn stop(&self) { self.inner.pause() }
     fn is_running(&self) -> bool { self.inner.armed.load(Ordering::SeqCst) }
-    fn get_clock(&self) -> u64 { 0 }
+
+    fn audio_frames(&self) -> Option<u64> {
+        Some(self.inner.meter.total())
+    }
+
+    fn audio_report(&self) -> Option<String> {
+        let i = &self.inner;
+        let rates = {
+            let s = i.state.lock();
+            [CH_IN, CH_OUT].map(|idx| s.chan[idx].running.then(|| s.rate(idx).rounded_hz()))
+        };
+        let sink = i.sink.lock();
+        let outs: Vec<&Output> = sink.iter().filter_map(|sk| sk.host.as_ref()).collect();
+        Some(i.meter.report(&rates, &outs))
+    }
 }
 
-impl PciBusDevice for Rad1 {
-    fn config(&self) -> &PciConfig {
+impl PciFunction for Rad1 {
+    /// The card masters the bus for its status slots and audio rings. It
+    /// raises no interrupt, so its state never has a line.
+    fn state(&self) -> &PciFunctionState {
         &self.inner.pci
     }
 
@@ -1673,10 +1446,8 @@ impl PciBusDevice for Rad1 {
         self.inner.write(off, val, width)
     }
 
-    /// The card masters the bus for its status slots and audio rings. It
-    /// raises no interrupt, so there is no `connect_interrupt`.
-    fn connect_dma(&self, dma: Arc<dyn PciDma>) {
-        let _ = self.inner.dma.set(dma);
+    fn reset(&self) {
+        self.inner.reset();
     }
 }
 
@@ -1759,7 +1530,7 @@ impl Saveable for Rad1 {
             .flat_map(|l| l.map_or([0, 0, 0], |(c, r)| [1, u64::from(c), u64::from(r)]))
             .collect();
         StateTable::new()
-            .u64("clock_ns", now as u64)
+            .u64("clock_at_ns", now as u64)
             .u64("stalled_ns", i.stalled_ns.load(Ordering::SeqCst) as u64)
             .u32s("startup", &s.startup)
             .u64s("subcode", &s.subcode)
@@ -1800,7 +1571,7 @@ impl Saveable for Rad1 {
         if subcode.len() != SUBCODE_WORDS {
             return Err(format!("subcode: {} words, expected {SUBCODE_WORDS}", subcode.len()));
         }
-        let saved_now = field_u64(v, "clock_ns")? as i64;
+        let saved_now = field_u64(v, "clock_at_ns")? as i64;
         let saved_stalled = field_u64(v, "stalled_ns")? as i64;
         let out_cg = field_u64(v, "out_cg")? as usize;
         if out_cg >= NUM_CG {
@@ -1835,8 +1606,18 @@ impl Saveable for Rad1 {
         let chan: [Chan; NUM_CH] = chan.try_into().map_err(|_| "chan: not one entry for each channel")?;
         let mut subcode_words = [0u64; SUBCODE_WORDS];
         subcode_words.copy_from_slice(&subcode);
+        // A save from before register 0x84 was stored holds one word fewer:
+        // 0x84 is the last, and read 0 then, as a reset card's does.
+        let startup: [u32; STARTUP_OFFSETS.len()] = if field(v, "startup")?.as_array().is_some_and(|w| w.len() == STARTUP_OFFSETS.len() - 1) {
+            let old = field_u32s::<{ STARTUP_OFFSETS.len() - 1 }>(v, "startup")?;
+            let mut all = [0; STARTUP_OFFSETS.len()];
+            all[..old.len()].copy_from_slice(&old);
+            all
+        } else {
+            field_u32s(v, "startup")?
+        };
         let loaded = State {
-            startup: field_u32s(v, "startup")?,
+            startup,
             subcode: subcode_words,
             dma_bank: field_u32s(v, "dma_bank")?,
             sample_pos: field_u32s(v, "sample_pos")?,
@@ -1862,29 +1643,23 @@ impl Saveable for Rad1 {
             status_slots: field_u32(v, "status_slots")?,
             // The card is stopped: its timers were removed, and come back
             // when it starts.
-            audio_timer: None,
-            status_timer: None,
+            pumping: false,
+            status_due: None,
         };
         loaded.check()?;
         {
             let mut s = i.state.lock();
-            if s.audio_timer.is_some() || s.status_timer.is_some() {
+            if s.pumping || i.armed.load(Ordering::SeqCst) {
                 return Err("RAD1 loaded while its timers run".into());
             }
             *s = loaded;
+            // Starting the card arms the schedule it loaded.
+            i.status.set_due(None);
         }
         // The clock reads `saved_now` again, with the same time held back
         // for timer hold-ups, which later on-time completions repay; and
         // nothing later than the saved time has been handed out.
-        i.stalled_ns.store(saved_stalled, Ordering::SeqCst);
-        if i.fake_ns.load(Ordering::Relaxed) != i64::MIN {
-            i.fake_ns.store(saved_now + saved_stalled, Ordering::Relaxed);
-        } else {
-            let at = i.stopped_at.lock().unwrap_or_else(Instant::now);
-            let since_start = at.duration_since(i.start).as_nanos() as i64;
-            i.stopped_ns.store(since_start - saved_now - saved_stalled, Ordering::SeqCst);
-        }
-        i.seen_ns.store(saved_now, Ordering::SeqCst);
+        i.restore(saved_now, saved_stalled);
         Ok(())
     }
 }

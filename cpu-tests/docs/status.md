@@ -1,18 +1,17 @@
 # Status
 
-> Current CI failing-check limits (2026-10-01): R4400 interpreter/JIT
-> 124/126; R5000 108/110. `jitv2` implies `tcache` and has two extra
-> dirty-data-discard failures. The result tables below are the September 11
-> historical run, not a new measurement. Coverage counts describe the source.
+> CI judges a run by the names of the tests that fail, against
+> [expected-failures.txt](../expected-failures.txt), not by a count of failed
+> checks. `jitv2` implies `tcache` and has an extra dirty-data-discard failure.
+> The result tables below are the September 11 historical run, not a new
+> measurement. Coverage counts describe the source.
 
 *Last full run: 2026-09-11, all four matrix cells, on `main`.*
 *A full run is a few minutes per cell on a quiet machine.*
 
-> **Run it with `FORCE_BUILD=1 run/matrix.sh`.** `build_iris` reuses any existing
-> `build/iris-<cpu>-<engine>` binary, and a stale one fails in a way that looks
-> like a test failure rather than a skipped cell (an Aug-21 binary here predated
-> the `--cpu` flag and every r4400 cell reported `error: unexpected argument
-> '--cpu'`). See `clanker/testing/cpu-tests-known-failure-baseline.md`.
+> **Run it with `cargo test --release [--features jitv2] --test cpu_tests --
+> --ignored`**, which builds the emulator it judges. See
+> `clanker/testing/cpu-tests-known-failure-baseline.md`.
 
 ## Coverage
 
@@ -119,6 +118,9 @@ that remain, all `fpu/`, all on every cell:
 - `cp0/wired_reserved_bits` and `fpu/fcsr_reserved` (findings 3-4).
 - `mips4/multi_fp_cc` on R5000 (finding 1) — now reports a skip rather than a
   failure.
+- `fpu/cvt_s_d_rounds` on every cell (CVT.S.D overflow now raises Inexact with
+  Overflow) and `fpu/vec_cvt_from_l` on the R4400 and R5000 (CVT.S/D.L of a
+  long past 2^52 now takes Unimplemented Operation), issue #71.
 
 ### The `fpu/vec_*` and `fpu/cvt_*` failures: a deliberate design trade
 
@@ -135,7 +137,7 @@ fpu/cvt_out_of_range  o.cause & FP_V got 0x0 want 0x10     (missing Invalid)
 ```
 
 The cause is documented in `fpu_update_fcsr`'s own doc comment
-(`src/cpu/mips_exec.rs`): FPU exception flags are **computed from bit patterns, not
+(`iris-cpu/src/mips_exec.rs`): FPU exception flags are **computed from bit patterns, not
 read from the host FPU** — because the JIT has no portable way to read host FPU
 status and the two engines must agree exactly — and for ordinary arithmetic
 **Inexact and Overflow are deliberately never computed** ("not worth the IR to

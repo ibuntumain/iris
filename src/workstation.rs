@@ -2,9 +2,10 @@
 //!
 //! `main.rs`, the window (`ui.rs`), the CI socket (`ci.rs`), the monitor's
 //! system commands and iris-gui hold a `Box<dyn Workstation>` (or reach one
-//! through a [`MachineSlot`]) rather than a concrete machine type. Today the
-//! one implementation is [`Machine`], the Indy and Indigo2 family; a machine
-//! built around a different chipset implements the same trait.
+//! through a [`MachineSlot`]) rather than a concrete machine type. [`Machine`]
+//! implements the Indy and Indigo2 family; the O2, Octane, Origin 200,
+//! Origin 2000/Onyx2, Fuel, Tezro and Origin 3200/Onyx 3000 machines
+//! implement the same trait, and [`build`] picks one by profile.
 //!
 //! The trait splits in two. The required methods are what every machine has:
 //! starting and stopping, the screen, the keyboard and mouse, the serial
@@ -31,21 +32,130 @@ use crate::machine::Machine;
 use crate::machine_state::{GuestState, MachineStatus, TransitionAck};
 use crate::monitor::Monitor;
 use crate::net::NatControl;
-use crate::traits::{Device, MachineEvent};
+use crate::traits::{Device, MachineEvent, MachineEventQueue, MachineFatal};
 
-/// Build the machine `cfg` describes, or say why it cannot be built.
+/// Build the machine `cfg` describes, or say why it cannot be built. The
+/// `[debug] startup` commands have run by the time it returns.
 ///
 /// Construction can put more than a megabyte on the stack, so call this from
 /// a thread with a large one, as `main.rs` and iris-gui do.
 pub fn build(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    let startup = cfg.debug.startup.clone();
+    let keyboard = crate::topology::DevicePlacement::lenient(&cfg, &cfg.devices).keyboard().is_some();
+    let machine = build_machine(cfg)?;
+    if !keyboard {
+        machine.get_ps2().unplug_keyboard();
+    }
+    for line in &startup {
+        eprint!("{}", machine.monitor().run_line(line).map_err(|e| format!("startup {line}: {e}"))?);
+    }
+    Ok(machine)
+}
+
+/// The next `MachineConfig::machine_id`; 0 is no machine.
+static NEXT_MACHINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn build_machine(cfg: MachineConfig) -> Result<Box<dyn Workstation>, String> {
+    let mut cfg = cfg.resolved()?;
+    cfg.machine_id = NEXT_MACHINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    cfg.validate_gpu_raster_gate()?;
+    crate::devlog::set_slots(&cfg);
     crate::machine::set_emulator_profile(cfg.machine.profile);
-    match cfg.machine.profile {
+    if let Some(line) = host_id_line(&cfg) {
+        eprintln!("iris: {line}");
+    }
+    let shown = Arc::new(cfg.clone());
+    // Machine::try_new (the last arm) registers the host services itself;
+    // the other machines are built without them, so they get them here.
+    let mut has_services = false;
+    let machine: Result<Box<dyn Workstation>, String> = match cfg.machine.profile {
+        crate::config::MachineProfile::FuelIp34 => {
+            Ok(Box::new(crate::ip35::machine(&cfg, crate::ip34_machine::node_specs, crate::ip34_machine::build_io)?))
+        }
+        crate::config::MachineProfile::TezroIp53 => {
+            Ok(Box::new(crate::ip35::machine(&cfg, crate::ip53_machine::node_specs, crate::ip53_machine::build_io)?))
+        }
+        crate::config::MachineProfile::Origin3200Ip35 | crate::config::MachineProfile::Onyx3000Ip35 => {
+            Ok(Box::new(crate::ip35::machine(&cfg, crate::ip35_machine::node_specs, crate::ip35_machine::build_io)?))
+        }
         // The O2 is its own machine (CRIME, MACE, GBE), not an MC/HPC3 one.
         crate::config::MachineProfile::O2Ip32 => Ok(Box::new(crate::ip32_machine::O2Machine::new(&cfg)?)),
         // So is the Octane (HEART, Xbow, Bridge).
         crate::config::MachineProfile::OctaneIp30 => Ok(Box::new(crate::ip30_machine::OctaneMachine::new(&cfg)?)),
-        _ => Ok(Box::new(Machine::new(cfg))),
+        crate::config::MachineProfile::Origin200Ip29 => {
+            Ok(Box::new(crate::ip27::machine(&cfg, crate::ip29_machine::node_specs, crate::ip29_machine::build_io)?))
+        }
+        crate::config::MachineProfile::Origin2000Ip27 | crate::config::MachineProfile::Onyx2Ip27 => {
+            Ok(Box::new(crate::ip27::machine(&cfg, crate::ip27_machine::node_specs, crate::ip27_machine::build_io)?))
+        }
+        _ => {
+            has_services = true;
+            Ok(Box::new(Machine::try_new(cfg)?))
+        }
+    };
+    let machine = machine?;
+    if !has_services {
+        Machine::register_host_services();
     }
+    machine.monitor().set_config(shown);
+    Ok(machine)
+}
+
+#[cfg(test)]
+#[test]
+fn build_checks_newport_resident_mode_without_prior_full_validation() {
+    let mut cfg = MachineConfig::default();
+    cfg.graphics.gpu_present = Some(crate::config::WgpuPresent::Readback);
+    let error = build(cfg).err().expect("Newport mode gate");
+    assert!(error.contains("applies only"), "{error}");
+}
+
+#[cfg(all(test, not(feature = "wgpu")))]
+#[test]
+fn build_rejects_newport_wgpu_raster_without_the_feature() {
+    let mut cfg = MachineConfig::default();
+    cfg.graphics.raster = crate::config::RasterUnit::Wgpu;
+    cfg.renderer = crate::config::UiRenderer::Wgpu;
+    let error = build(cfg).err().expect("Newport wgpu feature gate");
+    assert!(error.contains("wgpu feature"), "{error}");
+}
+
+/// The line a machine that takes `[machine] emu_id` prints at start-up: the
+/// host id its guest will print, and where it comes from. `None` for other
+/// machines, and for a configuration the machine itself will refuse.
+fn host_id_line(cfg: &MachineConfig) -> Option<String> {
+    use crate::identity::{hostid_from_mac, hostid_from_text};
+    match cfg.machine.profile {
+        crate::config::MachineProfile::TezroIp53 if cfg.validate().is_ok() => {
+            let serial = cfg.tezro_system_serial();
+            Some(format!("host id {:08x} (system serial {serial})", hostid_from_text(&serial)))
+        }
+        crate::config::MachineProfile::FuelIp34 if cfg.validate().is_ok() => {
+            let m = cfg.network().mac;
+            Some(format!(
+                "host id {:08x} (station address {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})",
+                hostid_from_mac(&m),
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            ))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn an_ip35_machine_says_which_host_id_its_guest_will_print() {
+    let cfg = |text: &str| -> MachineConfig { toml::from_str(text).unwrap() };
+    let tezro = cfg("[machine]\nprofile = \"tezro_ip53\"\nemu_id = 42\n");
+    assert_eq!(host_id_line(&tezro).as_deref(), Some("host id d5200420 (system serial LEMU200420)"));
+    let tezro = cfg("[machine]\nprofile = \"tezro_ip53\"\n");
+    assert_eq!(host_id_line(&tezro).as_deref(), Some("host id d5200000 (system serial LEMU200000)"));
+    assert_eq!(host_id_line(&cfg("[machine]\nprofile = \"tezro_ip53\"\nemu_id = 4096\n")), None);
+    let fuel = cfg("banks = [256, 256]\n[machine]\nprofile = \"fuel_ip34\"\nemu_id = 7\n");
+    assert_eq!(host_id_line(&fuel).as_deref(), Some("host id 69e20070 (station address 08:00:69:e2:00:70)"));
+    let fuel = cfg("banks = [256, 256]\n[machine]\nprofile = \"fuel_ip34\"\n");
+    assert_eq!(host_id_line(&fuel).as_deref(), Some("host id 69123456 (station address 08:00:69:12:34:56)"));
+    assert_eq!(host_id_line(&cfg("[machine]\nprofile = \"indy_ip24\"\n")), None);
 }
 
 /// An emulated machine as the front ends see it. See the module header.
@@ -73,9 +183,13 @@ pub trait Workstation: Send {
     /// and start the thread that carries out the devices' machine events.
     /// Call once, after the machine is boxed.
     fn register_system_controller(&mut self);
-    /// The address the machine's monitor serves on, or None when it could not
-    /// bind its port or has not started.
-    fn monitor_addr(&self) -> Option<std::net::SocketAddr>;
+    /// The machine's monitor.
+    fn monitor(&self) -> &Arc<crate::monitor::Monitor>;
+    /// The address the monitor serves on, or None when it could not bind its
+    /// port or has not started.
+    fn monitor_addr(&self) -> Option<std::net::SocketAddr> {
+        self.monitor().bound_addr()
+    }
 
     /// Where the machine is in its start/stop lifecycle, as it stores it.
     /// Never `Running`: [`Workstation::status`] derives that from the CPU's
@@ -85,6 +199,16 @@ pub trait Workstation: Send {
     /// [`crate::machine_state`].
     fn lifecycle(&self) -> GuestState;
     fn set_lifecycle(&mut self, state: GuestState);
+
+    /// The first terminal device fault, if this machine has one.
+    fn fatal_fault(&self) -> Option<MachineFatal> {
+        None
+    }
+
+    /// Latch a terminal device fault. Returns true only for the first fault.
+    fn latch_fatal_fault(&mut self, _fault: MachineFatal) -> bool {
+        false
+    }
 
     /// The guest's current state and whether the monitor is accepting
     /// commands. Every surface that reports state — `machine-status`, the
@@ -111,6 +235,9 @@ pub trait Workstation: Send {
     /// or `Halted` one also restarts its peripherals. The returned
     /// [`TransitionAck`] is what the monitor prints.
     fn start_guest(&mut self) -> Result<TransitionAck, String> {
+        if let Some(fault) = self.fatal_fault() {
+            return Err(format!("machine cannot restart after fatal device failure: {fault}"));
+        }
         let from = self.status().state;
         if from == GuestState::Running {
             return Ok(TransitionAck { from, via: None, to: from });
@@ -147,11 +274,11 @@ pub trait Workstation: Send {
 
     // ---- host interfaces ----
 
-    /// The display of the first graphics head, or None when headless.
-    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>>;
-    /// The second head's display, on machines that can have one.
-    fn get_display_head1(&self) -> Option<Arc<dyn GfxDisplay>> {
-        None
+    /// The display of graphics head `n`, or None when the machine has no such head.
+    fn display(&self, n: usize) -> Option<Arc<dyn GfxDisplay>>;
+    /// The display of the first graphics head, or None when no board is fitted.
+    fn get_display(&self) -> Option<Arc<dyn GfxDisplay>> {
+        self.display(0)
     }
     /// The keyboard and mouse the host window types into.
     fn get_ps2(&self) -> Arc<Ps2Controller>;
@@ -167,7 +294,7 @@ pub trait Workstation: Send {
     /// Every CPU's retired-cycle counter and clock-tick counter, CPU 0 first,
     /// for the front-end's MIPS and Hz. A machine with one CPU needs no more
     /// than the default.
-    fn cpu_counters(&self) -> Vec<(crate::cpu::mips_core::CyclesPtr, Arc<AtomicU64>)> {
+    fn cpu_counters(&self) -> Vec<(crate::traits::CyclesPtr, Arc<AtomicU64>)> {
         self.get_display().map(|d| (d.cycles(), self.fasttick_count())).into_iter().collect()
     }
 
@@ -186,20 +313,46 @@ pub trait Workstation: Send {
     fn load_elf(&self, _path: &str) -> Result<String, String> {
         Err(NOT_HERE.into())
     }
-    fn save_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(NOT_HERE.into())
+    /// Saves go to `saves/` under the current directory. The six hooks below
+    /// are all a machine gives for snapshots; [`crate::snapshot`] does the rest.
+    fn save_snapshot(&mut self, name: &str) -> Result<(), String> {
+        crate::snapshot::save_in(self, std::path::Path::new("saves"), name)
     }
-    fn load_snapshot(&mut self, _name: &str) -> Result<(), String> {
-        Err(NOT_HERE.into())
+    fn load_snapshot(&mut self, name: &str) -> Result<(), String> {
+        crate::snapshot::load_in(self, std::path::Path::new("saves"), name)
     }
     /// The CI socket's `restore`: load a snapshot and keep what a later
     /// `rollback` needs to return to it quickly.
     fn ci_restore(&mut self, name: &str) -> Result<(), String> {
-        self.load_snapshot(name)
+        crate::snapshot::ci_restore(self, std::path::Path::new("saves"), name)
     }
     /// The CI socket's `rollback` to the last `ci_restore`.
     fn ci_rollback(&mut self) -> Result<(), String> {
+        crate::snapshot::ci_rollback(self, std::path::Path::new("saves"))
+    }
+    /// Why this machine cannot be saved or loaded now, if it cannot.
+    fn snapshot_refusal(&self) -> Option<String> {
+        Some(NOT_HERE.into())
+    }
+    /// What a snapshot of this machine is and must hold.
+    fn snapshot_layout(&self) -> crate::snapshot::Layout {
+        Default::default()
+    }
+    /// The machine's state, stopped.
+    fn capture(&self) -> Result<crate::snapshot::Image<'_>, String> {
         Err(NOT_HERE.into())
+    }
+    /// Put an image into the stopped machine, as at power-on first so nothing it does not hold is left over.
+    fn apply_image(&mut self, _image: &crate::snapshot::Image) -> Result<(), String> {
+        Err(NOT_HERE.into())
+    }
+    /// Run `f` on the SCSI buses that hold disks, by slot, for a snapshot's overlays.
+    fn with_disk_buses(&self, _f: &mut dyn FnMut(&[crate::snapshot::DiskBus]) -> Result<(), String>) -> Result<(), String> {
+        Ok(())
+    }
+    /// The last load, for `parent` and `rollback`.
+    fn snapshots(&mut self) -> Option<&mut crate::snapshot::Restored> {
+        None
     }
 
     /// Write the PROM's non-volatile settings to `path`, or to the configured
@@ -215,12 +368,39 @@ pub trait Workstation: Send {
     fn disc_changer(&self) -> Option<Arc<dyn DiscChanger>> {
         None
     }
-    /// Ask the guest to remount `/CDROM` after a disc change on `scsi_id`.
+    /// Ask the guest to remount `/CDROM` after a disc change on drive `scsi_id`, `16 * controller + id`.
     fn remount_cdrom_guest(&self, _scsi_id: u8) {}
 
     /// Attached CHD disks with changes waiting to be folded into their bases.
     fn pending_chd_sync_count(&self) -> usize {
         0
+    }
+    /// Read and write counters of every disk and CD-ROM, for a front-end's
+    /// activity lights: one entry per disk bus, in the order the machine
+    /// numbers its SCSI controllers (then NVMe and Fibre Channel where it has
+    /// them), each a list by SCSI id. The counters only go up; compare two
+    /// samples. Takes no bus lock.
+    fn disk_activity(&self) -> Vec<Vec<crate::scsi::DiskCounts>> {
+        Vec::new()
+    }
+    /// Read `buf.len()` bytes at byte `offset` of the disk or disc at SCSI
+    /// `id` on disk bus `bus` (the order of [`Workstation::disk_activity`]),
+    /// as the guest sees it, for a front-end browsing a running machine's
+    /// disk. Any byte range, aligned or not. Read-only: there is no write
+    /// counterpart. Holds the bus lock in short pieces, so the guest's own
+    /// commands wait at most one piece, and the result is still one picture
+    /// of the disk (see [`crate::scsi::ScsiBus::read_media`]).
+    fn read_disk(&self, _bus: usize, _id: u8, _offset: u64, _buf: &mut [u8]) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "this machine has no disk read hook"))
+    }
+    /// The size of that disk or disc in bytes; `None` when there is none.
+    fn disk_size(&self, _bus: usize, _id: u8) -> Option<u64> {
+        None
+    }
+    /// Frames the machine's sound cards have moved, for a front-end's audio
+    /// light; `None` with no sound card. Compare two samples.
+    fn audio_frames(&self) -> Option<u64> {
+        self.monitor().audio_frames()
     }
     /// Make every disk's accepted writes survive the process, including a
     /// copy-on-write overlay's record of the sectors it holds. Run it before
@@ -252,7 +432,7 @@ pub trait Workstation: Send {
 }
 
 /// The error an optional facility returns on a machine that lacks it.
-const NOT_HERE: &str = "not supported on this machine";
+pub(crate) const NOT_HERE: &str = "not supported on this machine";
 
 impl dyn Workstation + '_ {
     /// Briefly stop the machine, run `work`, then restart the peripherals, and
@@ -330,6 +510,39 @@ pub trait DiscChanger: Send + Sync {
     fn eject_to_empty(&self, id: usize) -> Result<(), String>;
 }
 
+/// Every controller's drives behind one changer, each named by its `[scsi.N]`
+/// key, `16 * controller + id`. A bare id below 16 is controller 0.
+pub struct DiscChangers(pub Vec<Arc<dyn DiscChanger>>);
+
+impl DiscChangers {
+    fn split(&self, slot: usize) -> Result<(&dyn DiscChanger, usize), String> {
+        let ctl = self.0.get(slot / 16).ok_or_else(|| format!("No SCSI controller for ID {slot}"))?;
+        Ok((&**ctl, slot % 16))
+    }
+}
+
+impl DiscChanger for DiscChangers {
+    fn disc_status(&self) -> Vec<(usize, String, Vec<String>, u64, u64)> {
+        let each = self.0.iter().enumerate();
+        each.flat_map(|(c, d)| {
+            d.disc_status().into_iter().map(move |(id, cur, discs, p, n)| (16 * c + id, cur, discs, p, n))
+        })
+        .collect()
+    }
+    fn load_disc(&self, id: usize, path: String) -> Result<String, String> {
+        let (ctl, id) = self.split(id)?;
+        ctl.load_disc(id, path)
+    }
+    fn eject_disc(&self, id: usize) -> Result<String, String> {
+        let (ctl, id) = self.split(id)?;
+        ctl.eject_disc(id)
+    }
+    fn eject_to_empty(&self, id: usize) -> Result<(), String> {
+        let (ctl, id) = self.split(id)?;
+        ctl.eject_to_empty(id)
+    }
+}
+
 /// Every controller that lends its targets (the WD33C93A, the Adaptec 7880)
 /// takes disc changes the same way; the operations are `scsi_monitor`'s.
 impl<T: crate::scsi_monitor::ScsiTargets + Send + Sync> DiscChanger for T {
@@ -377,6 +590,7 @@ pub type MachineSlot = Arc<Mutex<MachineRef>>;
 /// fatal, since the process is going away either way.
 pub fn stop_and_flush(machine: &mut dyn Workstation, at: &str) -> Flushed {
     stop_flushing(machine, |m| m.stop(), |m| m.flush_disks(), at);
+    crate::devlog::DEVLOG.sync();
     Flushed(())
 }
 
@@ -634,10 +848,34 @@ unsafe fn errno_location() -> *mut libc::c_int {
     unsafe { libc::__error() }
 }
 
-/// How many exits `IRIS_NO_EXIT_ON_POWEROFF` has turned into returns, for the
-/// tests that wait for one.
+/// How many exits `IRIS_EXIT_ON_POWEROFF=0` has turned into returns (and
+/// developer-build power-offs, which never exit), for the tests that wait for one.
 #[cfg(test)]
 pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Files a process that ends through [`exit_process`] removes first: the
+/// Unix sockets it serves, whose owners' `Drop` that exit skips.
+#[cfg(unix)]
+static EXIT_FILES: Mutex<Vec<std::path::PathBuf>> = Mutex::new(Vec::new());
+
+/// Have [`exit_process`] remove `path` before it ends the process.
+#[cfg(unix)]
+pub(crate) fn remove_at_exit(path: &std::path::Path) {
+    EXIT_FILES.lock().push(path.to_path_buf());
+}
+
+/// Take `path` off that list, for an owner that has removed it itself.
+#[cfg(unix)]
+pub(crate) fn keep_at_exit(path: &std::path::Path) {
+    EXIT_FILES.lock().retain(|p| p != path);
+}
+
+#[cfg(unix)]
+fn remove_listed(list: &Mutex<Vec<std::path::PathBuf>>) {
+    for path in std::mem::take(&mut *list.lock()) {
+        let _ = std::fs::remove_file(path);
+    }
+}
 
 /// End the process. This is the only place machine and device code may call
 /// `std::process::exit`: it skips every Drop, which is where a copy-on-write
@@ -645,18 +883,30 @@ pub(crate) static EXIT_REQUESTS: std::sync::atomic::AtomicUsize = std::sync::ato
 /// in `stop_and_flush`, the work that makes the guest's writes durable
 /// (`stop_and_flush`, `stop_and_flush_slot`, or `flushed` around a bus's
 /// `flush_disks`), whose [`Flushed`] result the type requires. It runs first,
-/// then the process exits unless `IRIS_NO_EXIT_ON_POWEROFF` is set, the escape
-/// hatch for hosts that embed iris and for tests. That variable suppresses
+/// then the process exits unless `IRIS_EXIT_ON_POWEROFF` is off (`0`, or
+/// `iris_env::EXIT_ON_POWEROFF.set(false)`), the escape hatch for hosts that
+/// embed iris and for tests. That switch suppresses
 /// every exit through here, the terminal console's `quit` too. A guard test
 /// fails on any other `process::exit` in the library.
 pub fn exit_process(at: &str, code: i32, stop_and_flush: impl FnOnce() -> Flushed) {
+    let exiting = iris_env::EXIT_ON_POWEROFF.on();
+    // The console's line editor may be waiting for input on another thread
+    // with the terminal in raw mode; give the shell its terminal back. Before
+    // the flush too, so what the flush reports prints as ordinary lines.
+    if exiting {
+        crate::console_edit::restore_terminal();
+    }
     let Flushed(()) = stop_and_flush();
-    if std::env::var_os("IRIS_NO_EXIT_ON_POWEROFF").is_some() {
-        eprintln!("iris: exit at {at} suppressed (IRIS_NO_EXIT_ON_POWEROFF)");
+    crate::devlog::DEVLOG.sync();
+    if !exiting {
+        eprintln!("iris: exit at {at} suppressed (IRIS_EXIT_ON_POWEROFF=0)");
         #[cfg(test)]
         EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return;
     }
+    #[cfg(unix)]
+    remove_listed(&EXIT_FILES);
+    crate::console_edit::restore_terminal();
     std::process::exit(code);
 }
 
@@ -682,7 +932,7 @@ pub fn with_machine_slot<R>(slot: &MachineSlot, f: impl FnOnce(&mut dyn Workstat
 pub(crate) fn register_system_controller(
     monitor: &Arc<Monitor>,
     slot: MachineSlot,
-    events: Option<std::sync::mpsc::Receiver<MachineEvent>>,
+    events: Option<MachineEventQueue>,
 ) {
     let ctrl = Arc::new(SystemController { machine: slot });
     // SAFETY: called once, before the monitor server thread starts, while the
@@ -695,16 +945,25 @@ pub(crate) fn register_system_controller(
     // The event thread goes through the same controller, which stops the
     // machine's threads before it changes machine state.
     if let Some(rx) = events {
+        rx.listen();
         std::thread::Builder::new().name("machine-events".to_string()).spawn(move || {
-            while let Ok(event) = rx.recv() {
+            while let Some((sent, event)) = rx.recv() {
                 match event {
                     MachineEvent::HardReset => {
-                        let _ = ctrl.with_machine(|machine| {
+                        let done = ctrl.with_machine(|machine| {
+                            // A reset or restore since then replaced the machine that asked.
+                            if !rx.is_current(sent) {
+                                return Ok(());
+                            }
                             println!("Machine: SIN hard reset");
                             machine.reset();
                             machine.cpu_start();
                             Ok(())
                         });
+                        if let Err(e) = done {
+                            eprintln!("iris: hard reset not done ({e}); the CPUs run on");
+                            rx.release_holds();
+                        }
                     }
                     MachineEvent::PowerOff => {
                         println!("Machine: soft power-off");
@@ -713,17 +972,50 @@ pub(crate) fn register_system_controller(
                         // written out on a flush.
                         let flush = || stop_and_flush_slot(&ctrl.machine, "power-off");
                         // Hosts that embed iris as a library (e.g. iris-gui)
-                        // set IRIS_NO_EXIT_ON_POWEROFF=1 so a guest halt
+                        // turn IRIS_EXIT_ON_POWEROFF off so a guest halt
                         // does not kill the host process.
                         #[cfg(not(feature = "developer"))]
                         exit_process("power-off", 0, flush);
+                        // A developer build stays up after a power-off; the count
+                        // still tells tests the flush is done.
                         #[cfg(feature = "developer")]
-                        let _ = flush();
+                        {
+                            let _ = flush();
+                            #[cfg(test)]
+                            EXIT_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
                     }
                 }
             }
         }).unwrap();
     }
+}
+
+/// Start the reliable, unbounded terminal-device-fault path for `slot`.
+///
+/// This is separate from the bounded reset/power event queue so a graphics
+/// worker can always request shutdown, and shutdown runs on a controller
+/// thread rather than trying to join the failed worker from itself.
+pub(crate) fn register_fatal_controller(
+    slot: MachineSlot,
+    faults: Option<std::sync::mpsc::Receiver<MachineFatal>>,
+) {
+    let Some(rx) = faults else { return };
+    std::thread::Builder::new().name("machine-fatal".to_string()).spawn(move || {
+        while let Ok(fault) = rx.recv() {
+            let label = format!("fatal {}", fault.source);
+            let result = with_machine_slot(&slot, |machine| {
+                if !machine.latch_fatal_fault(fault.clone()) {
+                    return;
+                }
+                eprintln!("iris: fatal device failure: {fault}");
+                let _ = stop_and_flush(machine, &label);
+            });
+            if result.is_err() {
+                break;
+            }
+        }
+    }).unwrap();
 }
 
 /// A thin monitor device that reaches the machine through its slot so the
@@ -743,7 +1035,6 @@ impl Device for SystemController {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { false }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
@@ -838,6 +1129,59 @@ impl Device for SystemController {
                 })
             }
             _ => Err(format!("Unknown command: {}", cmd)),
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod exit_file_tests {
+    use super::*;
+
+    /// What an exit removes is what was registered and not given back.
+    #[test]
+    fn the_exit_removes_the_files_still_listed() {
+        let dir = crate::test_temp::TempPath::dir("exit-files");
+        let (listed, kept) = (dir.join("listed"), dir.join("kept"));
+        std::fs::write(&listed, b"1").unwrap();
+        std::fs::write(&kept, b"2").unwrap();
+        remove_at_exit(&listed);
+        remove_at_exit(&kept);
+        keep_at_exit(&kept);
+        let mine = Mutex::new(EXIT_FILES.lock().iter().filter(|p| p.starts_with(&*dir)).cloned().collect());
+        EXIT_FILES.lock().retain(|p| !p.starts_with(&*dir));
+        remove_listed(&mine);
+        assert!(!listed.exists());
+        assert!(kept.exists());
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use crate::config::{GraphicsBoard, MachineProfile as P, ScsiDeviceConfig};
+    use crate::devices::{DeviceModel, ConfiguredDevice};
+
+    /// Every machine builds with a disk on each SCSI bus its slot list declares, and a bus bound to every PCI bus slot.
+    #[test]
+    fn each_machine_builds_with_a_disk_on_every_bus_its_map_declares() {
+        for p in P::EVERY.into_iter().filter(|p| !p.is_ip35_bricks()) {
+            let dir = crate::display_stop_tests::scratch(&format!("map-{}", p.name()));
+            let mut cfg = match p {
+                P::Origin200Ip29 | P::Origin2000Ip27 | P::Onyx2Ip27 => crate::ip27::test_support::config(p, &dir, 1),
+                P::FuelIp34 => crate::ip35::test_support::fuel_config(&dir),
+                P::TezroIp53 => crate::ip35::test_support::tezro_config(&dir, 1),
+                _ => crate::display_stop_tests::config(&dir, p, if p.ip28() { Some(GraphicsBoard::SolidImpact) } else { p.default_board() }),
+            };
+            cfg.headless = true;
+            let disk = dir.join("disk.raw");
+            std::fs::write(&disk, vec![0u8; 1 << 20]).unwrap();
+            let buses = crate::topology::scsi_buses(&p.slots());
+            let dev = ScsiDeviceConfig { path: disk.to_string_lossy().into_owned(), overlay: true, ..Default::default() };
+            cfg.devices = buses.iter().map(|b| ConfiguredDevice::new(&format!("{}/t1", b.1), DeviceModel::Scsi(dev.clone()))).collect();
+            assert_eq!(cfg.disks().len(), buses.len(), "{p:?}");
+            let built = crate::display_stop_tests::big_stack(move || super::build(cfg).map(|m| (m.disk_activity().len(), m.get_ps2().has_keyboard())));
+            let (n, keyboard) = built.unwrap_or_else(|e| panic!("{p:?}: {e}"));
+            assert!(n >= buses.len(), "{p:?}: {n} disk buses for {} in the map", buses.len());
+            assert!(!keyboard, "{p:?}: headless leaves the keyboard unplugged");
         }
     }
 }

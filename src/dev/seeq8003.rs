@@ -1,6 +1,9 @@
 // SEEQ 8003 / 80C03 Ethernet Data Link Controller emulation
 //
-// Acts as a minimal NAT gateway/router at 192.168.0.1 for the emulated machine.
+// The Indy's and Indigo2's onboard Ethernet, behind HPC3's Ethernet DMA. Its
+// frames go to the backend `[network]` selects (the NAT gateway, by default at
+// 192.168.0.1 on `nat_subnet`, a PCAP bridge or a stream segment), which runs
+// on the `seeq-net` thread.
 //
 // RX DMA buffer layout (per IRIX if_ec2.c / seeq.h):
 //   [2 bytes pad][ethernet frame][1 byte SEEQ status]
@@ -13,7 +16,8 @@
 use crate::irq::IrqLine;
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use crate::traits::CyclesPtr;
 use crate::devlog::LogModule;
 use parking_lot::Mutex;
 use std::thread;
@@ -118,6 +122,9 @@ pub mod edlc_flags {
 }
 
 // ── Internal register state ───────────────────────────────────────────────────
+/// The most a partial transmit frame may hold before it is given up on (a jumbo frame is 9 KB).
+const TX_PARTIAL_MAX: usize = 16 * 1024;
+
 pub struct SeeqState {
     pub rx_cmd:   u8,
     pub rx_stat:  u8,
@@ -189,6 +196,29 @@ const RX_DRAIN_CAP: usize = 256;
 // expects. A driver that stays out of buffers pays this once per restart.
 const RX_HOLD_LAST_MAX: Duration = Duration::from_millis(100);
 
+// ── Transmit gap (host side; a model choice, not hardware behaviour) ─────────
+//
+// On the wire, a frame takes 51 us to 1.2 ms to go out at 10 Mbit/s, so HPC3
+// cannot finish a frame the driver queued a few instructions earlier. IRIX 5.3
+// depends on that: it queues a packet, moves the end-of-chain mark on, then
+// reads the channel's ACTIVE bit. If the channel has stopped, it restarts it
+// at the first descriptor after NBDP without TXD, and walks the ring until it
+// finds one. If the packet just queued is already sent, every descriptor has
+// TXD, and the walk loops for ever (the kernel hangs in the Ethernet start
+// routine, at splimp). The emulated channel can do that whenever the CPU
+// thread is held up between the two steps.
+//
+// So a frame does not start until the CPU has run this many cycles since the
+// previous frame ended, or while the CPU is parked in its idle loop. A packet
+// queued while the channel is active then cannot be sent before the driver
+// reads ACTIVE. The gap is small next to the wire time, so it limits only
+// small-frame rates (about 20,000 frames for each 100 guest MIPS).
+const TX_GAP_CYCLES: u64 = 5_000;
+// How long the enet thread waits for the gap to pass: it starts short and
+// doubles, so a CPU stopped in the monitor costs few wake-ups.
+const TX_GAP_POLL_MIN: Duration = Duration::from_micros(10);
+const TX_GAP_POLL_MAX: Duration = Duration::from_millis(1);
+
 // ── Main device struct ────────────────────────────────────────────────────────
 pub struct Seeq8003 {
     state:    Arc<Mutex<SeeqState>>,
@@ -209,16 +239,16 @@ pub struct Seeq8003 {
     net:      Mutex<Net>,
     /// Activity heartbeat — shared with Rex3 display thread.
     heartbeat: Arc<AtomicU64>,
+    /// The CPU's cycle counter, for the transmit gap (`TX_GAP_CYCLES`).
+    /// Unset (tests, a machine that does not wire it): no gap.
+    cpu_cycles: Arc<OnceLock<CyclesPtr>>,
 }
 
-/// The network backend behind the Ethernet. Each `start` runs the link
-/// attached for it and attaches a fresh one for the next, so a restarted
-/// machine gets new rings and a new backend.
+/// The network backend behind the Ethernet. Each `start` runs a fresh
+/// backend with new rings, through the [`Session`](crate::net::Session) the
+/// NICs share.
 struct Net {
-    /// The link the next `start` runs.
-    next: Option<Link>,
-    /// The flag the running backend watches.
-    live: Option<Arc<AtomicBool>>,
+    session: crate::net::Session,
     /// enet waits on this for frames from the backend; `kick_*` notifies it.
     rx_wake: Option<Arc<crate::net::Wake>>,
     /// The running backend's status report, for a backend that has one.
@@ -304,9 +334,26 @@ impl Seeq8003 {
             hold_last_max: RX_HOLD_LAST_MAX,
             config,
             running:  Arc::new(AtomicBool::new(false)),
-            net:      Mutex::new(Net { next: None, live: None, rx_wake: None, reporter: None, frames: None, nat: NatControl::new() }),
+            net:      Mutex::new(Net { session: Default::default(), rx_wake: None, reporter: None, frames: None, nat: NatControl::new() }),
             heartbeat,
+            cpu_cycles: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Give the transmit gap (`TX_GAP_CYCLES`) the CPU's cycle counter. The
+    /// CPU is built after this device, so it comes in here, once.
+    pub fn set_cpu_cycles(&self, cycles: CyclesPtr) {
+        let _ = self.cpu_cycles.set(cycles);
+    }
+
+    /// Whether the transmit gap holds the next frame back: the CPU has not
+    /// run `TX_GAP_CYCLES` since the last frame ended (`last_end`) and is not
+    /// parked (`idle-pause`; without it an idle CPU spins and its count moves).
+    fn tx_gap_holds(cpu_cycles: &OnceLock<CyclesPtr>, last_end: Option<u64>) -> bool {
+        let (Some(c), Some(end)) = (cpu_cycles.get(), last_end) else { return false };
+        #[cfg(feature = "idle-pause")]
+        if crate::cpu::idle_park::parked() { return false; }
+        c.get().wrapping_sub(end) < TX_GAP_CYCLES
     }
 
     /// Connect to the backend `[network]` selected. It runs from `start` to
@@ -317,7 +364,7 @@ impl Seeq8003 {
         net.nat = link.nat();
         net.rx_wake = Some(link.rx_wake());
         net.frames = Some(link.frames());
-        net.next = Some(link);
+        net.session.attach(link);
     }
 
     fn raise_interrupt(state: &mut SeeqState, dma_irq: bool, irq: &Option<IrqLine>) {
@@ -406,20 +453,32 @@ impl Seeq8003 {
 
     /// Drain TX DMA into a frame and push it to the NAT thread.
     /// Runs WITHOUT SeeqState lock. Returns a TxPumpResult to be applied under SeeqState lock.
+    ///
+    /// `partial` holds the bytes of a frame whose last descriptor has not been
+    /// reached yet. The poll can catch a chain the driver is still extending
+    /// (the channel stops at the end of what is there and is started again),
+    /// and the bytes it read are gone from the channel: kept here, they join
+    /// the rest of the frame; dropped, the rest goes out as a frame of its own,
+    /// starting in the middle of a packet.
     fn pump_tx(tx_dma: &Arc<dyn DmaClient>,
                tx_prod: &mut rtrb::Producer<Vec<u8>>,
                tx_wake: &Arc<crate::net::Wake>,
-               in_reset: &Arc<AtomicBool>) -> TxPumpResult {
-        if in_reset.load(Ordering::Relaxed) { return TxPumpResult::Nothing; }
-        let mut frame = Vec::with_capacity(1518);
+               in_reset: &Arc<AtomicBool>,
+               partial: &mut Vec<u8>) -> TxPumpResult {
+        if in_reset.load(Ordering::Relaxed) { partial.clear(); return TxPumpResult::Nothing; }
+        let mut frame = std::mem::take(partial);
+        if frame.capacity() == 0 { frame.reserve(1518); }
         let mut got_eop = false;
         let mut dma_st = DmaStatus::ok();
         while let Some((b, dst)) = tx_dma.read() {
             frame.push(b as u8);
             dma_st = dst;
             if dst.eop() { got_eop = true; break; }
+            // No frame is this long: the channel is not delivering one.
+            if frame.len() > TX_PARTIAL_MAX { frame.clear(); }
         }
-        if frame.is_empty() || !got_eop { return TxPumpResult::Nothing; }
+        if frame.is_empty() { return TxPumpResult::Nothing; }
+        if !got_eop { *partial = frame; return TxPumpResult::Nothing; }
 
         dlog_dev!(LogModule::Seeq, "SEEQ TX {} dma_st={:#x}", eth_summary(&frame), dma_st.0);
 
@@ -530,13 +589,13 @@ impl Seeq8003 {
     }
 
     /// Return current RX status byte without side-effects (no OLD-marking).
-    /// Used by HPC3 to mirror SEEQ status into rx_ctrl[7:0].
+    /// Used by HPC3 to mirror SEEQ status into rx_ctrl\[7:0\].
     pub fn get_rx_status(&self) -> u8 {
         lock_state!(self.state).rx_stat
     }
 
     /// Return current TX status byte without side-effects (no OLD-marking).
-    /// Used by HPC3 to mirror SEEQ status into tx_ctrl[7:0].
+    /// Used by HPC3 to mirror SEEQ status into tx_ctrl\[7:0\].
     pub fn get_tx_status(&self) -> u8 {
         lock_state!(self.state).tx_stat
     }
@@ -679,10 +738,10 @@ impl Seeq8003 {
     }
 
     pub fn register_locks(self: &Arc<Self>) {
-        use crate::locks::register_lock_fn;
-        let me = self.clone(); register_lock_fn("seeq::state",             move || me.state.is_locked());
-        let me = self.clone(); register_lock_fn("seeq::net",               move || me.net.is_locked());
-        let me = self.clone(); register_lock_fn("seeq::nat_ctl::snapshot", move || me.net.try_lock().map_or(false, |n| n.nat.snapshot.is_locked()));
+        use crate::locks::register_mutex_fn;
+        register_mutex_fn("seeq::state", self, |s| s.state.is_locked());
+        register_mutex_fn("seeq::net", self, |s| s.net.is_locked());
+        register_mutex_fn("seeq::nat_ctl::snapshot", self, |s| s.net.try_lock().map_or(false, |n| n.nat.snapshot.is_locked()));
     }
 }
 
@@ -695,26 +754,14 @@ impl Device for Seeq8003 {
     fn start(&self) {
         if self.running.swap(true, Ordering::SeqCst) { return; }
 
-        // The link for this run, and a fresh one for the next.
-        let mut link = {
-            let mut net = self.net.lock();
-            let Some(link) = net.next.take() else {
-                self.running.store(false, Ordering::SeqCst);
-                return;
-            };
-            match link.renew() {
-                Ok(next) => net.next = Some(next),
-                Err(e) => eprintln!("iris: network: {e}; the Ethernet stays down after this run"),
-            }
-            net.live = Some(link.running());
-            link
+        // The backend for this run; the previous one has ended first.
+        let started = self.net.lock().session.start("seeq-net");
+        let Some((Some(rings), reporter)) = started else {
+            self.running.store(false, Ordering::SeqCst);
+            return;
         };
-
-        // ── seeq-net thread: the network backend ─────────────────────────────
-        eprintln!("iris: networking backend = {}", link.describe());
-        link.spawn("seeq-net");
-        self.net.lock().reporter = link.reporter();
-        let Rings { to_net: tx_prod, from_net: rx_cons, tx_wake: tx_wake_enet, rx_wake: rx_wake_enet } = link.into_rings();
+        self.net.lock().reporter = reporter;
+        let Rings { to_net: tx_prod, from_net: rx_cons, tx_wake: tx_wake_enet, rx_wake: rx_wake_enet } = rings;
 
         // ── seeq-enet thread: DMA pump loop ───────────────────────────────────
         // Polls TX DMA, pushes frames to NAT; receives frames from NAT, writes to RX DMA.
@@ -735,9 +782,17 @@ impl Device for Seeq8003 {
         let rx_holding    = self.rx_holding.clone();
         let hold          = self.config.rx_hold;
         let hold_last_max = self.hold_last_max;
+        let cpu_cycles    = self.cpu_cycles.clone();
         thread::Builder::new().name("seeq-enet".into()).spawn(move || {
             let mut tx_prod = tx_prod;
             let mut rx_cons = rx_cons;
+            // A frame's bytes read so far, its last descriptor not yet in sight (see `pump_tx`).
+            let mut tx_partial: Vec<u8> = Vec::new();
+            // The CPU's cycle count when the last frame ended, and whether the
+            // last pass left a frame waiting for the gap (see `TX_GAP_CYCLES`).
+            let mut tx_last_end: Option<u64> = None;
+            let mut tx_gapped = false;
+            let mut gap_poll = TX_GAP_POLL_MIN;
             // Whether the last pass moved a frame. While frames are moving we go
             // straight round again: a wake-up that arrived while we were busy is
             // lost (the condvar has no memory), so waiting here would pace a
@@ -761,7 +816,7 @@ impl Device for Seeq8003 {
                 // Wait for an RX frame from NAT (or a TX kick), or the poll
                 // timeout to check TX DMA.
                 if !busy {
-                    notified = rx_wake_enet.wait(poll);
+                    notified = rx_wake_enet.wait(if tx_gapped { gap_poll } else { poll });
                 }
 
                 // Snapshot rx_cmd and station_addr for address filtering outside state lock.
@@ -775,9 +830,22 @@ impl Device for Seeq8003 {
                 // This breaks the ABBA deadlock:
                 //   Old: SeeqState → chan lock  (enet thread)
                 //   Old: chan lock → SeeqState  (CPU thread reading CTRL)
-                let tx_result = if let Some(ref dma) = tx_dma {
-                    Self::pump_tx(dma, &mut tx_prod, &tx_wake_enet, &in_reset_enet)
-                } else { TxPumpResult::Nothing };
+                // A frame not yet started waits for the transmit gap. Only a
+                // channel with work makes the wait short.
+                let gap = tx_partial.is_empty() && Self::tx_gap_holds(&cpu_cycles, tx_last_end);
+                let tx_result = match tx_dma {
+                    Some(ref dma) if !gap =>
+                        Self::pump_tx(dma, &mut tx_prod, &tx_wake_enet, &in_reset_enet, &mut tx_partial),
+                    _ => TxPumpResult::Nothing,
+                };
+                if matches!(tx_result, TxPumpResult::Sent { .. }) {
+                    tx_last_end = cpu_cycles.get().map(|c| c.get());
+                }
+                let was_gapped = tx_gapped;
+                tx_gapped = gap && tx_dma.as_ref().is_some_and(|d| d.is_active());
+                gap_poll = if !tx_gapped { TX_GAP_POLL_MIN }
+                           else if was_gapped { (gap_poll * 2).min(TX_GAP_POLL_MAX) }
+                           else { gap_poll };
 
                 // Drain the RX ring: discard leading chatter (frames the guest's
                 // address_filter rejects) cheaply so a busy LAN can't pin the ring
@@ -866,8 +934,8 @@ impl Device for Seeq8003 {
                 // Calling it unconditionally on every idle loop spin is wasteful and can
                 // re-raise a stale interrupt that the driver already cleared via CLRINT.
                 // Signal heartbeat activity bits for the display thread.
-                if tx_activity { heartbeat_enet.fetch_or(crate::dev::ng1::rex3::Rex3::HB_ENET_TX, Ordering::Relaxed); }
-                if rx_activity { heartbeat_enet.fetch_or(crate::dev::ng1::rex3::Rex3::HB_ENET_RX, Ordering::Relaxed); }
+                if tx_activity { heartbeat_enet.fetch_or(crate::status::hb::ENET_TX, Ordering::Relaxed); }
+                if rx_activity { heartbeat_enet.fetch_or(crate::status::hb::ENET_RX, Ordering::Relaxed); }
 
                 let did_something = tx_activity || rx_activity || dma_irq;
                 busy = tx_moved || rx_moved;
@@ -895,18 +963,15 @@ impl Device for Seeq8003 {
         // but we don't join them here (Device::stop is &self, not &mut self).
         // The next start() runs a fresh link. Any in-flight frames are
         // discarded, which is fine — we're stopping.
-        if let Some(live) = self.net.lock().live.take() {
-            live.store(false, Ordering::SeqCst);
-        }
+        self.net.lock().session.stop();
     }
 
     fn is_running(&self) -> bool { self.running.load(Ordering::Relaxed) }
-    fn get_clock(&self) -> u64   { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
             ("seeq".into(), "seeq status".into()),
-            ("net".into(),  "net status [tcp|udp|icmp|all] | net debug [tcp|udp|icmp] <on|off> [DEV] | net interfaces".into()),
+            ("net".into(),  "net status [tcp|udp|icmp|all] | net interfaces".into()),
         ]
     }
 
@@ -985,24 +1050,6 @@ impl Device for Seeq8003 {
                             }
                         }
                     }
-                    Some("debug") => {
-                        let proto = args.get(1).copied().unwrap_or("");
-                        let onoff = args.get(2).copied().unwrap_or("");
-                        let enable = match onoff {
-                            "on"  | "1" => true,
-                            "off" | "0" => false,
-                            _ => return Err("usage: net debug [tcp|udp|icmp] [on|off]".into()),
-                        };
-                        match proto {
-                            "tcp"  => { self.nat_control().debug_tcp.store(enable,  std::sync::atomic::Ordering::Relaxed);
-                                        writeln!(w, "TCP debug {}", if enable { "on" } else { "off" }).ok(); }
-                            "udp"  => { self.nat_control().debug_udp.store(enable,  std::sync::atomic::Ordering::Relaxed);
-                                        writeln!(w, "UDP debug {}", if enable { "on" } else { "off" }).ok(); }
-                            "icmp" => { self.nat_control().debug_icmp.store(enable, std::sync::atomic::Ordering::Relaxed);
-                                        writeln!(w, "ICMP debug {}", if enable { "on" } else { "off" }).ok(); }
-                            _ => return Err("usage: net debug [tcp|udp|icmp] [on|off]".into()),
-                        }
-                    }
                     Some("interfaces") | Some("ifaces") => {
                         // List host interfaces available for PCAP bridging.
                         #[cfg(feature = "pcap")]
@@ -1014,7 +1061,7 @@ impl Device for Seeq8003 {
                             writeln!(w, "PCAP support not built in (rebuild with --features pcap).").ok();
                         }
                     }
-                    _ => return Err("usage: net status [tcp|udp|icmp|all] | net debug [tcp|udp|icmp] [on|off] | net interfaces".into()),
+                    _ => return Err("usage: net status [tcp|udp|icmp|all] | net interfaces".into()),
                 }
             }
             _ => return Err("not found".into()),
@@ -1069,6 +1116,28 @@ impl Saveable for Seeq8003 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A frame waits until the CPU has run `TX_GAP_CYCLES` since the last
+    /// one ended, so IRIX 5.3 reads ACTIVE before a packet it just queued can
+    /// go out. With no counter wired, or no frame sent yet, nothing waits.
+    /// (Not with `idle-pause`: another test's parked CPU would open the gap.)
+    #[cfg(not(feature = "idle-pause"))]
+    #[test]
+    fn a_frame_waits_for_the_cpu_to_run_the_transmit_gap() {
+        let unwired = OnceLock::new();
+        assert!(!Seeq8003::tx_gap_holds(&unwired, Some(0)), "no counter: no gap");
+
+        let word = Box::into_raw(Box::new(1_000u64));
+        let cycles = OnceLock::new();
+        let _ = cycles.set(CyclesPtr::new(word));
+        assert!(!Seeq8003::tx_gap_holds(&cycles, None), "no frame sent yet: no gap");
+        assert!(Seeq8003::tx_gap_holds(&cycles, Some(1_000)), "the CPU has not moved");
+        unsafe { std::ptr::write_volatile(word, 1_000 + TX_GAP_CYCLES - 1) };
+        assert!(Seeq8003::tx_gap_holds(&cycles, Some(1_000)), "one cycle short");
+        unsafe { std::ptr::write_volatile(word, 1_000 + TX_GAP_CYCLES) };
+        assert!(!Seeq8003::tx_gap_holds(&cycles, Some(1_000)), "the gap has passed");
+        drop(unsafe { Box::from_raw(word) });
+    }
 
     /// Phase 1.7 round-trip: a fresh Seeq loaded from a captured save_state
     /// must re-serialize byte-identically. Mutates station_addr and the four
@@ -1157,14 +1226,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_restart_keeps_the_port_forwards() {
+        let (_hold, port, config) = Link::forward_on_a_held_port();
+        let seeq = Seeq8003::with_config(None, None, None, config.clone(), Arc::new(AtomicU64::new(0)));
+        seeq.attach(Link::with_gateway(config).unwrap().unwrap());
+        Link::assert_restart_keeps_the_forward(port, &|| seeq.start(), &|| seeq.stop());
+    }
+
+    /// A transmit channel that hands out scripted reads: `Some(eop)` is a byte
+    /// (the frame's last when `eop`), `None` is the channel running dry.
+    struct Script(Mutex<std::collections::VecDeque<Option<bool>>>, Mutex<u8>);
+
+    impl DmaClient for Script {
+        fn read(&self) -> Option<(u32, DmaStatus)> {
+            let step = self.0.lock().pop_front()??;
+            let mut n = self.1.lock();
+            *n += 1;
+            Some((*n as u32, if step { DmaStatus(DmaStatus::EOP) } else { DmaStatus::ok() }))
+        }
+        fn write(&self, _val: u32, _eop: bool) -> DmaStatus { DmaStatus::ok() }
+    }
+
+    /// A poll that catches a chain the driver is still extending reads part of
+    /// a frame and finds the channel dry. Those bytes belong to the frame that
+    /// the next poll completes; dropped, the rest would go out as a frame of
+    /// its own, starting in the middle of a packet.
+    #[test]
+    fn a_frame_the_channel_runs_dry_in_is_kept_for_the_next_poll() {
+        let script = Arc::new(Script(
+            Mutex::new([Some(false), Some(false), Some(false), None, Some(false), Some(true)].into_iter().collect()),
+            Mutex::new(0),
+        ));
+        let dma: Arc<dyn DmaClient> = script;
+        let (mut prod, mut cons) = rtrb::RingBuffer::<Vec<u8>>::new(4);
+        let wake = crate::net::Wake::new();
+        let in_reset = Arc::new(AtomicBool::new(false));
+        let mut partial = Vec::new();
+
+        let r = Seeq8003::pump_tx(&dma, &mut prod, &wake, &in_reset, &mut partial);
+        assert!(matches!(r, TxPumpResult::Nothing));
+        assert!(cons.pop().is_err(), "a cut-off frame was sent");
+        assert_eq!(partial, [1, 2, 3]);
+
+        let r = Seeq8003::pump_tx(&dma, &mut prod, &wake, &in_reset, &mut partial);
+        assert!(matches!(r, TxPumpResult::Sent { .. }));
+        assert_eq!(cons.pop().unwrap(), [1, 2, 3, 4, 5], "the frame is its bytes from both polls");
+        assert!(partial.is_empty());
+    }
+
     /// Wait for a condition another thread brings about. Fails the test
     /// rather than hanging if it never does.
     fn wait_for<F: Fn() -> bool>(what: &str, done: F) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while !done() {
-            assert!(std::time::Instant::now() < deadline, "timed out waiting for {what}");
-            thread::yield_now();
-        }
+        assert!(crate::test_board::until(done), "timed out waiting for {what}");
     }
 
     /// A SEEQ on a loopback link with `ring` as its receive channel, running,

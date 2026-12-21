@@ -24,8 +24,8 @@
 //! powered as soon as it is out of reset, and its clock generators, DAC
 //! clock sources and mutes decide how each output channel plays.
 //!
-//! Output goes to the host through [`crate::host_audio`], the stream HAL2
-//! plays through, opened when a channel first plays.
+//! Output goes to the host through [`crate::host_audio`]: an output for each
+//! channel, mixed into one host stream that opens when either first plays.
 
 use std::sync::Arc;
 
@@ -33,10 +33,12 @@ use crate::snapshot::{get_field, hex_u32, hex_u64, load_u16_slice, toml_u32, tom
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 use parking_lot::Mutex;
+use crate::clock::Clock;
 use crate::config::AudioConfig;
+use crate::dev::audio_dump::AudioDump;
 use crate::dev::crime_mem::O2Memory;
 use crate::traits::BusDevice;
-use crate::host_audio::{HostOut, Resampler};
+use crate::host_audio::{Meter, Output, Skip};
 
 /// Where the audio registers sit, and their 16 KB block.
 pub const MACE_AUDIO: u32 = 0x1f30_0000;
@@ -78,10 +80,9 @@ mod ad1843 {
     pub const POWER: usize = 28;
 }
 
-/// The trace: every register access and codec operation, on stderr.
+/// The trace under `log o2audio`: every register access and codec operation.
 fn tracing() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("IRIS_O2_AUDIO_TRACE").is_some())
+    crate::devlog::devlog_is_active(crate::devlog::LogModule::O2Audio)
 }
 
 #[derive(Clone, Copy)]
@@ -95,7 +96,7 @@ struct Chan {
     ust: u32,
     /// When the channel started running at `rate`, and the frames it has
     /// moved since.
-    start: Option<Instant>,
+    start: Option<u64>,
     done: u64,
     rate: u32,
     /// Output: items played from an empty ring since it last had data.
@@ -113,21 +114,24 @@ impl Chan {
     /// second behind (a host stall is skipped, not replayed). A new rate
     /// starts the count again: amesh moved a running clock from 48 to
     /// 32 kHz, the old count passed the new target, and the difference,
-    /// unsigned, wrapped to a loop the service thread never left.
-    fn due(&mut self, now: Instant, rate: u32) -> u64 {
+    /// unsigned, wrapped to a loop the pump never left. Returns the
+    /// frames due and the frames skipped.
+    fn due(&mut self, now: u64, rate: u32) -> (u64, u64) {
         if self.start.is_none() || self.rate != rate {
             self.start = Some(now);
             self.done = 0;
             self.rate = rate;
         }
-        let target = (now - self.start.unwrap()).as_micros() as u64 * rate as u64 / 1_000_000;
+        let target = now.saturating_sub(self.start.unwrap()) / 1000 * rate as u64 / 1_000_000;
         let lag = rate as u64 / 4;
+        let mut skipped = 0;
         if target > self.done + lag {
+            skipped = target - lag - self.done;
             self.done = target - lag;
         }
         let due = target.saturating_sub(self.done);
         self.done = self.done.max(target);
-        due
+        (due, skipped)
     }
 
     /// Blocks in the ring: write minus read, in 32-byte units.
@@ -163,7 +167,7 @@ struct State {
     status_in: u64,
     ch: [Chan; 3],
     codec: [u16; 32],
-    /// What the outputs played since the service thread last took it: per
+    /// What the outputs played since the pump last took it: per
     /// catch-up, each output's pairs and rate.
     played: Vec<([Vec<(i16, i16)>; 2], [u32; 2])>,
 }
@@ -271,18 +275,24 @@ pub struct AudioIo<'a> {
     pub ust: u32,
 }
 
-/// The host side: the stream, and a resampler per output channel.
+/// The host side: an output for each channel, each at its own rate, mixed
+/// into one host stream that opens when either first plays.
+#[derive(Default)]
 struct Player {
-    out: HostOut,
-    rs: [Option<Resampler>; 2],
+    out: Option<Vec<Output>>,
+    tried_open: bool,
+    /// One channel's pairs, interleaved for a write.
+    scratch: Vec<i16>,
 }
 
 pub struct MaceAudio {
+    /// The machine clock the channels' frames are paced on.
+    clock: Clock,
+    /// What the DACs moved and skipped (`audio status`).
+    meter: Arc<Meter>,
     st: Mutex<State>,
-    player: Mutex<Option<Player>>,
+    player: Mutex<Player>,
     config: Mutex<Option<AudioConfig>>,
-    tried_open: AtomicBool,
-    underruns: Arc<AtomicU64>,
     /// For the trace: non-zero sample pairs each output played, and when
     /// that was last reported.
     heard: [AtomicU64; 2],
@@ -292,36 +302,26 @@ pub struct MaceAudio {
     gaps: [AtomicU64; 2],
     gap_items: [AtomicU64; 2],
     last_report: Mutex<Option<Instant>>,
-    /// IRIS_O2_AUDIO_DUMP=<file>: every sample each output plays, at the
-    /// guest's rate, before resampling (see `dump`).
-    dump: Mutex<Option<std::io::BufWriter<std::fs::File>>>,
+    /// `IRIS_AUDIO_DUMP=<file>`: every sample each output plays, at the
+    /// guest's rate, before resampling (see `audio_dump`).
+    dump: Option<Arc<AudioDump>>,
     /// Its bits of MACE's ISA status (0..7).
     irq: std::sync::OnceLock<Vec<crate::irq::IrqLine>>,
 }
 
-impl Default for MaceAudio {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl MaceAudio {
-    pub fn new() -> Self {
+    pub fn new(clock: Clock) -> Self {
         Self {
+            clock,
+            meter: Meter::new("MACE audio", &["analog in", "analog out 1", "analog out 2"]),
             st: Mutex::new(State::new()),
-            player: Mutex::new(None),
+            player: Mutex::new(Player::default()),
             config: Mutex::new(None),
-            tried_open: AtomicBool::new(false),
-            underruns: Arc::new(AtomicU64::new(0)),
             heard: [AtomicU64::new(0), AtomicU64::new(0)],
             gaps: [AtomicU64::new(0), AtomicU64::new(0)],
             gap_items: [AtomicU64::new(0), AtomicU64::new(0)],
             last_report: Mutex::new(None),
-            dump: Mutex::new(
-                std::env::var_os("IRIS_O2_AUDIO_DUMP")
-                    .and_then(|p| std::fs::File::create(p).ok())
-                    .map(std::io::BufWriter::new),
-            ),
+            dump: AudioDump::from_env(),
             irq: std::sync::OnceLock::new(),
         }
     }
@@ -372,9 +372,7 @@ impl MaceAudio {
                 }
             }
         };
-        if tracing() {
-            eprintln!("o2audio: read  {off:#04x} = {v:#x}");
-        }
+        crate::dlog!(crate::devlog::LogModule::O2Audio, "o2audio: read  {off:#04x} = {v:#x}");
         v
     }
 
@@ -382,9 +380,7 @@ impl MaceAudio {
     pub fn write(&self, addr: u32, val: u64) {
         let mut st = self.st.lock();
         let off = addr & 0x78;
-        if tracing() {
-            eprintln!("o2audio: write {off:#04x} = {val:#x}");
-        }
+        crate::dlog!(crate::devlog::LogModule::O2Audio, "o2audio: write {off:#04x} = {val:#x}");
         match off {
             0x00 => {
                 // Bit 0 is the codec reset; the volume latches clear by
@@ -402,9 +398,7 @@ impl MaceAudio {
                     let reg = ((val >> 17) & 31) as usize;
                     if val & (1 << 16) == 0 {
                         st.codec[reg] = val as u16;
-                        if tracing() {
-                            eprintln!("o2audio: codec reg {reg:2} <- {:#06x} ({})", val as u16, val as u16);
-                        }
+                        crate::dlog!(crate::devlog::LogModule::O2Audio, "o2audio: codec reg {reg:2} <- {:#06x} ({})", val as u16, val as u16);
                     } else {
                         st.status_in = st.codec_read(reg) as u64;
                     }
@@ -458,7 +452,7 @@ impl MaceAudio {
     }
 
     /// Drive the interface's status bits: after a register access and after
-    /// the service loop moves the rings.
+    /// the pump moves the rings.
     pub fn update_irq(&self) {
         let Some(lines) = self.irq.get() else { return };
         let bits = self.isa_bits();
@@ -472,13 +466,9 @@ impl MaceAudio {
     }
 
     /// Play what is due on each output channel since the last call, from
-    /// its ring to the host. Called from the machine's service thread.
+    /// its ring to the host. Called from the machine's pump (its timer thread).
     pub fn poll(&self, io: &AudioIo) {
-        self.poll_at(io, Instant::now());
-    }
-
-    fn poll_at(&self, io: &AudioIo, now: Instant) {
-        self.catch_up_at(io, now);
+        self.catch_up(io);
         let played = std::mem::take(&mut self.st.lock().played);
         for (pcm, rates) in &played {
             self.dump(pcm, rates);
@@ -486,18 +476,14 @@ impl MaceAudio {
         }
     }
 
-    /// Move each channel's ring up to now, keeping what the outputs played
-    /// for the next [`Self::poll`]. A read of the registers comes here
-    /// first, so software sees the pointers as they stand, not as of the
-    /// last service pass up to 2 ms ago: IRIX reads the read pointer about
-    /// once a millisecond and keeps its write pointer only about 2 ms
-    /// ahead of it, so a pass that found the ring that stale played it dry
-    /// and filled the tone with zeros.
-    pub fn catch_up(&self, io: &AudioIo) {
-        self.catch_up_at(io, Instant::now());
+    /// An output channel is playing from a ring with data: the pump passes again soon,
+    /// since IRIX keeps its write pointer only 2 ms ahead of the read pointer it reads.
+    pub fn active(&self) -> bool {
+        self.st.lock().ch[1..].iter().any(|c| c.running() && c.depth() != 0)
     }
 
-    fn catch_up_at(&self, io: &AudioIo, now: Instant) {
+    fn catch_up(&self, io: &AudioIo) {
+        let now = self.clock.now();
         let mut st = self.st.lock();
         let mut pcm: [Vec<(i16, i16)>; 2] = [Vec::new(), Vec::new()];
         let mut rates = [0u32; 2];
@@ -508,11 +494,15 @@ impl MaceAudio {
         match st.adc_rate() {
             Some(rate) if st.ch[0].running() => {
                 let c = &mut st.ch[0];
-                for _ in 0..c.due(now, rate) {
+                let (due, stale) = c.due(now, rate);
+                self.meter.skipped(0, Skip::Stale, stale);
+                let mut moved = 0;
+                for _ in 0..due {
                     let next = (c.wptr + BLOCK) & PTR_MASK;
                     if c.sub == 0 && next == c.rptr {
                         break; // full: the engine never fills the last slot
                     }
+                    moved += 1;
                     let addr = io.ring_base | c.wptr | c.sub * 8;
                     if let Some(o) = ram.dma_offset(addr).map(|o| o as u64) {
                         // Each half: sign extension, the sample, 0xff.
@@ -527,6 +517,8 @@ impl MaceAudio {
                     c.msc = c.msc.wrapping_add(1);
                     c.ust = io.ust;
                 }
+                self.meter.add(0, moved);
+                self.meter.skipped(0, Skip::Full, due - moved);
             }
             _ => st.ch[0].start = None,
         }
@@ -542,9 +534,13 @@ impl MaceAudio {
             let (gain_l, gain_r) = st.dac_gain(n);
             let c = &mut st.ch[n];
             rates[out] = rate;
-            for _ in 0..c.due(now, rate) {
+            let (due, stale) = c.due(now, rate);
+            self.meter.skipped(n, Skip::Stale, stale);
+            let mut dry = 0;
+            for _ in 0..due {
                 let mut item = (0i16, 0i16);
                 if c.depth() == 0 {
+                    dry += 1;
                     c.dry = c.dry.saturating_add(1);
                 } else {
                     if c.dry != 0 && c.dry < rate / 2 {
@@ -572,6 +568,8 @@ impl MaceAudio {
                 c.ust = io.ust;
                 pcm[out].push(item);
             }
+            self.meter.add(n, due - dry);
+            self.meter.skipped(n, Skip::Dry, dry);
         }
         if pcm.iter().any(|p| !p.is_empty()) {
             st.played.push((pcm, rates));
@@ -582,85 +580,66 @@ impl MaceAudio {
         if tracing() {
             let mut last = self.last_report.lock();
             if last.is_none_or(|t| t.elapsed().as_secs() >= 1) {
-                *last = Some(now);
+                *last = Some(Instant::now());
                 let h = [0, 1].map(|k| self.heard[k].swap(0, Ordering::Relaxed));
                 if h != [0, 0] {
-                    eprintln!("o2audio: non-zero pairs played: out1 {} out2 {}", h[0], h[1]);
+                    crate::dlog!(crate::devlog::LogModule::O2Audio, "o2audio: non-zero pairs played: out1 {} out2 {}", h[0], h[1]);
                 }
                 let g = [0, 1].map(|k| self.gaps[k].swap(0, Ordering::Relaxed));
                 let gi = [0, 1].map(|k| self.gap_items[k].swap(0, Ordering::Relaxed));
                 if g != [0, 0] {
-                    eprintln!("o2audio: ring ran dry: out1 {} ({} items) out2 {} ({} items)", g[0], gi[0], g[1], gi[1]);
+                    crate::dlog!(crate::devlog::LogModule::O2Audio, "o2audio: ring ran dry: out1 {} ({} items) out2 {} ({} items)", g[0], gi[0], g[1], gi[1]);
                 }
             }
         }
     }
 
-    /// Append one record per output that played: the output (u8), its rate
-    /// and pair count (u32 each), then the pairs, all little-endian. Works
-    /// with or without host output, so a muted run can still be checked.
+    /// Record each output that played, with or without host output, so a
+    /// muted run can still be checked.
     fn dump(&self, pcm: &[Vec<(i16, i16)>; 2], rates: &[u32; 2]) {
-        use std::io::Write;
-        let mut dump = self.dump.lock();
-        let Some(w) = dump.as_mut() else { return };
+        let Some(dump) = self.dump.as_ref() else { return };
         for out in 0..2 {
-            if pcm[out].is_empty() {
-                continue;
-            }
-            let mut rec = Vec::with_capacity(9 + pcm[out].len() * 4);
-            rec.push(out as u8);
-            rec.extend_from_slice(&rates[out].to_le_bytes());
-            rec.extend_from_slice(&(pcm[out].len() as u32).to_le_bytes());
-            for &(l, r) in &pcm[out] {
-                rec.extend_from_slice(&l.to_le_bytes());
-                rec.extend_from_slice(&r.to_le_bytes());
-            }
-            let _ = w.write_all(&rec);
+            dump.record(out as u8, rates[out], pcm[out].iter().copied());
         }
-        let _ = w.flush();
     }
 
-    /// Resample each channel to the host rate, mix and push.
+    /// Write each channel's pairs to its host stream at the channel's rate.
     fn play(&self, pcm: &[Vec<(i16, i16)>; 2], rates: &[u32; 2]) {
         let mut player = self.player.lock();
-        if player.is_none() && !self.tried_open.swap(true, Ordering::Relaxed) {
+        let p = &mut *player;
+        if pcm.iter().all(Vec::is_empty) {
+            return;
+        }
+        if p.out.is_none() && !std::mem::replace(&mut p.tried_open, true) {
             if let Some(cfg) = self.config.lock().clone() {
-                let ring = |rate: u32| rate as usize * 2 / 5; // 200 ms of stereo
-                *player = crate::host_audio::open_output(&cfg, self.underruns.clone(), Arc::new(AtomicBool::new(true)), ring, "O2 audio", "IRIS_O2_AUDIO_CAPTURE")
-                    .map(|out| Player { out, rs: [None, None] });
+                // A channel that is not running has no rate yet; it sets
+                // its own when it first plays.
+                let open_rates = rates.map(|r| if r == 0 { IDLE_RATE } else { r });
+                p.out = crate::host_audio::open_outputs(&cfg, "O2 audio", 2, &open_rates, &iris_env::AUDIO_CAPTURE_MACE);
             }
         }
-        let Some(p) = player.as_mut() else { return };
-        let host = p.out.stream_rate;
-        let mut mixed: Vec<i32> = Vec::new();
-        for out in 0..2 {
-            if pcm[out].is_empty() {
+        let Some(outs) = p.out.as_mut() else { return };
+        for (ch, out) in outs.iter_mut().enumerate() {
+            if pcm[ch].is_empty() {
                 continue;
             }
-            let rs = p.rs[out].get_or_insert_with(|| Resampler::new(rates[out], host));
-            if rs.in_rate != rates[out] {
-                *rs = Resampler::new(rates[out], host);
+            if out.rate() != rates[ch] {
+                let _ = out.set_rate(rates[ch]);
             }
-            // The resampler writes into a ring; take its output back out.
-            let (mut prod, mut cons) = rtrb::RingBuffer::<i16>::new(pcm[out].len() * 2 * (host as usize / rates[out] as usize + 2) + 8);
-            for &(l, r) in &pcm[out] {
-                rs.push(l, r, &mut prod);
-            }
-            let mut k = 0;
-            while let Ok(v) = cons.pop() {
-                if k < mixed.len() {
-                    mixed[k] += v as i32;
-                } else {
-                    mixed.push(v as i32);
-                }
-                k += 1;
-            }
-        }
-        for v in mixed {
-            let _ = p.out.producer.push(v.clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+            p.scratch.clear();
+            p.scratch.extend(pcm[ch].iter().flat_map(|&(l, r)| [l, r]));
+            out.write(&p.scratch);
         }
     }
+
+    /// Times an output ran dry while its channel was playing.
+    pub fn underruns(&self) -> u64 {
+        self.player.lock().out.iter().flatten().map(|o| o.stats().underruns).sum()
+    }
 }
+
+/// The rate an output that has not played yet is opened at.
+const IDLE_RATE: u32 = 44100;
 
 /// The bus side: MACE's 64-bit audio registers; a 32-bit read is the half
 /// it names, narrower reads the low bits, and every store the value as
@@ -759,36 +738,31 @@ impl crate::traits::Device for MaceAudio {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
+
+    fn audio_frames(&self) -> Option<u64> {
+        Some(self.meter.total())
+    }
+
+    fn audio_report(&self) -> Option<String> {
+        let st = self.st.lock();
+        let rate = |n: usize| st.dac_rate(n).filter(|_| st.ch[n].running());
+        let rates = [st.adc_rate().filter(|_| st.ch[0].running()), rate(1), rate(2)];
+        let player = self.player.lock();
+        let outs: Vec<&Output> = player.out.iter().flatten().collect();
+        Some(self.meter.report(&rates, &outs))
+    }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("audio".to_string(), "MACE audio + AD1843: audio status | audio codec".to_string())]
+        vec![("audio".to_string(), "MACE audio: audio codec (the AD1843 registers; audio status is the monitor's)".to_string())]
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut w: Box<dyn std::io::Write + Send>) -> Result<(), String> {
         use std::io::Write;
-        if cmd != "audio" {
-            return Err("Command not found".to_string());
+        if cmd != "audio" || args != ["codec"] {
+            return Err("Usage: audio codec".to_string());
         }
-        let st = self.st.lock();
-        match args.first().copied().unwrap_or("status") {
-            "status" => {
-                writeln!(w, "MACE audio: control {:#x}, codec control {:#x}, mask {:#x}, host output {}",
-                    st.ctl, st.codec_ctl, st.mask, if self.player.lock().is_some() { "open" } else { "closed" }).ok();
-                for (n, name) in ["input", "output 1", "output 2"].iter().enumerate() {
-                    let c = &st.ch[n];
-                    writeln!(w, "  {name}: control {:#x} read {:#05x} write {:#05x} depth {} MSC {} {}",
-                        c.ctl, c.rptr, c.wptr, c.depth(), c.msc, if c.running() { "running" } else { "stopped" }).ok();
-                }
-                let rate = |r: Option<u32>| r.map_or("off".to_string(), |r| format!("{r} Hz"));
-                writeln!(w, "  rates: DAC1 {} DAC2 {} ADC {}", rate(st.dac_rate(1)), rate(st.dac_rate(2)), rate(st.adc_rate())).ok();
-            }
-            "codec" => {
-                for (i, v) in st.codec.iter().enumerate() {
-                    writeln!(w, "  AD1843 reg {i:2}: {v:#06x}").ok();
-                }
-            }
-            _ => return Err("Usage: audio status | codec".to_string()),
+        for (i, v) in self.st.lock().codec.iter().enumerate() {
+            writeln!(w, "  AD1843 reg {i:2}: {v:#06x}").ok();
         }
         Ok(())
     }
@@ -810,7 +784,7 @@ mod tests {
     #[test]
     fn save_load_round_trip() {
         use crate::traits::Saveable;
-        let src = MaceAudio::new();
+        let src = MaceAudio::new(Clock::stepped());
         src.write(MACE_AUDIO, 0);
         write_codec(&src, 28, 0x3800);
         write_codec(&src, 17, 44100);
@@ -822,7 +796,7 @@ mod tests {
                               start: None, done: 99, rate: 44100, dry: 3 };
         }
         let v1 = src.save_state();
-        let dst = MaceAudio::new();
+        let dst = MaceAudio::new(Clock::stepped());
         dst.load_state(&v1).expect("load_state");
         assert_eq!(v1, dst.save_state(), "MaceAudio save_state mismatch after load_state round-trip");
         assert_eq!(read_codec(&dst, 17), 44100, "the codec's clock rate is restored");
@@ -832,7 +806,7 @@ mod tests {
     /// powers up when told to.
     #[test]
     fn the_codec_comes_up_and_powers_on() {
-        let a = MaceAudio::new();
+        let a = MaceAudio::new(Clock::stepped());
         assert_eq!(a.read(MACE_AUDIO) & 3, 3, "held in reset, codec present");
         a.write(MACE_AUDIO, 0);
         assert_eq!(a.read(MACE_AUDIO) & 3, 2, "out of reset");
@@ -850,14 +824,108 @@ mod tests {
     #[test]
     fn a_rate_change_restarts_the_pacing() {
         let mut c = Chan { ctl: CTRL_ENABLE, ..Chan::RESET };
-        let t0 = Instant::now();
-        assert_eq!(c.due(t0, 48000), 0);
-        let t1 = t0 + std::time::Duration::from_millis(100);
-        assert_eq!(c.due(t1, 48000), 4800);
-        let t2 = t1 + std::time::Duration::from_millis(1);
-        assert_eq!(c.due(t2, 32000), 0, "new rate: count starts again");
-        let t3 = t2 + std::time::Duration::from_millis(10);
-        assert_eq!(c.due(t3, 32000), 320);
+        let ms = |n: u64| n * 1_000_000;
+        assert_eq!(c.due(0, 48000).0, 0);
+        assert_eq!(c.due(ms(100), 48000).0, 4800);
+        assert_eq!(c.due(ms(101), 32000).0, 0, "new rate: count starts again");
+        assert_eq!(c.due(ms(111), 32000).0, 320);
+    }
+
+    /// Every frame the clock made due is moved or skipped: a stall past the
+    /// quarter second the clock replays is stale, the ring's shortfall dry.
+    #[test]
+    fn a_stall_and_an_empty_ring_are_skipped_not_moved() {
+        let ram = O2Memory::single(8 << 20);
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800);
+        write_codec(&a, 17, 8000);
+        write_codec(&a, 15, 1 << 8);
+        write_codec(&a, 27, 1 << 8);
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        a.write(MACE_AUDIO + 0x50, 32 * u64::from(BLOCK)); // 32 blocks of 4 frames
+        let io = AudioIo { ram: &ram, ring_base: 0x0010_0000, ust: 0 };
+        a.poll(&io);
+        clock.step(2_000_000_000);
+        a.poll(&io);
+        // 2 s at 8 kHz: the last 2000 frames replayed, the ring held 128.
+        let text = a.meter.report(&[None, Some(8000), None], &[]);
+        assert!(text.contains("analog out 1: 128 moved, guest rate 8000 Hz\n    skipped: stale 14000, dry 1872, ring full 0"), "{text}");
+    }
+
+    /// The channels are paced on the machine clock: no frames come due while it is stopped.
+    #[test]
+    fn a_stopped_machine_moves_no_frames() {
+        let ram = O2Memory::single(8 << 20);
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800);
+        write_codec(&a, 17, 8000);
+        write_codec(&a, 15, 1 << 8);
+        write_codec(&a, 27, 1 << 8);
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        a.write(MACE_AUDIO + 0x50, 32 * u64::from(BLOCK));
+        let io = AudioIo { ram: &ram, ring_base: 0x0010_0000, ust: 0 };
+        a.poll(&io);
+        clock.step(10_000_000);
+        a.poll(&io);
+        let moved = a.msc_ust(1) >> 32;
+        assert_eq!(moved, 80, "10 ms at 8 kHz");
+        clock.stop();
+        clock.step(1_000_000_000);
+        a.poll(&io);
+        assert_eq!(a.msc_ust(1) >> 32, moved, "a stopped machine plays nothing");
+        clock.start();
+        clock.step(10_000_000);
+        a.poll(&io);
+        assert_eq!(a.msc_ust(1) >> 32, moved + 80);
+    }
+
+    /// The dump holds, per DAC, the frames it played: the ring's samples,
+    /// then the silence of a ring that ran dry, with no host stream.
+    #[test]
+    fn the_dump_holds_the_frames_each_dac_played() {
+        let ram = O2Memory::single(8 << 20);
+        let (dump, bytes) = crate::dev::audio_dump::tests::dump();
+        let clock = Clock::stepped();
+        let mut a = MaceAudio::new(clock.clone());
+        a.dump = Some(dump);
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800);
+        write_codec(&a, 9, 0x0c0c); // 6 dB down: the dump follows the DAC gain
+        write_codec(&a, 17, 8000);
+        write_codec(&a, 15, 1 << 8);
+        write_codec(&a, 27, 1 << 8);
+        let ring_base = 0x0010_0000u32;
+        let ring = |i: u32| ((i as i32 + 1) * 100, -(i as i32 + 1) * 50);
+        for i in 0..8u32 {
+            let o = ram.dma_offset(ring_base | 0x1000 | i * 8).unwrap();
+            ram.put_be(o, 4, (ring(i).0 << 8) as u32);
+            ram.put_be(o + 4, 4, (ring(i).1 << 8) as u32);
+        }
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        a.write(MACE_AUDIO + 0x50, 2 * u64::from(BLOCK)); // 8 frames
+        let io = AudioIo { ram: &ram, ring_base, ust: 0 };
+        a.poll(&io);
+        clock.step(1_000_000);
+        a.poll(&io); // 8 frames due at 8 kHz: the ring's
+        clock.step(1_000_000);
+        a.poll(&io); // 8 more: the ring is empty
+        let want = |frames: Vec<(i16, i16)>| {
+            let mut rec = vec![0u8]; // the first DAC
+            rec.extend_from_slice(&8000u32.to_le_bytes());
+            rec.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+            rec.extend(frames.iter().flat_map(|&(l, r)| [l.to_le_bytes(), r.to_le_bytes()]).flatten());
+            rec
+        };
+        let (gl, gr) = a.st.lock().dac_gain(1);
+        assert!(gl < 0.6 && gr < 0.6, "the gain is not unity");
+        let scale = |v: i32, g: f32| (v as f32 * g).round() as i16;
+        let tone: Vec<(i16, i16)> = (0..8).map(|i| (scale(ring(i).0, gl), scale(ring(i).1, gr))).collect();
+        assert_eq!(tone[1], (100, -50), "200 and -100 at about half");
+        assert_eq!(bytes.get(), [want(tone), want(vec![(0, 0); 8])].concat());
     }
 
     /// With the ADC running, the input ring fills with silence (0xff in
@@ -865,7 +933,8 @@ mod tests {
     #[test]
     fn the_input_ring_fills_with_silence() {
         let ram = O2Memory::single(8 << 20);
-        let a = MaceAudio::new();
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
         a.write(MACE_AUDIO, 0);
         write_codec(&a, 28, 0x1000); // clock 2 on, converters up
         write_codec(&a, 20, 48000);
@@ -876,13 +945,13 @@ mod tests {
         let ring_base = 0x0010_0000u32;
         let io = AudioIo { ram: &ram, ring_base, ust: 1 };
         a.poll(&io);
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        clock.step(30_000_000);
         a.poll(&io);
         let wp = a.read(MACE_AUDIO + 0x30) as u32;
         assert!(wp > 0, "the engine wrote");
         let m = &ram;
         assert_eq!(m.get_be(m.dma_offset(ring_base).unwrap(), 4), 0xff);
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        clock.step(250_000_000);
         a.poll(&io);
         assert_eq!(a.read(MACE_AUDIO + 0x38) as u32, PTR_MASK, "full: one block short");
         assert_ne!(a.isa_bits() & 0x04, 0, "the full threshold raised the input bit");
@@ -891,7 +960,7 @@ mod tests {
     /// The DAC gain register attenuates by 1.5 dB a step and mutes.
     #[test]
     fn dac_gain_attenuates_and_mutes() {
-        let a = MaceAudio::new();
+        let a = MaceAudio::new(Clock::stepped());
         a.write(MACE_AUDIO, 0);
         let gains = |a: &MaceAudio| a.st.lock().dac_gain(1);
         write_codec(&a, 9, 0x0808); // unity
@@ -913,7 +982,8 @@ mod tests {
     #[test]
     fn an_output_ring_plays_at_the_dac_rate() {
         let ram = O2Memory::single(8 << 20);
-        let a = MaceAudio::new();
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
         a.write(MACE_AUDIO, 0);
         write_codec(&a, 28, 0x0800); // clock 1 on, converters up
         write_codec(&a, 17, 8000);
@@ -934,7 +1004,7 @@ mod tests {
         assert_eq!(a.isa_bits() & 0x10, 0, "half full is not below half");
         let io = AudioIo { ram: &ram, ring_base, ust: 7 };
         a.poll(&io);
-        std::thread::sleep(std::time::Duration::from_millis(60));
+        clock.step(60_000_000);
         a.poll(&io);
         // 8000 Hz for ~60 ms: ~480 pairs, ~120 blocks... capped by the ring.
         let rp = a.read(MACE_AUDIO + 0x48) as u32;
@@ -951,14 +1021,14 @@ mod tests {
     /// thread passes about every 2.1 ms when the machine is quiet. Reading
     /// a pointer last moved by such a pass, IRIX fell behind: a pass wanted
     /// 16 or 17 frames, sometimes found fewer and played zeros in the middle
-    /// of the tone, so 8 and 11 kHz played sharp and long. A register read
-    /// brings the ring up to date first, and it never runs dry.
+    /// of the tone, so 8 and 11 kHz played sharp and long. Passes every
+    /// 100 µs while a channel runs keep the ring from running dry.
     #[test]
-    fn a_register_read_catches_the_ring_up_so_irix_keeps_ahead() {
-        let us = std::time::Duration::from_micros;
-        let run = |catch_up: bool| {
+    fn frequent_passes_keep_the_ring_ahead_of_irix() {
+        let run = |often: bool| {
             let ram = O2Memory::single(8 << 20);
-            let a = MaceAudio::new();
+            let clock = Clock::stepped();
+            let a = MaceAudio::new(clock.clone());
             a.write(MACE_AUDIO, 0);
             write_codec(&a, 28, 0x0800);
             write_codec(&a, 17, 8000);
@@ -971,26 +1041,188 @@ mod tests {
             }
             a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
             let io = AudioIo { ram: &ram, ring_base, ust: 0 };
-            let t0 = Instant::now();
             for step in 0..4000u64 {
-                let t = t0 + us(step * 50);
+                clock.step(if step == 0 { 0 } else { 50_000 });
                 if step % 20 == 0 {
-                    if catch_up {
-                        a.catch_up_at(&io, t);
-                    }
                     let rptr = a.read(MACE_AUDIO + 0x48);
                     a.write(MACE_AUDIO + 0x50, rptr + 17 * 8);
                 }
-                if step % 42 == 0 {
-                    a.poll_at(&io, t);
+                if step % if often { 2 } else { 42 } == 0 {
+                    a.poll(&io);
                 }
             }
             (a.gaps[0].load(Ordering::Relaxed), a.msc_ust(1) >> 32)
         };
         let (gaps, _) = run(false);
-        assert!(gaps > 0, "a pointer only as fresh as the last pass let the ring run dry");
+        assert!(gaps > 0, "a pointer only as fresh as a 2 ms pass let the ring run dry");
         let (gaps, frames) = run(true);
         assert_eq!(gaps, 0, "the ring never ran dry");
         assert!((1590..=1600).contains(&frames), "200 ms at 8 kHz played, got {frames}");
+    }
+
+    /// Detached host outputs for both DACs, and the host that hears the first. The service
+    /// pass and the host step a virtual clock 2 ms at a time.
+    fn detached_player(a: &MaceAudio) -> crate::host_audio::test_signal::TestHost {
+        use crate::host_audio::test_signal::detached;
+        let ((out0, host), (out1, _)) = (detached(48000, 2), detached(IDLE_RATE, 2));
+        let mut p = a.player.lock();
+        p.out = Some(vec![out0, out1]);
+        p.tried_open = true;
+        host
+    }
+
+    /// Guest memory to a detached host output through the service pass: the host hears the
+    /// ring's two tones, each on its own side, and the DAC mute bits silence what follows.
+    #[test]
+    fn a_tone_in_guest_memory_reaches_the_host_on_a_stepped_clock() {
+        use crate::host_audio::test_signal::*;
+        let ram = O2Memory::single(8 << 20);
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
+        let mut host = detached_player(&a);
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800); // clock 1 on, converters up
+        write_codec(&a, 17, 48000);
+        write_codec(&a, 15, 1 << 8); // DAC1 from clock 1
+        write_codec(&a, 27, 1 << 8); // DAC1 on
+        write_codec(&a, 9, 0x0808); // unity gain
+        // Five and ten cycles fill the 512-pair ring exactly.
+        let (left, right) = (5.0 * 48000.0 / 512.0, 10.0 * 48000.0 / 512.0);
+        let tone = tones(512, 48000, left, right, 16000.0);
+        let ring_base = 0x0010_0000u32;
+        for (i, &v) in tone.iter().enumerate() {
+            let o = ram.dma_offset(ring_base | 0x1000 | i as u32 * 4).unwrap();
+            ram.put_be(o, 4, (i32::from(v) << 8) as u32);
+        }
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        let io = AudioIo { ram: &ram, ring_base, ust: 0 };
+        // The guest keeps the ring full and the service pass plays it.
+        let mut pcm = Vec::new();
+        let mut run = |n: u64| {
+            for _ in 0..n / 2 {
+                let rptr = a.read(MACE_AUDIO + 0x48) as u32;
+                a.write(MACE_AUDIO + 0x50, u64::from(rptr.wrapping_sub(BLOCK) & PTR_MASK));
+                a.poll(&io);
+                clock.step(2_000_000);
+                pcm.extend(host.render(96));
+            }
+        };
+        run(600);
+        let loud = a.msc_ust(1) >> 32;
+        write_codec(&a, 9, 0x8888); // both sides muted
+        run(300);
+        let wall = 0.9;
+        let moved = a.msc_ust(1) >> 32;
+        assert!(moved as f64 >= 0.99 * wall * 48000.0, "the clock ran: {moved} pairs in {wall:.3} s");
+        let heard = sounding(&pcm, 2);
+        let frames = (heard.len() / 2) as u64;
+        // The rate converter's filter rings for a few frames at each end of
+        // a stretch of sound: one stretch, or more where a busy host kept
+        // this test from refilling the ring in time.
+        // The stream also follows the card's clock, by up to 0.5% slower.
+        let most = loud + loud / 200 + 48 * bursts(&pcm, 2) as u64;
+        assert!(frames + 9600 >= loud && frames <= most, "{frames} pairs heard of {loud} played before the mute");
+        assert_tones(&heard, 2, 48000, left, right, 15000);
+    }
+
+    /// The two output channels playing at once at different rates, as the
+    /// service pass hands them over, in real time: a 440 Hz tone on the
+    /// left from the first at 48 kHz and an 880 Hz tone on the right from
+    /// the second at 22.05 kHz. They are one stream on the host, so the
+    /// `file:` audio backend holds both, each at its own pitch on its own side.
+    #[test]
+    fn both_outputs_play_at_their_own_rates_into_one_stream() {
+        use crate::host_audio::test_signal::*;
+        let a = MaceAudio::new(Clock::stepped());
+        let (mut cfg, path) = file_config("o2-two-outputs");
+        // Room for what the outputs play while the file's thread is held up.
+        cfg.prebuf_ms = 300;
+        a.enable_output(cfg);
+        let rates = [48000u32, 22050];
+        let tone = |rate: u32, hz: f64, n: u64| (16000.0 * (std::f64::consts::TAU * hz * n as f64 / f64::from(rate)).sin()).round() as i16;
+        let start = Instant::now();
+        let mut sent = [0u64; 2];
+        while start.elapsed() < std::time::Duration::from_millis(700) {
+            let mut pcm: [Vec<(i16, i16)>; 2] = [Vec::new(), Vec::new()];
+            for ch in 0..2 {
+                let due = (start.elapsed().as_nanos() * u128::from(rates[ch]) / 1_000_000_000) as u64;
+                pcm[ch] = (sent[ch]..due).map(|n| if ch == 0 { (tone(rates[0], 440.0, n), 0) } else { (0, tone(rates[1], 880.0, n)) }).collect();
+                sent[ch] = due;
+            }
+            a.play(&pcm, &rates);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        // Before what is queued plays out and both run dry.
+        assert_eq!(a.underruns(), 0, "neither output ran dry while both were fed");
+        // The file is written by its own thread, which a busy host can hold up
+        // past any fixed wait: wait until both outputs have played out.
+        let deadline = Instant::now() + std::time::Duration::from_secs(30);
+        let played_out = |o: &Output| { let s = o.stats(); s.played > 0 && !s.playing && s.queued.is_zero() };
+        while !a.player.lock().out.iter().flatten().all(played_out) {
+            assert!(Instant::now() < deadline, "the file stopped taking frames");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Dropping the outputs completes the file.
+        *a.player.lock() = Player::default();
+        let (rate, channels, pcm) = read_wav(&path.0);
+        assert_eq!((rate, channels), (48000, 2));
+        let runs = loud_runs(&pcm, 2, rate, 4000);
+        let (from, to) = (runs.first().expect("sound in the file").start, runs.last().unwrap().end);
+        // The middle of the sound, clear of either output's start and end.
+        let heard = &pcm[(from + 4800) * 2..(to - 4800) * 2];
+        assert!(heard.len() / 2 >= 9600, "{} frames with both outputs playing", heard.len() / 2);
+        assert_tones(heard, 2, rate, 440.0, 880.0, 15000);
+    }
+
+    /// A tone, a 0.3 s stop that runs the host stream dry, then the tone again: both sides of
+    /// the gap are the tone and the gap counts an underrun. The ring holds whole cycles, so
+    /// 468.75 and 937.5 Hz. On a virtual clock; the host stream itself is tested in `host_audio`.
+    #[test]
+    fn a_tone_survives_an_underrun_on_a_stepped_host() {
+        use crate::host_audio::test_signal::*;
+        let ram = O2Memory::single(8 << 20);
+        let clock = Clock::stepped();
+        let a = MaceAudio::new(clock.clone());
+        let mut host = detached_player(&a);
+        a.write(MACE_AUDIO, 0);
+        write_codec(&a, 28, 0x0800);
+        write_codec(&a, 17, 48000);
+        write_codec(&a, 15, 1 << 8);
+        write_codec(&a, 27, 1 << 8);
+        write_codec(&a, 9, 0x0808);
+        let (left, right) = (5.0 * 48000.0 / 512.0, 10.0 * 48000.0 / 512.0);
+        let ring_base = 0x0010_0000u32;
+        for (i, &v) in tones(512, 48000, left, right, 16000.0).iter().enumerate() {
+            let o = ram.dma_offset(ring_base | 0x1000 | i as u32 * 4).unwrap();
+            ram.put_be(o, 4, (i32::from(v) << 8) as u32);
+        }
+        let io = AudioIo { ram: &ram, ring_base, ust: 0 };
+        // The guest keeps the ring full and the service pass plays it.
+        let mut pcm = Vec::new();
+        let mut run = |ms: u64| {
+            for _ in 0..ms / 2 {
+                let rptr = a.read(MACE_AUDIO + 0x48) as u32;
+                a.write(MACE_AUDIO + 0x50, u64::from(rptr.wrapping_sub(BLOCK) & PTR_MASK));
+                a.poll(&io);
+                clock.step(2_000_000);
+                pcm.extend(host.render(96));
+            }
+        };
+        let frames = || (a.msc_ust(1) >> 32) as f64;
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        run(600);
+        a.write(MACE_AUDIO + 0x40, 0);
+        let (first, before) = (frames(), a.underruns());
+        run(300);
+        let (paused, underran) = (frames(), a.underruns() - before);
+        a.write(MACE_AUDIO + 0x40, CTRL_ENABLE);
+        run(600);
+        a.write(MACE_AUDIO + 0x40, 0);
+        let second = frames() - paused;
+        // What the host still holds plays out.
+        run(300);
+        let heard = Heard { rate: 48000, channels: 2, pcm };
+        assert_a_tone_either_side_of_a_pause(&heard, left, right, 8000, [first / 48000.0, second / 48000.0]);
+        assert!(underran > 0, "the host stream ran dry while the output was stopped");
     }
 }

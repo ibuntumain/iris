@@ -11,108 +11,1377 @@ history; author dates can differ after rebases or cherry-picks. Historical
 feature names describe the build at the time, not flags to use today. Commit
 hashes are given where a change is easiest to understand by reading the commit.
 
+## December 2026
+
+### Video capture
+
+- On the Indy, camera detection follows the digital input connection. IRIX capture clients can share one IndyCam field and record at multiple frame sizes.
+
+### Builds
+
+- The emulator is split into workspace crates (CPU, memory, display, each graphics board) and release builds use
+  thin LTO: a release rebuild after an edit takes about 2.5 minutes instead of about 13, with the same or better
+  guest speed.
+- An iPad app (`iris-gui/frontends/uikit`) with the Mac app's features where iPadOS allows: the library, summary,
+  settings, New Machine, saved states, discs, disk browser, serial console, networking check, benchmark and help;
+  touch, trackpad, mouse and keyboard input with a keys bar, and mouse capture with the iPad pointer locked; disk images picked from the Files app; a running machine
+  is suspended when the app goes to the background and offered for resume. Interpreter only. Built and run in the
+  iOS simulator; not yet run on an iPad.
+- The App Store workflow builds the iPad app too (`platform`: macos, ipad or both) and uploads it to TestFlight, as
+  the same App Store app as the Mac one.
+- Environment variables are renamed to `IRIS_<AREA>_<WHAT>`, with no old names kept; switches that were `IRIS_NO_…`
+  are now on by default and turned off with `0` (`IRIS_IDLE=0`, `IRIS_GFX_JIT=0`). `iris --env` prints the ones set,
+  `iris --env all` every one; FEATURES.md has the common ones.
+
+### Audio
+
+- HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
+  stopped. Indy and Indigo2.
+
+### Front ends
+
+- Mac app: a Display Size button in the toolbar offers Windowed Actual Size, Scale to Fit, Stretch and Full Screen. The
+  window now snaps to the display and keeps its shape while resized instead of leaving black bars, shows scroll bars when a display at actual size
+  doesn't fit, and full screen always scales the display to the screen.
+
+- Monitor text entry preserves backslash and pipe with ISO/JIS host keyboard shapes on machines using PS/2 keyboards.
+
+- `iris --tui`: `c` opens the file's other settings, every key this machine reads outside its devices and the
+  machine form: the PROM, NVRAM and Indigo2 EEPROM files, memory banks, `[rtc_offset]`, ports, logs, networking, NFS,
+  port forwards, VNC, graphics, jitv2, debug and each machine's own keys. Long forms scroll. All machines.
+- New Machine makes the blank 4 GB disk its Disks step names (`disks/scsi1.raw` by default), and its summary says
+  so. All machines, in the Mac, iPad, Linux and Windows apps.
+- The library's warning dot updates as soon as a machine's disks change, and also marks a missing Fibre Channel
+  or NVMe image. All machines.
+- The New Machine wizard is as big as its tallest step and no bigger, and
+  Cancel, Back and Continue keep their places from the first step to the last.
+  They used to follow the form down the window, and the window left most of
+  itself empty. Mac, Linux and Windows.
+- Full screen on Windows: the library button and menu item now put the real
+  library beside the guest, as they do on the Mac, instead of leaving only the
+  one that slides in at the left edge. Full screen still starts without it.
+- Full screen on Linux now starts with the library hidden, and puts it back as
+  it was on leaving.
+- The guest's clock is set by picking the moment it starts at, not by typing
+  six signed numbers, and it is a row on the Machine page rather than a tab of
+  its own. The Mac uses its own date-and-time control, Linux a calendar and a
+  clock in a popover, Windows a box in the format the preview used; "Use the
+  host clock" beside it clears the offset. The `[rtc_offset]` section is
+  unchanged: what is picked is still kept as a shift from host time, so a date
+  eighteen years back stays eighteen years back. All machines.
+- The "press these to release" note is in the status bar's quiet colour on
+  Windows, as it is on the Mac, and the Linux app shows it in the status bar
+  for as long as the guest holds the mouse, not only as a toast.
+
+### Graphics
+
+- The window now draws through wgpu by default (the `wgpu` feature is on in default builds). OpenGL remains as
+  a fallback: iris uses it when the host has no usable wgpu device, or when asked with `renderer = "gl"`. All machines.
+- Newport composes its screen like every other board: on the window's GPU with `renderer = "wgpu"`, in
+  software otherwise (now two to four times faster). The GL compositor, the `disp compositor` monitor command,
+  the `rex-dirty-upload` feature and iris-gui's OpenGL capture option (`debug.gui_gl_capture`, now ignored)
+  are gone. Indy and Indigo2.
+- Double-buffered Newport programs no longer flash a partially drawn frame when a page flip overlaps the display copy. Indy and Indigo2.
+- Host GL (`hostgl` builds) now answers on the Octane, O2, Fuel, Tezro, Origin and Onyx too. Before, only the
+  Indy and Indigo2 had it, and guest `hostgl` programs on the other machines failed with errno 22 (EINVAL).
+- On Newport, OpenGL and IRIS GL lines drawn with the depth test on now reach their ends. Lines longer than 32
+  pixels stopped one pixel short for every 32, leaving gaps at the corners of wireframes. Indy and Indigo2.
+- On 24-bit Newport, accelerated NetBSD Xorg fills and masked copies now draw the requested colors. Indy and Indigo2.
+- IRIX 4.0.5H GL programs draw on the Indigo2 XZ: lighting, depth clears and pixel DMA work, so buttonfly, ideas,
+  atlantis, insect, bongo and arena render. GR2 (Indy and Indigo2).
+- IRIX 4.0.5H on the Indigo2 XZ: gr_osview shows its bars and `getcpos`, `getgpos` and `getcolor` answer, and
+  the GL `curve` demo draws its curves. GR2.
+- `gr2 status` and the log name the microcode the kernel loaded (IRIX 4.0.5H, 5.3 or 6.5) by its fingerprint. GR2.
+- Textures that are not subtiled, such as a DM pbuffer used as a texture, no longer come out scrambled in blocks
+  (issue 951). O2.
+- The X server's clip-ID plane is drawn and the clip-ID test applies, so `re notes` no longer reports
+  `mte buffers src 0 dst 6`. O2.
+- OpenGL now matches a real O2 for the stencil ops and test, `GL_BLEND` texturing, fog on textured triangles,
+  smooth-shaded lines, `glScissor`, `glCopyPixels`, mipmap level selection and blending, and the 5,5,5 and 3,3,2
+  visuals. O2.
+- `re regs <offset> [count]` dumps the rendering engine's registers. O2.
+- The rendering engine draws on several threads: `[graphics] threads` (default 3; 1 for one thread) and
+  `[graphics] tile` (bin size, 32 to 128). Textured GL draws about 2.5 times faster, the desktop about twice as
+  fast. O2.
+- `crm-jit` (part of `gpujit`) compiles the rendering engine's triangles, textured ones included, GL lines and
+  points, and X fills and lines; Quake replays more than twice as fast, flat fills draw about 8 times faster per
+  pixel and Gouraud-shaded ones 4 to 5 times. `re jit` shows and switches it. O2.
+- The O2's most common fragment kernels (those Quake 1 and 3 use) are built into the binary: no compile wait, and
+  Quake replays 1.65 to 1.75 times as fast as with compiled ones. `re jit keys` saves other workloads' keys for
+  `tools/gen_crm_kernels.py`. O2.
+- The built-in fragment kernels (260 now, X lines and fills among them) run in builds without `crm-jit` and
+  where `IRIS_NO_JIT` is set, such as the Mac App Store build. O2.
+- IRIS GL's `lrectwrite` and OpenGL's `glDrawPixels` draw: mandel and ipaint showed empty windows. O2.
+- A GL window covered by many small windows is clipped correctly instead of drawing only its first few pieces.
+  O2.
+- Antialiased lines, line stipple factors, textured lines, GL points, fog and dithering in the 5,5,5 and 3,3,2
+  visuals now match a real O2. O2.
+- Texture filtering and mipmap level selection now match a real O2 (bilinear weights, level of detail, the blend
+  between levels), and the rendering engine works in fixed point throughout. O2.
+- `re texbits` and `re texenv` vary texture filtering arithmetic for comparison with a real O2. O2.
+- IMPACT and VPro with `raster = "wgpu"` now run only on Vulkan or D3D12, as Newport does: `gpu_backend = "metal"`
+  or `"gl"` is refused, and so is `auto` resolving to either. On macOS, use `raster = "cpu"`. Indigo2, Octane, Fuel,
+  Tezro and Onyx 3000.
+- With a visible window, `raster = "wgpu"` on IMPACT and VPro needs `renderer = "wgpu"`, or an explicit
+  `[graphics] gpu_present = "readback"` for the slow path that reads every frame back (iris-gui needs the latter).
+  `gpu_present` replaces `newport_mode`, which is still read. When the window cannot present on the board's own GPU,
+  startup now fails instead of quietly reading every frame back.
+- IMPACT with `raster = "wgpu"`: a program drawing through host GL (`iris-hostgl`) now reads back only the rows of its
+  own frame each time, not the whole framebuffer. Indigo2 and Octane.
+- A GPU failure on IMPACT or VPro now stops the machine, which then refuses to start or reset, as on Newport. Before,
+  the guest kept running against a board that answered only bus errors.
+- IMPACT with `raster = "wgpu"`: a pixel read (`glReadPixels`, `XGetImage`) wider or longer than its block no longer
+  returns stale pixels for the part outside it. Indigo2 and Octane.
+
+### Machines
+
+- IRIX 4.0.5H boots its miniroot on the Indigo2 with the new `[machine] gio_timeout_aborts = false`, which keeps
+  GIO bus timeouts from raising bus errors. Indy and Indigo2.
+- IRIX 4.0.5H gets the right year (and working NFS mounts) with `[rtc_offset] years = -30`; a guest writing an
+  out-of-range clock field no longer crashes iris. Indigo2.
+- The Tezro's serial ports 1 and 2 run at the rate IRIX sets; they ran at twice that, so a serial device passed
+  through with `hostserial` (a Spaceball, a modem) got garbage.
+- The monitor's `cop0` dump, and restoring a snapshot, can no longer make the
+  guest's next clock tick wait a whole Count wrap (about 48 s on the O2,
+  issue 302). All MIPS machines.
+
+### Storage
+
+- A two-processor Octane saves and restores snapshots (monitor `save` and `load`, iris-ci `save`, `restore` and
+  `rollback`); a snapshot loads only with the processor count it was taken with. Octane.
+- The Origin 200 saves and restores snapshots, with one or two processors. Origin 200.
+- The Fuel and the Tezro save and restore snapshots, VPro included, and so do two-node machines: the Origin 2000,
+  the Origin 3200, and the Onyx2 and Onyx 3000 without an InfiniteReality pipe (an Onyx 3000 with a V12). A snapshot
+  loads only with the processor count it was taken with. Fuel, Tezro, Origin 2000, Onyx2, Origin 3200, Onyx 3000.
+- A one-node Origin 2000, and a one-node Onyx2 without a graphics pipe, save and restore snapshots, with one or two
+  processors. Origin 2000, Onyx2.
+- A snapshot saved while the PROM still ran from processor cache is refused at the save with the reason; before, the
+  save succeeded and its load was refused. All MIPS machines.
+- Saved states, and the iPad's resume, load again for a machine whose uncompressed CHD the guest wrote to; they were
+  refused with "snapshot provenance mismatch". All machines.
+- Restoring a saved state of a stopped machine whose compressed CHD has not been converted restores it after the
+  convert question, instead of starting the machine afresh. Mac, Linux, Windows and iPad apps.
+- Answering the convert question for a compressed CHD straight away no longer does nothing when the app had not yet
+  finished reading the disk. Mac, Linux, Windows and iPad apps.
+- SCSI: a Disconnect after a selection timeout no longer raises a second timeout interrupt; IRIX 4.0.5H reset the
+  bus and panicked on it. All machines with the WD33C93 (Indy, Indigo2).
+
+### Testing and builds
+
+- The real-time clocks' calendar arithmetic is a crate of its own,
+  `iris-time`, which `iris::config` re-exports; `cargo test -p iris-time`
+  runs it without building the emulator. No behaviour change.
+- The GPU raster tests now pass on Windows' software renderer with Microsoft's redistributable WARP (NuGet
+  `Microsoft.Direct3D.WARP` 1.0.23, loaded with `IRIS_WARP_DLL`); CI runs them that way. `WGPU_ADAPTER_NAME`
+  picks a GPU by name on a host with more than one. Builds with `wgpu`.
+
+### Networking
+
+- Live subnet, port-forward and capture-interface changes survive network-backend restarts, including
+  guest resets. All machines using the shared network link.
+- IRIX 5.3 no longer freezes during NFS writes or other heavy transmit traffic. A packet could go out before
+  the kernel checked whether the transmitter was still running. Indy and Indigo2.
+
 ## November 2026
 
-### O2 graphics tracing
+### Front ends
 
+- The Linux app captures the mouse. A click on the display gives the guest the
+  whole pointer and Ctrl+Alt gives it back, as on the Mac and Windows apps;
+  before, the Linux app could only steer the guest's pointer after the host's,
+  and because Capture is the default pointer mode a fresh install had no working
+  mouse in the guest at all. GTK 4 has no pointer lock, so the capture is made
+  below it: the `pointer-constraints` and `relative-pointer` protocols on
+  Wayland, a confining `XGrabPointer` on X11. A desktop that allows neither
+  falls back to Follow mode and says so. All machines.
+- Preferences > Mouse no longer describes itself in macOS terms on Linux and
+  Windows.
+- `iris --tui` builds a configuration in the terminal: open, convert and save `iris.toml` files, pick the machine,
+  add and edit devices at its slots, then run it straight into the monitor console. All machines.
+- `iris --tui`: a device form lists the types that fit its slot and the values of keys that have few; `m` sets the
+  processor, processors per board, node boards, cache model, clock and reported ids; a first run with no `iris.toml`
+  builds a machine and asks for a name when it is saved.
+- `[machine] prid` and `fpu_prid` set the processor and FPU ids the guest reads. All machines.
+- `[machine] clock_multiplier` sets the processor-to-system clock ratio an R4400 or R5000 reports (default 2).
+  Indy, Indigo2 and O2.
+- With the shadow cache model (the default in jitv2 builds), the R4400's secondary cache now sizes as 1 MB in
+  the PROM's `hinv` and in IRIX. It sized as 128 KB before. Indy and Indigo2.
+- The apps again read preferences written before machines moved to their own
+  TOML files. A disk with no fixed size was a JSON `null`, which the older
+  `[scsi.N]` tables cannot hold, so the whole preferences file failed with a
+  TOML error: the library stayed empty and no machine could be added. Every
+  front end and the sandboxed Mac build were affected, from any build older
+  than October.
+- One machine an older preferences file holds that this version cannot read no
+  longer locks the application. The machines that do read are moved to the new
+  format, the one that does not is named in the library with its error, its
+  settings stay in `gui.json.pre-toml.bak`, and new machines can be made as
+  usual. Only a preferences file that cannot be read or written at all still
+  stops changes to the library.
+- A setting an older machine carries that this version has no replacement for
+  is now dropped, and named in the log, instead of making the file unreadable.
+  A retired key is still meant to be folded into its replacement; this is only
+  the net under that.
+- The older `[audio] cpal_buffer_frames` is read again, as the `latency_ms` it
+  became: a 960-frame buffer is 20 ms at 48 kHz. It had been silently ignored.
+- `[o2] control_port`, retired in November, now says what to write instead
+  (`ci = true` and `iris-ci`) rather than only that the key is unknown.
+- Configuration files take a `schema` version key. Nothing writes it yet, by
+  design: an older IRIS would refuse a key it has never seen, so this version
+  learns to read the stamp and a later one may start writing it. A file
+  stamped newer than the build reading it now says to update IRIS instead of
+  failing on whichever key it did not recognise.
+- A native Windows front end, `iris-win32`, over the same controllers as the
+  Mac and Linux apps: menu bar, library, machine page, guest display with
+  mouse capture, settings, the New Machine wizard, the disk browser and the
+  smaller windows, in the system's light or dark colours. Build it with
+  `cargo run -p iris-gui-win32 --release`.
+- The Windows downloads carry `iris-win32` instead of the egui app: the
+  installer and the portable zip, on x64 and arm64. Their names did not change
+  and the installer upgrades an older IRIS in place, removing `iris-gui.exe`.
+- Mac: in full screen the library button and menu item show and hide the
+  real sidebar rather than the floating panel (the left edge still slides
+  the panel in), the toolbar has no divider and gap after the library
+  button while the sidebar is hidden, and the status bar's "to release"
+  hint is in the quieter colour of the bar's other notes.
+- The Windows arm64 downloads are built without the CPU JIT (`jitv2`) for
+  now: in a Windows 11 ARM virtual machine the guest stalled (an empty PROM
+  textport for a second or more, 0-1 MIPS, "Halted, safe to stop" while
+  running) and ran normally with the JIT off. The x64 downloads and the
+  arm64 Mac and Linux ones keep it.
+- `iris-win32` no longer waits for the display's refresh each time it draws.
+- Newport's screen no longer crawls on a host with few free cores, such as a
+  virtual machine (seen in VMware on Windows 11 ARM), while the MIPS readout
+  reads high. A guest waiting for the graphics board kept the core the board's
+  thread needed; it now gives it up. Pinned to one core, the PROM's menu drew
+  in over 30 seconds instead of one.
+- A native Linux front end, `iris-gtk`, built with GTK 4 and libadwaita over
+  the same controllers the Mac app uses: the machine library as a sidebar,
+  the machine page with its last screen and saved states, the status bar's
+  device lights, the guest display, the machine settings, the New Machine
+  wizard, Preferences, the serial console, Check Networking, the camera test
+  and the help pages. It needs GTK 4.12 and libadwaita 1.5. Build it with
+  `cargo run -p iris-gui-gtk --release`.
+- The Linux downloads carry `iris-gtk` instead of the egui app: the AppImage,
+  deb, rpm, Arch package and tarball on x64, arm64 and riscv64. Their names
+  did not change, and neither did the deb's and rpm's package name, so
+  installing one upgrades an older IRIS in place; the program it installs is
+  now `/usr/bin/iris-gtk`.
+- The mouse follows the host pointer over the Linux app's display instead of
+  being captured: GTK 4 offers no pointer lock, and Wayland only through
+  protocols it does not expose.
+- The Linux and Mac apps can do what only the egui app could: make a blank
+  disk image (raw or CHD, in the background, never replacing a file), set a machine's
+  Ethernet address, keep a CD changer's discs, make a disk a scratch volume,
+  turn its write cache off, give a DaynaPort its address and subnet, shift
+  the guest's clock, serve a folder over TFTP or rsh, and read the
+  benchmark's figures as a table rather than a block of text. A dual Newport
+  draws both heads again: the native shells had been showing only the first.
+- Mac app: **View > Size Window to Display** sizes the window to the guest's
+  picture, with no black border and nothing to scroll.
+- Mac app: the display's scroll bars now follow every resize (edges, corners,
+  the sidebar), appear only when the picture does not fit, and the scroll
+  wheel scrolls a large picture while the mouse is not captured.
+- Mac app: the hidden library slides in and out; in full screen it slides in
+  over the display without moving it, and the status bar comes up before the
+  pointer reaches the Dock.
+- Mac and Linux apps: New Machine sits in the library sidebar rather than the
+  toolbar. On the Mac the machine capsule only shows the machine (no menu),
+  and the sidebar is narrower with tighter rows.
+
+### Snapshots
+
+- A failed snapshot load leaves the machine stopped, on every machine, and a snapshot of
+  another machine, CPU, disk or memory size is refused before anything is touched.
+
+### Tracing cleanup
+
+- The `debug` commands of `rtc`, `ps2`, `vino`, `scsi`, `rex`, `vc2`, `xmap`,
+  `cmap`, `bt445` and `dcb`, and `eeprom on|off` and `nveeprom on|off`, are
+  gone; `log <module> on` does the same (`log scsi1` for the second SCSI
+  controller).
+- `pit debug`, `net debug`, `phys error` and `phys hole` are gone: `log ioc`,
+  `log net` and the new `log phys` replace them. The timer and packet traces
+  need a `developer` build.
+- `IRIS_IP30_TRACE`, `IRIS_IP32_MEC_TRACE`, `IRIS_O2_AUDIO_TRACE`,
+  `IRIS_RSH_TRACE` and `IRIS_TFTP_TRACE` are gone: `log heart`, `log net` and
+  `log o2audio` show the same events (`log heart` also logs every HEART
+  register access and interrupt edge). The old traces wrote to stderr from
+  launch; `log` output goes to monitor clients, or to a file with
+  `log <module> file PATH`. `IRIS_IP32_HOT` is gone too; its counters were
+  never shown anywhere.
+- The CPU `debug` command is gone: `log mips.insn on` prints each instruction
+  `run` and `step` execute, and `log mips file PATH` writes them to a file.
+- `phys trace` and the physical `trace` alias are gone: `log phys on` logs
+  every physical bus access. That and the `hit` category of `log l1i` and
+  `log l1d` need a `developer` build; before, every build but `lightning` paid
+  a check per access for them.
+- The `IRIS_IP28_*` bring-up variables (cache ops, watch window, exception
+  address, TLB writes, GPR watch) and the `cp0` category of `log mips` are
+  gone, as is the stderr line printed on every R10000 secondary-cache
+  Index_Load_Tag. Only the TLB-write trace has a replacement:
+  `log mips.tlb on` in a `developer` build. Cache ops, the watch window
+  and the exception address have none.
+  `bp add ADDR if REG==VAL` breaks at a PC on a register value, but nothing
+  reports every write to a register, so it replaces `IRIS_IP28_WATCHGPR`
+  only in part.
+- `--startup COMMAND` (repeatable) and `[debug] startup = [...]` run monitor
+  commands once the machine is built, before the CPU starts. A command that
+  fails fails the build; a reset or a snapshot load does not run them again.
+  They replace the board trace and recording variables, which are gone:
+  - `IRIS_REX3_TRACE` and `IRIS_REX3_REC`: `--startup "rex trace FILE"` and
+    `--startup "rex rec FILE"`.
+  - `IRIS_MGRAS_TRACE` and `IRIS_MGRAS_REC`: `--startup "mgras trace FILE"`
+    and `--startup "mgras rec FILE"`.
+  - `IRIS_ODSY_TRACE` and `IRIS_ODSY_REC`: `--startup "vpro trace FILE"` and
+    `--startup "vpro rec FILE"`. The replay tests' trace is now
+    `VPRO_REPLAY_TRACE`.
+  - `IRIS_O2_TRACE`: `--startup "re trace FILE"`.
+  - `IRIS_IP32_RE_TRACE` and `o2 retrace PATH`: `--startup "re rec FILE"`
+    (`gputrace` builds) writes the same register writes from the moment it
+    starts. It has no look-back: the old variable kept the last N writes to
+    dump after a glitch, and nothing replaces that.
+- Some default console lines are quiet now. `MC: GIO Timeout` (stderr) is shown
+  by `log mc`, and `Rex3: Resolution changed` (stdout) by `log rex3`. The IP28
+  `guest writes MEMCFG0/1` stderr lines are deleted. `MC: CPU Error` still
+  prints on stderr. REX3's "unhandled" stderr lines now stop after 8 per
+  register and access kind.
+- One pattern names trace points everywhere: `log heart,l1d.*,-l1d.hit on`,
+  `--log PATTERN` and `[debug] log`. `IRIS_DEBUG_LOG` and `[debug] debug_log`
+  are replaced by `--log` and `[debug] log` (the old key still loads), and
+  `log MODULE mask CATEGORY|HEX` by `log MODULE.CATEGORY on`; the `pdma`
+  categories are now one per channel (`pdma.hal0`, `pdma.enet*`). The Perfetto
+  categories, the `rex`, `gr2`, `mgras`, `vpro` and O2 `trace` class lists and
+  the `exception` command take the same patterns; a name matching nothing is an
+  error, where the `rex`, `gr2`, `mgras` and O2 lists used to select everything.
+- A pattern can name a device slot (`hpc3/c1`, `xio15/pci0/2`, `slot_b`) in
+  place of its modules, for `log`, `--log`, `[debug] log` and `startup`.
+
+### Keyboard
+
+- `headless` unplugs the keyboard, through a `keyboard` slot and device that
+  `--list-slots` shows (not on the Origin 200, Origin 2000 and Onyx2, which
+  have none), so a PROM that finds none can use its serial console. The O2
+  already did; the others kept their keyboard.
+- `headless` no longer drops the Indy's and Indigo2's Newport. Leave graphics
+  out with a `none` entry at `graphics`; the bench and cpu-test machines and
+  the snapshot fixtures do.
+
+### Serial ports
+
+- A port's host ends are a `serial` device at it: `backend` is one string or a
+  list of `tcp:PORT`, `unix:PATH` and `log:PATH`. A port with no entry keeps its
+  default listener, and under `--ci` every port but the console takes any free
+  TCP port. `machine.console` names the console port (`serial1`, `serial2`, `l1`).
+  The older `serial_port_*`, `serial_socket_*` and `serial_log_a`/`_b` keys and
+  options still load as an end of the entry at their channel's port; `serial_port_c`/`_d`
+  are refused.
+- A serial port can carry a device in place of its socket, on every machine:
+  `[[devices]]` entries at `serialN`, the number printed on the machine's case. `hostserial`
+  passes a host serial port through with the guest's rate, framing and modem
+  lines, so a Spaceball works with IRIX's Magellan driver as on the
+  machine's own connector.
+- `midi_synth` gives a guest a MIDI interface that plays on a General MIDI
+  SoundFont synth, and `midi_raw` one that passes through to a host MIDI
+  port (Linux `/dev/snd/midiC*D*`: a USB MIDI cable or keyboard). Tested on
+  the Tezro with IRIX's `startmidi`.
+- `spaceball` gives a guest a serial Spaceball 5000 FLX made from a host USB 6DOF device (SpaceNavigator,
+  SpacePilot and the like), read directly on Linux or through spacenavd; IRIX's Spaceball support works with it.
+  Every machine with a serial port.
+- `tools/spaceball-check.py` checks a real serial Spaceball from the host (axes, keys, resets);
+  `tools/hid6dof-probe.py` shows a USB 6DOF device's ranges and buttons.
+- `log serdev.tty` traces what passes through a `hostserial` port, both ways, with the modem lines.
+- The O2's and the IOC3 machines' UARTs now run at the clock rate IRIX
+  programs through their prescaler, including the half steps MIDI's 31250
+  needs.
+
+### Ethernet
+
+- The Ethernet's host end and MAC are a `net` device at `ethernet`, on every
+  machine: `backend` is `nat`, `pcap:IFACE`, `stream:tcp:IP:PORT` or
+  `stream:unix:PATH`, and a port with no entry is NAT. `type = "none"` at
+  `ethernet` unplugs it, and the port then has the machine's own MAC.
+  `[network]`'s `mode`, `pcap_interface`, `stream` and `mac` are read with a
+  warning and saved as the entry, as are the `--net-mode` and
+  `--pcap-interface` flags, which replace the file's entry. An older key that
+  is not its default, beside an entry at the port, is an error. `tftp_dir`,
+  `rsh_dir`, `rx_hold` and `nfs_pcap_ip` stay.
+
+### Audio
+
+- A sound chip's host output is an `audio` device at its `audio` port (an
+  ICE1724 card's is `CARD/audio`): `backend` is `default`, `pulse`, `wasapi`,
+  `coreaudio`, `null` or `file:PATH`, with `prebuf_ms`, `latency_ms` and
+  `channels`. A port with no entry plays to the host; `type = "none"` keeps the
+  chip and drops its sound. The `[audio]` table is read with a warning and saved
+  as the entry (an error beside one at the port), as is `--audio-host`, which
+  replaces the file's entry.
+- A serial `midi_synth` plays where its own `backend` says (the same values),
+  not where the machine's sound goes, so it works on machines with no sound
+  port. `[audio] host` and `file` no longer reach it.
+
+### IndyCam
+
+- The camera is a `camera` device at the Indy's `video` input: `backend` is
+  `webcam:N`, `test_pattern` or `black`, and `standard` is `ntsc` or `pal`. No
+  entry, no camera, as before. The `[vino]` table is read with a warning and
+  saved as the entry; beside an entry at the port it is an error.
+
+- The host camera works with cameras that offer only MJPEG, NV12, RGB or gray
+  at a usable size, such as high-resolution laptop webcams on Windows
+  (techomancer/iris#70), and on Linux with cameras that have no YUYV mode.
+  IRIS now picks a mode near VINO's frame size at a smooth frame rate instead
+  of the camera's largest, and logs which mode it got and why a frame was
+  dropped.
+
+### Status bar and monitor
+
+- The status bar shows the fastest CPU's MIPS and a cell per CPU with its
+  speed against the fastest, its number, and a light for its clock tick
+  (green on the programmed rate, orange off it, red stopped), on every
+  machine; the multi-CPU figures no longer run off the bar. On Indigo2
+  the tick now counts both 8254 clocks (about 1100 Hz under IRIX with the
+  fast clock running, 100 Hz without).
+- Storage activity lights cover SCSI targets 0 to F (0 to 7 on Indy and
+  Indigo2) for every controller, now including Fibre Channel; the Onyx 3000's
+  network and storage lights work.
+- New monitor commands: `speed` and `ticks` (per-CPU MIPS and clock-tick
+  rates, on machines with or without a display), `ports` (every host socket
+  iris listens on), and `watch <command>` to keep any command's answer
+  updating on one line.
+- The monitor's `devices` prints the machine's slots as a tree: what is in each, whether it is
+  built-in, a default or from your config, and what each serial port is connected to. It
+  replaces `serial map`. `iris --list-slots` prints the same tree before a machine runs, in
+  box characters and colour on a terminal that shows them, plain ASCII otherwise.
+- Older config keys that still load (`[scsi.N]`, `[o2]`, `[impact]`, `[ultra64]`, `[virtio_*]`, `[graphics]`,
+  `serial_*`, `test_device`) are declared in one table, and a run that read any of them, or `--graphics`,
+  prints one line naming them instead of one line per group; `--config-dump FILE` writes the file in the current form.
+  `[octane] graphics` is now refused when the file is read, with the board to write, not at validation.
+- `--config-show` prints, and `--config-dump FILE` writes, the effective config as a short
+  iris.toml holding only what differs from the machine's defaults, with every device at the
+  slot it took; the monitor's `config show` and `config dump PATH` do the same for a running
+  machine. The GUI saves machines with the same writer.
+- `screen hash` prints a blake3 of the composed screen on any machine with a
+  display, so two runs can be compared without a PNG.
+
+### IMPACT texturing
+
+- Two textured GL programs no longer overwrite each other's textures on
+  IMPACT (seen on Indigo2): buttonfly's buttons stay intact while a demo
+  it launched runs (issue 844).
+- Sphere-mapped models that never set a texture coordinate (powerflip's
+  Flowers models) now show their texture instead of drawing white.
+
+### Indigo2
+
+- IRIX on the R10000 Indigo2 no longer warns "Old IP28 prom installed --
+  memory refresh was incorrectly configured" at every boot, and the PROM's
+  `system` command shows a SysAD divisor of 4 instead of "?".
+- Indigo2s now have an EISA bus with every slot empty: `hinv` lists
+  "EISA bus: adapter 0". Indigo2s no longer show a VINO (an Indy-only chip).
+- `mc regs` lists the last 16 values written to CTRLD.
+
+### GR2 (XZ and Extreme)
+
+- IRIS GL text drawn with a colour set after `cmov` now shows: SOFTIMAGE
+  2.66's dialog buttons and viewport titles were blank (issue 844).
+- Pixel DMA to XZ and Extreme boards runs about five times faster (an
+  image upload of 130 KB now takes about 5 ms). Slow uploads could outlast
+  IRIX's DMA timeout, and the kernel then reset the board or panicked (seen
+  with SOFTIMAGE while tracing).
+- An Indy's XZ now has 4 geometry engines, as on hardware: OpenGL reports
+  it as GR3-Elan, as a real Indy does. Indigo2 gains `board = "elan"` (4
+  engines) next to `xz` (2).
+- GL clears and flat colours on XZ now match a real Indy XZ exactly (they
+  were often one step off), and smooth-shaded quads, quad strips and
+  polygons shade along the same diagonal as the hardware.
+
+### Newport on the GPU raster
+
+- Scrolling and other large screen-to-screen copies no longer stall the
+  display for a tenth of a second or more each (seconds in full-screen
+  demos) with `raster = "wgpu"` on Indy and Indigo2. Drawing-heavy demos
+  also wait far less for the board.
+- The GPU raster handles about half again as many primitives a second on
+  GL demos (Ideas in Motion, powerflip, solidview).
+- Gouraud-shaded drawing on the GPU raster no longer costs the emulator time
+  per pixel: powerflip on an Indy draws nearly twice as fast.
+- A resolution change with the wgpu renderer no longer stops the window
+  presenting ("Failed to wait for GPU to come idle").
+- The older `rex-gpu` feature and its `IRIS_REX3_GPU` switch are gone:
+  `raster = "wgpu"` is the one way to draw Newport on the host GPU.
+
+### Newport 8-bit TrueColor
+
+- On Indy and Indigo2 Newport, solid fills in 8-bit (and 4- and 12-bit)
+  TrueColor X windows draw their colour; they came out as a red ramp. Same
+  on the CPU, the REX3 JIT and the GPU raster.
+
+### Graphics boards by slot
+
+- Every graphics board is a `[[devices]]` entry: `newport`, `express`, `impact`, `vpro` or `kona`, with a
+  `model` (`xz`, `solid`, `v12`, `ir2e`), and `raster_managers`, `flash` and `resolution` where the board
+  has them. `type = "none"` at `graphics` leaves the slot empty. `[graphics] board`, `heads`, `resolution` and
+  `flash` and `--graphics` still load: iris turns them into the entries, names them in its one line on
+  start, and iris-gui writes the new form when it saves.
+- An Octane takes a second graphics board, a `vpro` or `impact` entry, in any other XIO slot (`slot_cd`,
+  `slot_b`, `slot_c` or `slot_d`), as SGI's Dual Head module has it for the Octane2. The CI socket's `screenshot`
+  takes `head=N`, and the GUI shows both heads side by side for any machine with a second head. A two- or four-processor Tezro takes a second VPro at `xio13`;
+  its other untested XIO ports (8, 9 and 14) are gone, as the board has two slots. A Fuel or Onyx2 deskside has one graphics slot and refuses a second board with the manual's reason. An Indigo2 takes a second Newport beside any graphics board, and a second IMPACT at `gio0`.
+- An Octane's IMPACT board now reports at XIO widget 12 (slot A) as on real Octanes, where it was at widget 11;
+  snapshots of an Octane with an IMPACT board taken before cannot be loaded.
+- With two boards of one kind the monitor takes a slot first for the trace and recording commands too:
+  `vpro slot_cd trace FILE`, `mgras gio0 rec FILE`, `rex gio0 trace FILE`. The numbered commands of a second
+  Newport head (`rex1`, `vc21` and so on) are gone; a bare command still means the first board.
+
+### Disks and cards by slot
+
+- Disks, CD-ROMs, DaynaPorts and cards are `[[devices]]` entries with an
+  optional `at`, a slot such as `scsi1/t4`, `xio13/pci0/2` or `gio0`. A
+  device with no `at` takes the first free slot that suits it. `--device
+  TYPE@SLOT,KEY=VALUE` adds one from the command line and `--list-slots`
+  prints every slot on the machine, what is in it and what it takes.
+  `[scsi.N]` tables, `--scsi1` to `--scsi7`, `--cdrom4` to `--cdrom6`,
+  `[virtio_*]`, `[ultra64]` and `graphics.heads = 2` still read and become
+  entries.
+- Option boards, PCI bridges, NVMe and Fibre Channel cards, the ICE1724 audio
+  card and the GIO cards are device types (`pci_cage`, `pci_shoehorn`,
+  `pci_bridge`, `nvme`, `qla2200`, `ice1724`, `newport`, `virtio_serial`,
+  `virtio_9p`). The graphics board is a `graphics` entry; which board it is
+  stays `[graphics] board`. A slot a machine lacks, a slot that does not
+  take the device, and two devices in one slot are config errors.
+- The older `[[xio_board]]`, `[nvme]` and `[fibre_channel]` sections,
+  `[machine] audio_card`, the `audio` flags of the Fuel, Tezro, Origin 3200
+  and Onyx 3000 sections, `[graphics] node` and `widget`, and `bridge_slot`
+  are no longer read: they are unknown fields. Write the entry instead.
+- virtio devices take a spare slot, never a slot a real card could use. The
+  first virtio device takes the first spare slot, so a lone virtio-9p
+  is in Octane slot 7 (was 5) and Tezro device 1 (was 2), and a CD-ROM with
+  no `at` takes the first free target, t1, not 4. Name `at` to keep the old
+  place.
+- `iris-ci cdrom-load` and `cdrom-eject` take a drive by slot or alias, such
+  as `scsi1/t4`, on every machine; the bare number still works and warns. The
+  `/CDROM` remount after a disc change names the drive's own controller, so a
+  drive on the second SCSI controller remounts as `dks1`, not `dks0`.
+  iris-gui loads a picked disc into a CD-ROM on any controller.
+- A snapshot records every disk, overlay and card by its slot, so an Octane
+  or O2 can hold several NVMe cards, and snapshots work with audio cards on
+  both. A restore names the `at` that keeps a device that moved, and refuses
+  a device added to the config since. Snapshots written by earlier builds
+  (schema 10 and older) are refused.
+
+### Newport colour-index shading
+
+- With the REX3 JIT (always on in iris-gui), smooth-shaded colour-index
+  drawing no longer turns into black and white stripes on Indy and Indigo2
+  Newport. SideFX PRISMS's "smooth" and "facet" views now draw correctly
+  (issue #798).
+
+### CPU
+
+- IRIX spends less host time on address translation: raising or lowering the
+  interrupt mask no longer empties the CPU's translation cache, which halves
+  translation misses on a busy 4-CPU Tezro. All machines.
+- TLB refills that keep the address space, and exceptions taken while one is
+  already being handled, no longer empty the CPU's translation cache. All
+  machines.
+
+### jitv2 compile order
+
+- Under jitv2, code that turns hot while the compile workers are behind is
+  compiled first. On a one-CPU Octane a program started just after login ran
+  interpreted for 4 to 12 seconds; it now compiles within half a second.
+
+### jitv2 interrupts
+
+- Under jitv2, software interrupts are taken as soon as they are enabled, not
+  at the next hardware interrupt, on every machine. On the Tezro, quake's
+  timedemo no longer freezes for up to a second at a time.
+
+### Origin 200, Origin 2000 and Onyx2
+
+- `[machine] cpus = 2` fills both processor slots of each node board, so the
+  Origin 200 runs two processors and a two-board Origin 2000 or Onyx2 four.
+  IRIX 6.5.30 boots with all of them online on each; 6.5.22 also on the
+  Origin 2000.
+
+### iris-gui
+
+- A machine can be duplicated from the library: its settings and small files
+  are copied and its disk images shared.
+- The status bar shows disk, CD-ROM and audio activity; clicking a CD-ROM's
+  light asks for a disc.
+- The macOS downloads (release and nightly dmg and zip) are now a native
+  AppKit **IRIS.app** instead of the egui one. It uses the same machines and
+  needs macOS 11 or later; the command-line tarball is unchanged. See
+  `iris-gui-README.md`.
+- The Mac App Store build is the native Mac app too, sandboxed, and needs
+  macOS 11 or later; the egui app is no longer built for the App Store. Its
+  builds are numbered by date (YYYYMMDD.HHMM), as the App Store has always
+  had them.
+- Sandboxed macOS builds can start machines again: guest RAM no longer needs
+  POSIX shared memory, which the App Sandbox refuses (it failed at Power On
+  since ppmem became the only RAM, on 2026-10-01).
+- The Mac app's window: a Finder-style library sidebar with a drawing of
+  each machine, a toolbar capsule that switches machines, and status-bar disk
+  and CD-ROM icons that open their device's menu.
+- The Mac app's disk browser exports, imports and edits files on EFS and XFS
+  disks, replays an unclean XFS log, and reads a running machine's disks
+  read-only, on every profile.
+- The Mac app shows the guest at a sharp Actual Size by default (Scale to
+  Fit and Stretch in the View menu), and its mouse can follow the Mac pointer
+  instead of capturing it, for RustDesk and other remote desktops.
+- The Mac app offers to convert CHD disks whose compression makes every
+  stop slow to zlib or uncompressed.
+- The Mac app has Shut Down / Power Off and Restart / Reset, stops the
+  machine when IRIX powers off, creates machines with a wizard, and offers a
+  machine's commands on a right-click in the library.
+- Quitting while a machine runs now asks first, in both front ends.
+- Inserting or ejecting a disc on a running machine no longer reports itself
+  as an error.
+
+### jitv2 flushes
+
+- Under jitv2 the guest no longer stops when compiled code fills its arena or
+  the page pool: the code goes into a ring of three arenas, the oldest of
+  which is retired while every CPU keeps running, and a full page pool reuses
+  the slot of a page nobody is running. Only the pages whose code was in the
+  retired arena compile again. All machines; `j2 status` shows the arenas.
+- Under jitv2, a single-processor machine no longer hangs when the CPU runs out
+  of JIT pages (or `j2 flush`, `j2 inline on` or a cache change on the O2 asks
+  for a flush) while a compile worker is flushing its full code arena. A
+  worker's flush no longer restarts a CPU the monitor has stopped.
+### Linux file choosers
+
+- The Linux AppImage of iris-gui now opens the desktop's file chooser through
+  the XDG portal; it used to need `zenity` installed. On a system with
+  neither a portal nor `zenity`, the Browse buttons now say what to install
+  instead of doing nothing.
+### Indy and Indigo2 keyboard
+
+- The Indy and Indigo2 keyboard controller now translates key codes when the
+  guest asks it to. NetBSD's installer and console get working cursor keys,
+  and a key no longer repeats forever after it is pressed
+  ([#765](https://github.com/techomancer/iris/issues/765)).
+### NetBSD on the R5000 Indy
+
+- NetBSD/sgimips boots on an Indy with `--cpu r5000`; its kernel
+  stopped with `panic: r5k picache line size 16` before reaching the installer.
+### InfiniteReality graphics
+
+- The InfiniteReality pipe's tile renderer no longer hangs when one of its
+  jobs is handed to a worker at the same moment that worker goes idle, which
+  happened in about 1 in 15 test runs on Apple Silicon (Onyx2, Origin 3200).
+
+### Volume headers
+
+- `mkvh build` splits an ELF executable's segments larger than 512 KB, so the
+  Octane's PROM can load a Linux kernel from the disk's volume header; an
+  11 MB `vmlinux` made it time out or panic. `--no-split` keeps files as
+  they are.
+
+### virtio
+
+- virtio-serial and virtio-9p on PCI (Octane, Tezro) offer
+  `VIRTIO_F_ACCESS_PLATFORM`, so Linux gives them bus addresses they can reach
+  instead of physical ones; Linux's `virtio_console` hung at load.
+
+### Fibre Channel
+
+- Linux's qla2xxx brings the ISP2200's loop online and finds its disks on the
+  Octane (Linux 7.3); it stopped at the port login, which the adapter refused.
+### Octane
+
+- The Bridges' 64 GB windows reach PCI: the 32-bit and 64-bit aliases of PCI
+  memory and PCI I/O space, on the onboard Bridge and on the PCI module's
+  and shoehorn's. OpenBSD 6.9's kernel, which reaches the IOC3 this way,
+  no longer stops with a bus error before its first message.
+- `[virtio_serial] bridge_slot` and `[virtio_9p] bridge_slot` move the
+  Octane's virtio devices within the onboard Bridge's slots 4 to 7.
+- virtio-serial on the Octane moved from Bridge slot 4 to slot 7 (INTB), off
+  the SuperIO interrupt pin: Linux's serial console no longer dies when
+  virtio_console loads, and OpenBSD finds its console with no `bridge_slot`.
+- A dual-processor Octane with V10 or V12 graphics passes the PROM's power-on
+  test: the processor module record now follows `cpu` and `cpus`, not the
+  graphics board (`PM20360MHZ` for two 360 MHz R12000s).
+### PCI-to-PCI bridges
+
+- The bridge in front of a `bridge = true` Fibre Channel or NVMe card decodes
+  32-bit I/O, as the DEC 21154 it reports does, so an I/O BAR above 64 KiB
+  behind it reaches the card. IRIX 6.5.30 on the Octane puts the ISP2200's
+  there and no longer warns `ppb IO base/limit conflict` at boot. The
+  bridge's ISA enable bit now blocks what it blocks on the real part.
+
+### Display
+
+- VPro (Octane, Fuel, Tezro): 16-bit colour-index images put by the X
+  server now appear, on the CPU raster and the GPU raster unit; LightWave
+  Modeler's viewports showed no grid, labels or model.
+- VPro: Icon Catalog on a 12-bit visual scrolls cleanly (scrolled icons came
+  out pale and scrambled) and its tabs are grey again, not red and green.
+- VPro: the check mark of a checked menu toggle (IRIS GL pop-up menus, such
+  as powerflip's) draws as a check mark, not a black bar twice the box's width.
+- VPro: text in X edit fields on a TrueColor desktop (nedit's file dialog,
+  any Motif text field) no longer loses the columns the text cursor has passed over.
+- VPro: buttonfly's button labels draw as letters, not as pale boxes; large
+  LUMINANCE and INTENSITY textures are no longer stored as four 4-bit channels.
+- Maximum IMPACT: every other screen row stayed black (PROM menus and
+  monitor, issue 777) in builds since 2026-11-17; both raster engines draw again.
+- IMPACT (Indigo2 and Octane): texture colour tables
+  (`GL_SGI_texture_color_table`) now map textures as on a real board, in the
+  interpreter, the raster JIT and the GPU raster unit.
+- Dual-head Newport (`graphics.heads = 2`) is found by the PROM and IRIX on
+  the Indy and Indigo2: the second board moved to GIO expansion slot 0 with
+  its interrupts on that slot, and `iris` opens a window for each head. The
+  Ultra64 board shares that slot and is turned off with two heads.
+- Indy and Indigo2: two devices on one shared graphics interrupt (Indigo2 GIO
+  slots, both heads) no longer lose an interrupt when one of them lets go.
+- The `iris` window shows frames at once and no longer waits for the host
+  monitor's vertical sync, so the guest's retrace is not held to the host's
+  rate. `vsync = true` restores the wait (useful on an X11 desktop with no
+  compositor, where frames can tear). All machines.
+- Screenshots and frame captures (`screen shot`, VNC, `iris-ci`) work the
+  same way on every graphics board.
+- The retrace follows the video format the guest sets (`setmon`) on Newport,
+  GR2, IMPACT, VPro and the O2: 76 Hz for `1280x1024_76`, 85 Hz for VPro's
+  `1280x1024_85`, and one retrace a field for the stereo formats, where every
+  format used to run at 60. InfiniteReality still runs at 60 Hz.
+- O2: the display thread looks at every frame but redraws only the
+  128-line bands whose picture changed, and presents nothing when none
+  did. On an idle IRIX desktop its load fell from about 30% of a core to
+  about 6%.
+- When the host cannot compose a frame within the guest's refresh period,
+  the retrace slows to the rate it manages; missed retraces are no longer
+  delivered in a burst afterwards. All boards on the refresh thread.
+- O2: the display's timing interrupts come at the format's real rate (59.6
+  a second for `1280x1024_60`) and in step with the frame on screen. They
+  used to follow the emulated CPU's instruction count, about 13 a second on
+  an idle desktop.
+- IMPACT and VPro: a double-buffered program costs one screen update per
+  buffer swap, not one per retrace. With atlantis the display thread's load
+  fell from 80% to 20% of a core on IMPACT and from 39% to 9% on VPro.
+- The window presents only what changed: a picture the guest did not change
+  is neither uploaded nor composed again, so an idle desktop's display thread
+  has only the status bar to draw. All boards with a window.
+- The window's own scaling of the guest's picture is rebuilt only when the
+  picture changes, and only when the window shows it smaller than the guest
+  drew it. All machines with a GL window.
+- VPro's wgpu raster no longer draws unsupported framebuffer work on a stale
+  CPU copy. Unsupported work or a GPU/scanout failure now stops the board
+  with a bus error until reset instead of presenting incorrect pixels.
+- VPro wgpu rendering remains bit-exact with the CPU raster on D3D12 for
+  interpolated depth, matching the Vulkan path.
+
+### Octane snapshots
+
+- One-processor Octanes with VPro V6, V8, V10 or V12 graphics now save and
+  restore the complete board state and 32 or 128 MiB VRAM. The state and VRAM
+  are named content-addressed parts, so unchanged chunks are shared between
+  snapshots.
+- A stopped VPro snapshot drains and observes GPU-authoritative memory before
+  capture. Restore validates every payload before changing the board, rebuilds
+  runtime-only state, and reseeds an enabled wgpu raster from restored VRAM.
+- Snapshot schema 9 adds the VPro parts; schemas 6 through 8 remain readable.
+
+### GR2 lifecycle and acceleration evidence
+
+- XZ and Extreme now save and restore complete architectural graphics state,
+  including HQ2/GL command continuation, RE3 context, VRAM, Z/stencil, FIN2
+  waits and unread GEDMA output. Snapshot schema 10 stores exact named
+  `state`, `vram` and `zbuf` parts in the content-addressed store; disk
+  snapshots, CI rollback and live checkpoints use the same representation.
+- Stopping GR2 drains accepted HQ2 and RE3 work before its workers exit.
+  Power-on clears the complete board state while retaining the configured
+  `gr2-jit` mode, and restore validates every part before changing the board.
+- `gr2 metrics` reports bounded span-size, same-pipeline batching,
+  synchronization, candidate memory-traffic, host-readback, presentation and
+  JIT counters. Captured GL workloads contain many long, consecutively
+  batchable spans, but ordinary GR2 presentation still scans host VRAM.
+- A resident RE3 wgpu path remains deferred. On a Ryzen 7 9800X3D, two
+  interleaved sustained runs measured warmed `gr2-jit` at 178-187 Mpx/s for
+  4-pixel spans and 520-568 Mpx/s for 1280-pixel spans; there is not yet a
+  GPU prototype, no-readback scanout or representative guest result that
+  clears the acceleration gate.
+
+### Built-in PROMs
+
+- Every machine now starts with no PROM file: iris carries the PROMs of all
+  twelve profiles. Builds without the default `embedded-proms` need `prom`.
+- `prom` is an override; `prom = "(embedded)"` uses the built-in PROM even
+  with a `prom.bin` in the working directory.
+- Indy and Indigo2: a named `prom` file that does not load is now an error;
+  they used to fall back.
+- A deskside Origin 2000 or Onyx2 loads the built-in BaseIO PROM unless
+  `io_prom` names another, so its graphics console works with no setup.
+- New workspace tool `iris-prom`: `show FILE` prints a PROM file's version
+  banners, segments and checksums; `extract` writes its payload or one segment.
+
+### Audio
+
+- Sound plays through IRIS's own audio library instead of cpal: WASAPI,
+  CoreAudio, or a PulseAudio or PipeWire server on Linux and the BSDs.
+- Sound follows the default output device, runs with no device, and no longer
+  clicks as the guest's clock drifts. All machines.
+- `[audio] host` takes `default`, `pulse`, `wasapi`, `coreaudio` or `null`;
+  there is no direct ALSA output, and `alsa` now means `default`.
+- `latency_ms` sets the device buffer, `prebuf_ms` applies to every sound
+  device, and `cpal_buffer_frames` is ignored.
+- `[audio] file = "out.wav"` plays sound into a WAV file in real time instead
+  of a sound card; `IRIS_*_CAPTURE` now writes WAVs (both channels on the O2).
+- Indy and Indigo2: the volume and mute controls work (IRIX `audiopanel`, the
+  volume buttons, NetBSD and the PROM).
+- Tezro: `[tezro] audio = true` adds an ICE1724 audio controller (off by
+  default); `[audio] channels` sets its speakers. [Guide](docs/tezro-ip53.md)
+- Fuel, Origin 3200 and Onyx 3000: `[machine] audio_card = true` fits the same
+  ICE1724 audio card (IRIX's "MAD"), so these machines have sound.
+- Tezro, Fuel, Origin 3200 and Onyx 3000: IRIX's flushed PIO reads through the
+  PIC no longer hang the machine; on a Tezro with audio, amesh and other sound
+  programs froze it with their sound repeating.
+- `ice1724` (alias `envy`) shows the Tezro audio controller's own state: the
+  interrupt line, status and mask registers, each engine's buffer and
+  position, a register dump and the guest's last accesses (see `debug.md`).
+- Onyx2: MediaIO sound no longer drops every other second, panics the kernel
+  on the first sound, or makes the driver report "RAD UST not incrementing".
+- The monitor's `audio status` lists every sound card (HAL2, MACE audio,
+  RAD1, ICE1724): frames moved and skipped (stale, dry, ring full) and the
+  host stream's counts. It replaces `hal2 status` and `ice1724 status`.
+- `[audio] file` now holds the card's frames exactly at 48 kHz and converts
+  them at a fixed ratio otherwise. A host too slow to keep the guest at full
+  speed leaves gaps in the file.
+- `IRIS_AUDIO_DUMP=FILE` records what any sound card plays at the card's own
+  rate, before conversion, with no sound device needed (layout in
+  `src/dev/audio_dump.rs`). It replaces `IRIS_O2_AUDIO_DUMP` and
+  `IRIS_OCTANE_AUDIO_WAV`.
+
+### Origin 3200
+
+- New machine `origin3200_ip35`, one or two C-bricks and an I-brick: IRIX
+  boots on both from a Fibre Channel disk (`[fibre_channel.disk.N]`).
+- The I-brick has a USB keyboard and mouse, driven by the `ps2` monitor
+  commands.
+- Origin 3200 and Onyx 3000: `[machine] cpus` fits 1, 2 or 4 processors on
+  each C-brick, up to eight with two C-bricks. A kept flash file follows the
+  new count on the next start. [Guide](docs/origin3200-ip35.md)
+- Onyx 3000: `[machine] nodes` selects one or two C-bricks with either
+  graphics board. Unset, it is as before: one with `ir3`, two with `v12`.
+- Config: what one machine has beyond the shared keys (`nodes`, `flash`,
+  `console`, `l1_port`, `usb_input`, `audio_card` and the rest) is now written
+  in `[machine]`. The tables named for a machine (`[tezro]`, `[onyx3000]`,
+  `[fuel]`, ...) are still read; iris-gui saves the new layout. Error
+  messages name the `machine.` key.
+- `[graphics] node` and `widget` say where the graphics board plugs in on the
+  Onyx 3000 (and `widget` on the Tezro), for trying other placements.
+- Origin 3200 and Onyx 3000 with two C-bricks of 512 MiB or more each: IRIX
+  no longer corrupts memory (processes dying with memory faults and bus
+  errors, kernel panics and hangs under disk load).
+
+### Onyx 3000
+
+- New machine `onyx3000_ip35`: an Origin 3200 with an InfiniteReality3 G-brick
+  (`[graphics] board = "ir3"`) or a VPro V12 V-brick (`"v12"`, approximate).
+
+### SGI Fuel (IP34 board, IP35 software platform)
+
+- New headless Fuel profile `fuel_ip34`: IRIX 6.5.30 boots to a login on the
+  L1 or an IOC3 serial console. See the [Fuel guide](docs/fuel-ip34.md).
+- The Fuel takes a VPro board: `[graphics] board = "v12"` or `"v10"`. IRIX
+  6.5.30 with the VPro driver brings the X login screen up on it.
+- `[machine] emu_id` (0 to 4095) gives a Fuel its own host id. Unset, the Fuel
+  keeps the station address `08:00:69:12:34:56`.
+- `[fuel] usb_input = true` puts a USB keyboard and mouse on the OHCI
+  controller in place of the PS/2 pair, which stays the default.
+
+### Onyx2
+
+- New profile `onyx2_ip27`: an Onyx2 deskside with one or two Hub nodes boots
+  IRIX 6.5.30 to a serial login. See [the guide](docs/onyx2-ip27.md).
+- Onyx2 settings live in `[onyx2]`; a config that kept them under
+  `[origin2000]` must rename that table.
+- `[onyx2] io_prom` and `[origin2000] io_prom` name the I/O PROM image for the
+  BaseIO card's boot flash; unset, the built-in one is used.
+- `[graphics] board = "ir2"` (or `"ir2:2rm"`) fits the InfiniteReality2 pipe and
+  `"ir2e"` the 2E. `[graphics] flash` keeps its flash EEPROM in a file.
+
+### Origin 2000
+
+- New profile `origin2000_ip27` (one or two Hub nodes); with one node IRIX
+  6.5.30 boots to a serial login. See [the guide](docs/origin2000-ip27.md).
+
+### Origin 200
+
+- New profile `origin200_ip29` (R10000 or R12000) boots IRIX 6.5.30 to a
+  serial login. See [the guide](docs/origin200-ip29.md).
+
+### SN0 machines
+
+- The Origin 200, Origin 2000 and Onyx2 each read only their own table
+  (`[origin200]`, `[origin2000]`, `[onyx2]`); the others' are refused.
+- On a two-node machine the second processor now runs as fast as the first.
+
+### O2
+
+- `[o2] control_port` is gone, and so are `o2 shot`, `type`, `key`,
+  `keydown`, `keyup`, `mouse` and `click`. The monitor's `screen`, `ptr` and
+  `key` commands, which every machine has, do the same on `monitor_port`
+  (`iris-ci screenshot` also takes shots):
+
+  | Was | Now |
+  |---|---|
+  | `shot PATH` | `screen shot PATH` |
+  | `type TEXT` | `key type TEXT` |
+  | `key\|keydown\|keyup NAME` | `key NAME [down\|up]` |
+  | `mouse DX DY [BUTTONS]` | `ptr rel DX DY` (hold with `ptr down`) |
+  | `click [BUTTON]` | `ptr down` then `ptr up`, or `ptr click X Y [BUTTON]` |
+
+  Differences: `key type` no longer expands `\r`, `\e`, `\b` and `\t`; follow
+  it with `key enter`. `ptr click` needs coordinates and an enabled hardware
+  cursor, which steers there. Buttons are `left`, `middle` or `right` (or `1`,
+  `2`, `3`), no longer a bitmask in which 2 was right. `ptr rel` splits large
+  moves into 200-pixel packets, as `mouse` did. The O2's own `o2
+  status|pixel|pc|regs|peek|retrace|scsi|unmapped|ps2log|crimelog` stay. A
+  config that still sets `control_port` is refused as an unknown key.
+- OpenBSD finds its SCSI disks and CD-ROM again: since 2026-10-31 its
+  accesses to the AIC-7880s went to memory, so every command timed out
+  ("board is not responding").
+- An R5000 O2 running OpenBSD no longer stops for good the first time it
+  idles (after `boot device: sd0`).
+- `iris-ci rollback` works on the O2, returning memory, devices and
+  copy-on-write disks to the last `restore`.
+- `prom` also takes the IRIX installer's `ip32prom.image`; a raw O2 PROM file
+  that is not the whole 512 KiB flash is refused at start with the reason.
+- On a busy host the O2 no longer stops at the PROM's serial loader prompt
+  (`SL-9600-8E>`) or hangs in its power-on tests.
+- GL lines, points and rectangles into 16-bit double-buffered windows dither
+  as triangles do; `re dither on|off` compares renderings.
 - `re trace FILE [re,cpu,gbe,crime,irq|all]` (also `gbe trace`, `crime trace`,
-  or `IRIS_O2_TRACE` from power-on; `gputrace` builds) writes one annotated
-  trace for the rendering engine, GBE and CRIME, in the format of the other
-  boards, each primitive decoded with the registers it runs with.
-- `re rec FILE` records the engine's writes for the offline replay test.
-- Perfetto shows engine busy, interface buffer level and stalls, primitives,
-  GBE timing interrupts and shadow latches.
+  `IRIS_O2_TRACE`; `gputrace` builds) writes an annotated rendering trace.
+- `re rec FILE` records the rendering engine's writes for the offline replay
+  test, and Perfetto shows the engine's activity.
 
-### O2 dithering
+### IOC3
 
-- GL lines, points and rectangles into 16-bit double-buffered windows now
-  dither as triangles do. `re dither on|off` compares renderings.
+- An Octane2 (V10 or V12 graphics) presents the Octane2's front plane, power
+  supply, system board and processor module records, not the Octane's.
+- Onyx2: the BaseIO-G has the MediaIO daughtercard (a second IOC3: serial,
+  keyboard, mouse, parallel port, RAD1 audio), and `hinv` lists it all.
 
-### A dropped Octane frees its device table
+### Ultra64 dev board
 
-- A GUI Stop then Start on an Octane leaked the machine's physical bus and its
-  decode table, and a process may have 64 tables: a test binary building
-  Octanes one after another aborted at the 65th with "devmap: more than 64
-  tables alive". Three things held the bus: the lock registry, the Bridge and
-  IMPACT through HEART's DMA view, and, under `jitv2`, the compile workers.
-  The registry now holds a lock's owner weakly, so the `locks` monitor command
-  lists a dropped machine's entries as free; the machine's drop lets go of the
-  bus's devices; and a `Jitv2` joins its workers before it frees the pages
-  they read. The Indy, Indigo2 and O2 still leak their tables.
+- macOS: the Indy now receives the N64 emulator's interrupts and RDB packets;
+  the bridge's shared memory grew, so rebuild gopher64 against this IRIS.
+- Indy: acknowledging one of the board's interrupts (GIO, RDB read, RDB
+  write) no longer drops another that is still pending (issue 263).
 
-### Disk write cache
+### Indy and Indigo2 chime on the first boot
 
-- A disk now has a `write_cache` setting in its `[scsi.N]` table (and a
-  `--no-write-cache` flag for every disk), the caching mode page's WCE bit.
-  `true`, the default, reports a write cache: a write completes once the host
-  has it, SYNCHRONIZE CACHE or FUA stores what came before, and a background
-  sync follows about every 5 s. Speed is as before and the disk is no less
-  safe, since nothing synced before. A host crash or power loss can lose up
-  to about 5 s of writes, which IRIX cannot prevent because it never asks for
-  a cache sync. `false` reports the cache off and stores every write on the
-  host's disk before it completes, as the drives SGI shipped do; it is
-  slower, as each write waits for the host's disk. STORAGE.md has the table
-  of what survives a crash.
-- MODE SELECT takes the caching page's WCE bit in either mode (with PF set),
-  and MODE SENSE returns it. A caching page that is malformed is refused with
-  CHECK CONDITION; nothing else about a MODE SELECT is. A guest that clears
-  WCE has what it wrote stored at once. A bus reset (the AIC-7880 and the
-  ISP1040) or a reset of the WD33C93A puts the bit back to the configured
-  value.
-- SYNCHRONIZE CACHE(16) is implemented, WRITE(10) honours FUA, and
-  `log scsi on` logs each command a disk receives.
-- A CHD disk writes its file directly and a sync of the file stores its
-  writes, where it used to close and reopen the image (and never synced it).
-  A write the guest needs stored now costs what it does on a raw image; on a
-  2 GiB compressed CHD it took 27 ms and now takes 1 to 4 ms. A CHD disk gets
-  the background sync, and a hunk's map entry reaches the file only after
-  its data, so a host crash cannot leave the map pointing at data that is
-  not there. A write that gives a hunk its first data syncs before it
-  completes, also with `write_cache = true`, so killing iris loses nothing
-  on a CHD either.
+- A new or blank `nvram.bin` (Indy) or `nveeprom.bin` (Indigo2) no longer makes
+  the first boot silent, as was already so on the IP28.
 
-### virtio-serial guest device
+### Clocks
 
-- New `[virtio_serial]` section: a virtio 1.x console / virtio-serial device
-  with named multiport channels, host ends on raw TCP or Unix sockets. It is a
-  transport-neutral core (`src/dev/virtio/`) with two transports: virtio-mmio
-  in a GIO expansion slot for the Indy, Indigo2 (IP22) and Indigo2 IMPACT
-  (IP28), which have no PCI bus, and virtio-pci for the Octane's Bridge. The
-  O2 has the transport but no interrupt route yet, and refuses the section.
-  It needs a guest driver and is off by default. See
-  [docs/virtio-serial.md](docs/virtio-serial.md).
-- `PciConfig` can carry a read-only capability list (`with_capabilities`).
+- Setting the date on an Octane under IRIX 6.5 now lasts past the next boot.
+- A date the guest sets survives quitting iris on the Octane, O2, Indy and
+  Indigo2, kept in `<nvram>.clock` (the O2's in `<nvram>.rtc.clock`).
+- Without a saved clock, the Octane and O2 now start at `[rtc_offset]`.
+- Windows hosts: the guest's 1000 Hz clock no longer runs slow, which made
+  everything IRIX paces by its clock take about ten times as long.
 
-### CHD disks
+### Stopping a machine
 
-- Zeroes written to a CHD's `.diff.chd` now read back as zeroes. MAME skips
-  storing a hunk that is all zero and not yet in the diff, so such a hunk
-  went on reading the base CHD's old data: a guest that zeroed fresh blocks
-  (`mkfs`, `dd if=/dev/zero`) got the old contents back. A discard on a CHD,
-  which writes zeroes, had the same fault.
+- Octane, and O2 with a PCI card: repeated GUI Stop and Start no longer aborts
+  with "devmap: more than 64 tables alive".
+- Under jitv2, stopping a Fuel, Tezro or Origin 3200 closes its disks, overlays
+  and flash file; on Windows they stayed locked until iris exited.
+
+### Serial ports and consoles
+
+- Serial logs now add to an existing file on every machine, not only the Indy
+  and Indigo2; `serial_log_overwrite` (`--serial-log-overwrite`) starts over.
+- `iris-ci boot-test` sets `serial_log_overwrite` itself.
+- A TCP or Unix-socket console client that reads slowly or stops never holds
+  the guest up. Each client keeps up to 1 MiB of output it has not read and
+  past that loses the oldest, counted; a TCP client is told how many bytes
+  went. The serial log and the CI capture always have every byte. Output to
+  clients is written in batches, not one syscall per byte.
+- The terminal console has line editing and history (arrows, Ctrl-R, the last
+  1000 lines of the session); piped input and the TCP monitor are unchanged. A
+  `monitor_history` file left by an earlier nightly is no longer read.
+- Tab at the terminal console completes monitor command names, also after
+  `cpu` and `cpu <n>`.
+- Machines with more than one CPU: `b <symbol>` and other breakpoint commands
+  accept names from a map loaded with `loadsym` (they failed with "unknown
+  symbol").
+- The terminal is left usable however iris ends (monitor `quit`, a signal, the
+  guest powering off, the window closing, a panic), not only after Ctrl-C.
+- The monitor keeps a client that sends non-UTF-8 bytes, refuses a line over
+  4096 bytes with an error, and its help for `log` lists every log module.
+
+### Storage
+
+- Windows hosts: flushing a read-only raw image no longer reports access
+  denied, on any emulated machine.
+- Indy and Indigo2 under NetBSD (and other drivers that arm the DMA channel
+  after starting a transfer): a SCSI data phase now starts when the driver
+  arms the channel, not on a 100 µs poll after it (issue 346).
+- Octane: iris warns at start-up about a device on the internal SCSI bus
+  outside ids 1-3, which the PROM and IRIX never probe (a CD-ROM at
+  `[scsi.4]` was invisible); put such devices on controller 1.
+- `log scsi` shows each mailbox command, request (controller, target, CDB)
+  and completion of the QLogic SCSI adapters (Octane and later machines).
+- A CD-ROM image (`scsi.<ID>.path`, `discs`, `--cdrom4`, `scsi add`) can be an
+  `http://` or `https://` URL on a server with range support. See STORAGE.md.
+- New default Cargo feature `http-media` provides those URLs.
+- A second iris that opens a copy-on-write overlay another iris is using is
+  refused at start instead of corrupting the filesystem in it.
+- Disks of 2 TiB and more report their true size (READ CAPACITY(16), READ(16)
+  and WRITE(16)); a 3 TiB disk used to report about 1 TiB.
+- Each disk has a `write_cache` setting in `[scsi.N]` (`--no-write-cache` for
+  all); on, the default, it can lose 5 s of writes on a host crash (STORAGE.md).
+- The NVMe card's volatile write cache is on by default; `[nvme] write_cache =
+  false` or `--no-write-cache` turns it off, and the guest can switch it.
+- A guest that syncs often (Linux, NetBSD) no longer slows down as its overlay
+  grows, and syncing a CHD disk is much faster.
+- Zeroes written to a CHD's `.diff.chd` read back as zeroes; before, a guest
+  that zeroed fresh blocks (`mkfs`, `dd if=/dev/zero`) got the base's old data.
+- An overlay cut short by a host crash reads back instead of failing with a
+  medium error.
+- A failed or cancelled CHD fold no longer leaves the other drives empty.
+- A failed write reports its sense data, and `scsi del` refuses the changer's
+  loaded disc.
+- `cow status` on a CHD diff says whether it has uncommitted changes.
+- The ISP12160 on the Fuel and Tezro reports its disks as `IRIS EMUL DISK`
+  and its CD-ROM as `IRIS EMUL CDROM`, as the other SCSI controllers do.
+- The QLogic adapters (ISP1040: Octane, Origin 200, Onyx2; ISP12160: Fuel,
+  Tezro) no longer lose a completion interrupt that falls and rises quickly.
+
+### NVM Express
+
+- `[nvme]` fits an NVM Express controller (one raw or CHD namespace, optional
+  copy-on-write) in an O2 or Octane PCI slot. See [docs/nvme.md](docs/nvme.md).
+
+### Fibre Channel
+
+- `[fibre_channel]` fits a QLogic ISP2200 adapter in an Octane PCI-module or
+  shoehorn slot; `[fibre_channel.disk.N]` (loop ID 0 to 125) adds its disks.
+
+### virtio devices
+
+- `[virtio_serial]` adds virtio-serial ports on host TCP or Unix sockets (Indy,
+  Indigo2, Octane, Tezro; guest driver needed). [Guide](docs/dev/virtio-serial.md)
+- `[virtio_9p]` shares a host directory over 9P2000.L on the same machines
+  from a Unix host; symlinks cannot escape it. [Guide](docs/dev/virtio-9p.md)
+- A host client of a virtio-serial port that sends and hangs up at once no
+  longer loses the end of what it sent.
+- A snapshot of an Octane with virtio-serial is refused with the reason,
+  since the device has no saved state.
+
+### PCI
+
+- The Octane gains a `pci` monitor command; the O2 and Octane share one PCI
+  layer ([docs/pci.md](docs/pci.md)).
+- Snapshots are schema 7; schema 6 still loads, and O2 and Octane snapshots
+  from schema 5 and earlier are refused.
+- A small BAR that shares a host page with a larger one is no longer hidden
+  behind it on the O2, Octane, Tezro and Origin 3200.
+
+### Octane XIO option boards
+
+- `[[xio_board]]` fits a PCI shoehorn in an Octane XIO slot, or the three-slot
+  PCI module. See [docs/pci.md](docs/pci.md#option-boards-in-xio-slots).
+
+### Networking
+
+- Live NAT port forwards on every machine keep working when edited rules reuse
+  their existing host ports, including changes between loopback and LAN access.
+- IRIX 6.5.30 guests mount the NFS share with `mount -o proto=udp`; a plain
+  `mount` still fails there (see HELP.md).
+- A guest re-addressed onto another subnet after boot gets its new gateway
+  from the NAT; it used to lose the network about 20 minutes later.
+- Port forwards survive a machine reset on every NIC; they were gone until
+  iris restarted.
+- Windows hosts: the NAT answers host-socket data at once, and refuses a
+  connection to a host port nothing listens on, as on other hosts.
+- `mode = "stream"`: ssh through passt no longer stalls at key exchange, and an
+  oversize peer frame is skipped (counted in `net status`) instead of fatal.
+- Indy and Indigo2 in `mode = "stream"` no longer send an occasional broken
+  frame.
+
+### VNC
+
+- `[vnc] password_file` (`--vnc-password-file`, `IRIS_VNC_PASSWORD_FILE`) or
+  `IRIS_VNC_PASSWORD` makes viewers give a VNC password; unset, nothing changes.
+
+### Newport: experimental live rendering on the host GPU
+
+- A `wgpu` build can select GPU-authoritative Newport raster with
+  `[graphics] raster = "wgpu"`. Direct mode shares one Vulkan or D3D12 device
+  with the window presenter and both Newport heads, and fails closed instead
+  of falling back to GL, CPU raster or another device.
+- Explicit `newport_mode = "readback"` retains the ordinary compositor as a
+  slow compatibility path and attributes its full two-plane 16 MiB
+  observations separately. It is never an automatic fallback.
+- Production startup, snapshots and restore, CI rollback, reset/restart,
+  screenshots, headless capture and VNC preserve GPU authority. The exact
+  131-case resident gate and production lifecycle matrix pass on Vulkan and
+  D3D12. An installed IRIX 6.5 desktop, Showcase and Atlantis render correctly
+  on both direct backends; the Showcase canvas matches CPU raster exactly.
+  In the 30-second Atlantis sample, Vulkan and D3D12 improve live REX3
+  throughput by 42.1% and 24.3% while using 5.9% and 7.7% less host CPU.
+  The mode remains experimental while the application/adapter matrix expands.
+- The older `rex-gpu`/`IRIS_REX3_GPU` experiment remains CPU-canonical,
+  separate from and mutually exclusive with production resident raster.
+- Developers: a REX3 replay corpus (`src/dev/ng1/testdata`) checks the
+  interpreter, Cranelift JIT and GPU engine against each other (`TESTING.md`).
+
+### GPU raster on the GL backend draws the window directly
+
+- With `raster = "wgpu"` and `gpu_backend = "gl"`, the wgpu window renderer now
+  presents the board's frames instead of falling back to the GL renderer.
+- `WGPU_BACKEND` overrides `gpu_backend`, and wgpu's other variables
+  (`WGPU_VALIDATION`, `WGPU_GL_FENCE_BEHAVIOR`, ...) now apply.
+- A GPU frame read-back that times out (seen on the GL backend) drops that
+  frame instead of wedging the display.
+
+### InfiniteReality graphics
+
+- An Onyx2 can have an InfiniteReality2 or 2E pipe (`[graphics] board`);
+  `[graphics] threads` and `tile` set its rasteriser's workers and tile size.
+- The monitor's `kona status`, `kona counters`, `kona hash`, `kona pix <x> <y>`
+  and `kona shot <file.png>` show its state.
+
+### IMPACT detail textures
+
+- IMPACT draws detail textures (SGIS_detail_texture, all over GLQuake and
+  sgiquake) in the interpreter, `gr4-jit` and `raster = "wgpu"`.
+
+### IMPACT checked against a real High IMPACT
+
+The emulated High IMPACT now follows a real one (Indigo2 IP28, same IRIX
+image) where the guest test suites showed they differed:
+
+- Detail textures use the board's weights and stop at the table's last index.
+- SUBTRACT and REVERSE_SUBTRACT blends treat alpha and constant factors as
+  the board does; `GL_CURRENT_RASTER_DISTANCE` answers the eye z.
+- Smooth-shaded quads and quad strips split along the board's diagonal.
+- Aliased lines and points match the board pixel for pixel: line loops keep
+  their corners and stipples no longer run a pixel late.
+- RGBA fog is exact under perspective and close to the board's (EXP fog was
+  far off); colour-index fog is still per vertex.
+- Antialiased lines and points follow the board's measured coverage.
+- A large host DMA no longer writes past the pages the kernel mapped for it,
+  which hung the IP28.
+- New guest tools: `bdinfo`, `rdist`, `fogtest`, `pttest`, `blendtest -a`,
+  `dettex --fill / --dump` and more `linetest` modes.
+
+### VPro introspection
+
+- The VPro (Odyssey) has monitor commands: `vpro status`, state, memory, pixel,
+  screenshot, `fbdump` and `hash` of every plane (see `debug.md`).
+- `vpro trace <file> [fifo,gl,cpu,dma|all]` (also `IRIS_ODSY_TRACE`;
+  `gputrace` builds) writes an annotated trace of the board's commands.
+- `vpro rec <file>`, `vpro rec mark` and `vpro rec off` start, mark and stop a
+  replayable recording from the monitor, with no `IRIS_ODSY_REC` at power-on.
+- Replays check the marks' hashes; `VPRO_REPLAY_DUMP=<dir>` writes the
+  replayed planes in `vpro fbdump`'s files.
+- `IRIS_ODSY_TRACE=<file>` also traces a replay (`gputrace` builds), and
+  pattern loads in a trace show their words.
+
+### VPro on the host GPU
+
+- `[graphics] raster = "wgpu"` (`wgpu` builds) runs the VPro's raster unit on
+  the host GPU, word for word with the CPU unit; `vpro gpu` shows its counters.
+- `renderer = "wgpu"` (`--renderer wgpu`) draws the window through wgpu, with
+  no read-back for a VPro on the GPU unit; Newport is composed on the GPU.
+- A board takes about 190 MiB of VRAM instead of 450, none of it in the
+  CPU-visible part that cards without resizable BAR keep for the desktop.
+- Recorded VPro sessions replay faster on the GPU unit.
+- Developers: `WGPU_BATCH_TIMING`, `WGPU_BATCH_LOG`, `IRIS_WGPU_LOAD` and
+  `VPRO_TILE_CACHE` time, log, reload and tune the kernels.
+
+### VPro drawing
+
+- Copies from a window into a texture and `glReadPixels` use the window's
+  format, fixing 10:10:10:2 windows and TyrQuake's water and lava colours.
+- A stencil read of an RGB window returns the stencil, glEdgeFlag is honoured
+  in polygon line mode, and two-sided lighting lights back faces.
+- Lines match a real V10: aliased lines pixel for pixel, smoothed lines within
+  a few levels of its coverage. They used to make diagonals too bright.
+- Textures uploaded in 16-bit formats (RGBA4, RGB5_A1, as sgiquake1 does) show
+  again instead of noise, broken since `fa2c91c9` (2026-11-11).
+- `GL_UNSIGNED_SHORT_5_6_5` uploads and uploads with `GL_UNPACK_SWAP_BYTES` set
+  come out in the right colours.
+- Right Ctrl+Print Screen saves a screenshot on VPro as on the other boards.
+- Single-threaded Quake timedemo replays run faster, and sgiquake1 on a V12
+  takes less host CPU in the display thread.
+- Motif text fields no longer leave a black block wherever the text cursor
+  has been (clogin's login name, every text entry on an 8-bit desktop): the
+  X server's colour-index screen reads now return the pixels.
+
+### R10000 family
+
+- `cpu` takes the parts each machine shipped with, such as `r12000_360` on the
+  Octane, or a family name; an Indy no longer takes an R10000.
+- New CPUs: the R12000, R14000 and the Tezro's R16000 (`r16000_700` to
+  `r16000_1000`).
+- Many R10000-family fixes: addresses, TLB, uncached stores and cache
+  diagnostics.
+- R10000, R12000, R14000 and R16000: CACHE instructions translate addresses,
+  take TLB and address errors, and write back and invalidate as the R10000 does.
+- All multiprocessors: a processor another one holds (HEART's disable bits, the
+  IP35 PROM's holds) stops at once instead of running out its batch.
+
+### FPU results and flags
+
+- FPU Invalid and Overflow results, flags and NaNs follow the MIPS rules on
+  every CPU, interpreter and jitv2; the Octane PROM's `ide fpu` tests pass.
+- `TRUNC`, `ROUND`, `CEIL`, `FLOOR`, `CVT.W` and `CVT.L` set the Inexact
+  cause and flag, and raise an enabled Inexact trap, when they drop a fraction.
+- FPU conversions follow the R4400, R5000 and R10000 rules (#71): an
+  unrepresentable result, a denormal or quiet-NaN source, and a long past the
+  part's range go to the kernel's FP emulator. `CVT.S.D` raises Inexact with
+  Overflow and flushes or traps an underflow by FCSR.FS. Interpreter and jitv2.
+
+### Interpreter
+
+- An Indigo2 (IP22, R4400) with an IMPACT board no longer panics in the PROM
+  in `lightning` builds (#270).
+
+### jitv2
+
+- jitv2: compiled code is kept when a memory controller moves a bank (the
+  PROM's memory sizing on Indy, O2, Octane and the IP27/IP35 machines no
+  longer flushes it), and addresses that reach the same memory share one
+  compiled page.
+- jitv2 on machines of several nodes (Origin 2000/Onyx2, Origin 3200/Onyx
+  3000): every processor shares one compile pool and one body of compiled
+  code, where each node had its own. `j2 pcp` shows a page's bank and offset;
+  `j2 status` counts remaps.
+- The compile pool no longer polls: an idle worker parks until a request
+  arrives, instead of waking every 200µs (which cost about 1.4% of a host
+  core per worker), and a small host can now settle. All machines.
+- With `[jitv2] threads` unset, the compile pool now fits the host as well as
+  the guest: one thread per guest CPU, up to 4, capped by the host's usable
+  CPUs with one held back for the emulator's device threads. `j2 threads`
+  says which size was chosen and why.
+- The jitv2 compile pool is no longer cut back to a single worker on a small
+  host: a 2-CPU guest on a 4-CPU host gets two workers again, so pages reach
+  compiled code sooner and the compile-bound part of a boot is shorter.
+- Compiled loops run faster, keeping hot registers in host registers (after xiri
+  and atomchild); `j2 gprcache [N]` or `IRIS_GPRCACHE` sets how many, 0 is off.
+- A jitv2 build no longer runs PROM code slower than the interpreter: a Tezro
+  or Fuel reaches the System Maintenance Menu sooner.
+- A jitv2 build no longer runs code slower than the interpreter while it waits
+  for the compiler: the dispatch gate no longer writes shared per-page state on
+  every instruction, so code that has not been compiled yet runs at
+  interpreter speed. All machines.
+- `[jitv2] cache = true` stores and reuses compiled pages with the default
+  settings; it stored nothing before.
+- On Windows a jitv2 machine no longer reserves 512 MiB of the commit limit
+  per code arena, which made a few machines at once fail to start.
+- On a multiprocessor on an AArch64 (or other non-x86) host, compiled `sync`
+  is a memory fence, as the interpreter's already was.
+- Iris prints how many pages jitv2 compiled and how long that took when it
+  stops, and reports the first page Cranelift rejects in every build.
+
+### Idle parking
+
+- With `idle-pause`, a single-processor machine whose guest has no interrupt
+  source (the Octane PROM menu, fx) no longer parks for good after a minute.
+- With `idle-pause`, multiprocessors (Octane, Tezro, Origin, Onyx) no longer
+  stall at boot; `IRIS_IDLE_PEER_US` and `IRIS_IDLE_SLICE_US` bound a park.
+- An idle multiprocessor under jitv2 wakes far less often, and busy kernel
+  loops that look idle are no longer slowed.
+- Idle parking works under jitv2, where a Tezro idled at 400% host CPU. All
+  machines.
+- `idle status` shows the multiprocessor and jitv2 counters and which CPUs are
+  seen, idle and parked.
+
+### Benchmark and test suites
+
+- `cargo test --release --test cpu_tests --test bench_accuracy -- --ignored`
+  replaces `make -C cpu-tests check-run` and `cpu-tests/run/matrix.sh`.
+- Pull requests are tested on Linux x86-64, Linux arm64 and Windows, and draft
+  pull requests on Linux x86-64 only. macOS is tested on pushes to `main`.
+- An R16000 run of the benchmark reports `cpu=R16000` instead of R14000.
+- `iris-bench run --cpu` and the GUI's benchmark take the R16000 parts, and
+  `iris-bench matrix` has `r16000-interp` and `r16000-700-interp` cells.
+- The bench rig (`[testdev]`) takes `cpu = "r14000_500"`, the Fuel's part.
+
+### Boot test
+
+- `iris-ci boot-test DISK [--machine PROFILE]` boots any IRIX disk and writes
+  `boot-test.xml` (exit 6: a check failed); replaces `scripts/ci-boot-test.sh`.
+- Nightlies and releases publish only after `build.yml` boots IRIX on an Indy
+  and an O2 on Linux, macOS and Windows and matches golden login screens.
+- `iris-ci screen-wait GOLDEN` waits for the screen to match a golden image.
+- `iris-ci boot-test` boots OpenBSD 6.9 on the O2 to its login with
+  `--steps tests/openbsd/boot-openbsd69-o2.toml` (a local disk; see TESTING.md).
+- A failed first phase keeps the PROM's output and the CPU's registers
+  (`phase-a.log`, `phase-a-cpu.log`).
+- `iris-ci rtc-save` works on an O2, writing its PROM flash.
+- `iris-ci`'s screenshot reply says `"fresh": false` when the display had not
+  drawn a new frame in time.
+
+### Builds
+
+- The `developer` profile uses thin LTO, so a rebuild after an edit takes one
+  to three minutes instead of about nine; measure performance with `--release`.
+- Distribution packagers can build iris and iris-gui without network access,
+  CHD support included: `cargo vendor`, then `LIBCHDMAN_FORCE_SOURCE=1` (issue 213).
+
+### iris-gui
+
+- iris-gui offers all twelve machine profiles with the processors, graphics,
+  memory, consoles and expansion each takes, and a validated full-config editor.
+- New settings: VNC password file, serial logs started over each run, speaker
+  count (Tezro) and WAV recording, Fuel USB input and Tezro audio card.
+- Also: a virtio-9p folder share (Indy, Indigo2, Octane, Tezro), each disk's
+  write cache, and SCSI disks on a second controller or at ids 8–15.
+- jitv2 compile threads follow the CPU count unless set; a machine saved
+  earlier keeps its `threads = 1` until **Automatic** is ticked.
+- The CI tab's **Ping** and the CI self-test reach the configured CI socket.
+- The **Use built-in PROM** button no longer leaves a `prom` iris refuses.
+- The stopped-machine summary lists NVMe and Fibre Channel disks, names SCSI
+  targets on a second bus as `controller:id` (also in the missing-disk prompt),
+  leaves out the Origin 3200's unused SCSI map and shows an unplugged or
+  stream Ethernet.
+- The New machine dialog names the machine after the chosen model (`o2`,
+  `octane`) until a name is typed, and asks for a motherboard EEPROM only on
+  the Indigo2, as the settings editor now does.
+- The summary shows the machine folder and paths relative to it, cut to the
+  panel's width; coloured buttons (Start, Stop, Create, …) have white text;
+  the status footer says "No network" instead of a network light on a machine
+  with networking off, and names a stream network.
+
+### Developer builds
+
+- The `debug_cache` feature is gone.
+- The `developer_ip7` and `developerx` features and `IRIS_BREAK_CPU` are gone.
 
 ## October 2026
 
 ### Octane snapshots
 
-- **The Octane saves and restores snapshots**: the monitor's `save` and `load`,
-  and iris-ci's `save`, `restore` and `rollback`. A snapshot holds the CPU, every
-  device, all RAM, the boot flash and each SCSI controller's copy-on-write
-  overlays, in the O2's format. Restoring also rewrites the configured flash and
-  NVRAM files, and the guest's clocks resume from the time they showed at the save.
-- A two-processor Octane, or one with an IMPACT or VPro board, refuses a save or
-  load and says why.
+- The Octane saves and restores snapshots (monitor `save` and `load`, iris-ci
+  `save`, `restore` and `rollback`). A two-processor Octane, or one with an
+  IMPACT or VPro board, refuses and says why.
 
 ### Snapshots of a disk overlay stay small without reflinks
 
-- Saving or restoring a snapshot copies each copy-on-write overlay. Where the
-  filesystem cannot reflink it (NFS, ext4, NTFS, or a copy between two
-  filesystems), the fallback used `std::fs::copy`, which writes the overlay's holes
-  out as zeros: an 8 GB overlay holding 100 MB of guest writes took 29 s to save and
-  82 s to restore, and each copy occupied 7.6 GB. The fallback now copies only the
-  sectors in the overlay's dirty record and leaves the rest sparse, on every OS, so
-  the cost follows what the guest wrote. Reflinking is unchanged. On Windows the
-  copy is marked sparse first.
+- Saving or restoring a snapshot on a filesystem that cannot reflink (NFS, ext4,
+  NTFS) no longer writes an overlay's holes as zeros: an 8 GB overlay with 100
+  MB of guest writes took 29 s to save and 82 s to restore.
+
+### SGI Tezro (IP53 board, IP35 software platform)
+
+- Added a headless Tezro profile with the 700 MHz R16000 (`r16000_700`, the
+  default), 4 GiB RAM, a PIC with PXBOW, IOC4, ISP12160 and BCM5701. The 800,
+  900 and 1000 MHz chips take four processors; see the [Tezro guide](docs/tezro-ip53.md).
+- A Tezro can fit a VPro V12 with `[graphics] board = "v12"`.
+- A Tezro fits one, two or four processors, four by default, and every fitted
+  processor runs on its own host thread.
+- `[machine] emu_id` (0 to 4095) gives a Tezro its own host id, which IRIX's
+  `sysinfo -s` and `lmhostid` print.
 
 ### `IRIS_GUI_GL` works in iris-gui
 
@@ -134,7 +1403,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 - **`[machine] cpus = 2`** runs an Octane with two R10000s on two host threads.
   The real PROM and IRIX bring the second up through HEART, which now answers per
   processor; IRIX 6.5 schedules across both. Both share one body of jitv2 compiled
-  code. See [docs/Octane/multiprocessor.md](docs/Octane/multiprocessor.md).
+  code. See [docs/octane-ip30-multiprocessor.md](docs/octane-ip30-multiprocessor.md).
 - **Monitor.** CPU commands moved out of `mips_exec.rs` behind one `CpuMonitor`.
   With one CPU nothing changes. With two there are `cpus`, `cpu <n>`,
   `cpu <n> <command>`, `r<n>` and `s<n>`, and the status bar shows MIPS and Hz per
@@ -145,32 +1414,23 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Choosing the machine on the command line
 
-- **`iris --machine NAME`** picks the machine to emulate by its `[machine] profile`
-  name and overrides the config file; `--machine help` lists the names and what
-  each is. `--ip22` is now another way to write `--machine indigo2_ip22`.
-  `--validate` judges the machine chosen.
+- `iris --machine NAME` picks the machine by its `[machine] profile` name and
+  overrides the config file; `--machine help` lists the names. `--ip22` is now
+  another way to write `--machine indigo2_ip22`.
 
 ### Checking a configuration
 
-- **`iris --validate --config FILE`** parses and validates a configuration and
-  checks that its PROM, disk and CD images, directories and serial socket and log
-  directories exist and that its TCP ports differ, then exits 0 or 1 without
-  starting the machine or opening graphics or audio. See
+- `iris --validate --config FILE` checks a configuration and the files and ports
+  it names, then exits 0 or 1 without starting the machine. See
   [HELP.md](HELP.md#checking-a-configuration).
 
 ### Serial consoles on Unix sockets
 
-- **`serial_socket_a` and `serial_socket_b`** serve a serial line on a Unix
-  socket as well as its TCP port, on the Indy, Indigo2, Octane and O2;
-  `--serial-socket-a` and `--serial-socket-b` set them. A script can connect
-  without a free TCP port. With `ci` the control socket's `serial-read` and
-  `wait-serial` keep working. `serial_log_a` and `serial_log_b`
-  (`--serial-log-a`, `--serial-log-b`) log the line that is not the console.
-  See [HELP.md](HELP.md#serial-ports).
-- The Indy and Indigo2 serial lines are installed by the machine like the
-  others'. A busy port now prints "iris: Indy serial channel B: port 8881
-  unavailable; is another iris using it? (serial_port_b)", each channel
-  prints where it listens, and an Indigo2 is named as such.
+- `serial_socket_a` and `serial_socket_b` (`--serial-socket-a`,
+  `--serial-socket-b`) serve a serial line on a Unix socket as well as its TCP
+  port, on the Indy, Indigo2, Octane and O2. See [HELP.md](HELP.md#serial-ports).
+- A busy Indy or Indigo2 serial port now prints which port is unavailable and
+  where each channel listens.
 
 ### Debugging on two CPUs is unsupported
 
@@ -244,20 +1504,17 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### SCSI
 
-- Every SCSI controller attaches its targets through one shared bus, and
-  disks report one emulated identity on every machine. The O2 and Octane now
-  say `IRIS EMUL DISK` and `IRIS EMUL CDROM` in INQUIRY; the Indy and Indigo2
+- Disks report one emulated identity on every machine: the O2 and Octane now
+  say `IRIS EMUL DISK` and `IRIS EMUL CDROM` in INQUIRY. The Indy and Indigo2
   keep their Sony CD-ROM.
-- A disc change loads a CHD CD as well as an ISO, and the O2, the Octane and
-  the Indigo2's second controller fold pending CHD diffs on a clean exit as the
-  first controller always did.
+- A disc change loads a CHD CD as well as an ISO, and the O2, the Octane and the
+  Indigo2's second controller fold pending CHD diffs on a clean exit.
 
 ### Serial ports
 
-- The O2 and Octane serial ports share one 16550A core ported from QEMU. On the
-  O2 this adds the receive FIFO with trigger levels and the character timeout;
-  O2 snapshots from before are refused (snapshot schema 5).
-- Serial host backends moved out of the Z85C30 into `src/dev/serial_host.rs`.
+- The O2 and Octane serial ports share one 16550A core. The O2 gains the receive
+  FIFO with trigger levels and the character timeout; O2 snapshots from before
+  are refused (schema 5).
 
 ### Host efficiency on small machines
 
@@ -284,16 +1541,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   the same lock the CPU thread needed to arm it. It now sleeps 100 µs between
   attempts, which is still far below the timescales a disk command runs at.
   (`src/dev/wd33c93a.rs`)
-- **Newport's REX3 thread sleeps while the screen is idle.** `REX3-Processor`
-  yield-spun at ~100 % of a host core on an idle desktop in every build but
-  `idle-pause`; it now parks when its queue is empty, and the producer wakes
-  it on the next write. (`src/dev/ng1/rex3.rs`)
-- **The timer thread sleeps between deadlines instead of spinning.** On the
-  Indigo2 the `hptimer` thread kept a host core at ~100 %: it spun for every
-  wait under 200 µs, and the machine's tick timers keep the waits that short.
-  It now sleeps to 50 µs short of a deadline and spins the rest, and an Indigo2
-  at the login screen uses a few percent of a core.
-  (`src/hptimer.rs`)
+- **An idle screen no longer pins a host core.** Newport's REX3 thread parks
+  when its queue is empty, and the Indigo2's timer thread sleeps between
+  deadlines. An Indigo2 at the login screen uses a few percent of a core.
 
 ### Idle parking
 
@@ -313,22 +1563,14 @@ hashes are given where a change is easiest to understand by reading the commit.
   counters.
 - The `ci_clock` unit tests that materialise Count now advance it by retired
   cycles, so `--features ci_clock,idle-pause` passes.
-- **A masked pending interrupt no longer freezes a guest that polls with
-  interrupts off.** With interrupts disabled and a masked line pending, the
-  CPU thread slept until a new unmasked interrupt or a monitor command, so a
-  guest polling a device (the console's transmit-ready bit, say) stopped
-  mid-line for minutes. It keeps running now.
+- **A guest that polls with interrupts off no longer freezes** while a masked
+  interrupt is pending.
 
 ### JIT v2
 
-- **Compiles skip Cranelift's IR verifier.** Cranelift runs it unless told
-  not to, and it was 38% of the compile thread's samples in a Fuel boot on an
-  M2 Max, where the guest interprets every page still waiting in the compile
-  queue. It only checks the IR, so the emitted code is unchanged. Unit tests
-  and `--features developer` builds keep it; `IRIS_JIT_VERIFY=1` turns it back
-  on in any build, including the integration tests and bins. Fuel's boot to
-  the login prompt went from 118-124 s to 103-114 s in the loop profile and
-  from 105 s to 98 s in the fast profile. (`src/cpu/jitv2/codegen.rs`)
+- **Compiles skip Cranelift's IR verifier.** Fuel's boot to the login prompt went
+  from 118-124 s to 103-114 s in the loop profile. Unit tests and `--features
+  developer` builds keep it; `IRIS_JIT_VERIFY=1` turns it back on in any build.
 - **Pages above 4 GB keep their nutlb entries.** The inline memory path's
   window test now bounds the region number itself, so translations of
   physical addresses past the 4 GB window are cached for the interpreter
@@ -372,17 +1614,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### CI and automation
 
-- **A `--ci` run's disk overlays go to the host's temporary directory**,
-  `$TMPDIR` when it is set and `/tmp` otherwise, instead of always `/tmp`. With
-  `TMPDIR` unset nothing moves; macOS always sets it, so there the overlays
-  move under `/var/folders`. Pointing `TMPDIR` at the filesystem that holds
-  `saves/` lets a snapshot reflink an overlay instead of copying it. An attach
-  that cannot create its overlay now names the file.
-- **Each `--ci` run's overlays are named for the run**, as
-  `iris-ci-<pid>-<start>-scsi<id>.overlay`, where `<start>` is when the run
-  began. A run that got an earlier run's process ID used to open that run's
-  overlay and its dirty-sector record and boot on its writes; every run in a
-  container has the same process ID.
+- **A `--ci` run's disk overlays go to `$TMPDIR`** (`/tmp` when unset) and are
+  named for the run, so a run that reuses an earlier run's process ID no longer
+  boots on its writes.
 - **`iris-ci screenshot` produces the guest screen in `--ci`.** A `--ci`
   instance installs no front-end renderer, so nothing filled the readback
   buffer and every screenshot came out black. The command now waits for the
@@ -390,28 +1624,19 @@ hashes are given where a change is easiest to understand by reading the commit.
   the guest screen from the display caches when no renderer is present. With
   a GUI renderer attached it still returns the readback that renderer
   produced. (`src/ci.rs`, `src/gfx_display.rs`)
-- **The default CI socket is `iris.sock` in the host's temporary directory**,
-  `$TMPDIR` when it is set and `/tmp` otherwise, for both `iris` and `iris-ci`.
-  With `TMPDIR` unset nothing moves. macOS sets `TMPDIR` for every login, so
-  there the default is now under `/var/folders/.../T/`. The two meet through
-  the default only when both run with the same `TMPDIR` (the old literal met
-  whatever the environment); otherwise pass the path to both, `--ci-socket`
-  and `--socket`. A failed connect to the default now says so. A script that
-  names `/tmp/iris.sock` itself should pass `--ci-socket` to iris as well.
-  `tools/iris-test` takes the same default, and puts its default screenshot in
-  the same directory. Windows keeps `127.0.0.1:19851`.
-- **The monitor's `dt file` without a path** writes `iris_trace.txt` in the
-  same temporary directory, instead of always `/tmp/iris_trace.txt`.
+- **The default CI socket is `iris.sock` in `$TMPDIR`** (`/tmp` when unset) for
+  `iris` and `iris-ci`, and `dt file` writes there too. On macOS that is now
+  under `/var/folders`; pass `--ci-socket` and `--socket` if the two run with
+  different `TMPDIR`.
+
 ### SGI Octane (IP30)
 
 - **Octane compile workers start after the memory windows are published.** A
   worker that started first could compile every load and store without the
   inline path for the whole run. Two test boots of the old order did not hit
   it.
-- **Octane audio plays at the rate the guest asks for.** RAD audio ran at
-  44.1 kHz whatever IRIX programmed, so games and other non-44.1 kHz sounds
-  played at the wrong speed. `test/audiotest` sweeps rates and formats.
-  ([#354](https://github.com/techomancer/iris/issues/354))
+- **Octane audio plays at the rate the guest asks for.** RAD audio ran at 44.1
+  kHz whatever IRIX programmed.
 - **IMPACT on the Octane passes the GL pixel and state suites.** On IRIX
   6.5.22 pixtest went from 52 to 366 passing cases (the two left fail on the
   Indigo2 too) and glstate from 393 to 394. The Octane's microcode keeps the
@@ -443,13 +1668,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   flags, window-ID modes and VC3 tables, the draw bank, the interrupt lines
   and, on the Octane, the HEART packets and acknowledgements
   (docs/perfetto.md).
-- **The Octane takes the VPro boards**: `[graphics] board = "v6"`,
-  `"v8"`, `"v10"` or `"v12"` puts a port of QEMU's VPro (Odyssey) model
-  on the graphics port; IRIX needs an install with the VPro driver, and
-  the V10 and V12 bring the Octane2's Crossbow 1.4 with them. The board's front end and raster unit each
-  run on a thread of their own and the display on a third, so long GL
-  streams no longer hold up the processor.
-  (`src/dev/odyssey`)
+- **The Octane takes the VPro boards**: `[graphics] board = "v6"`, `"v8"`,
+  `"v10"` or `"v12"`. IRIX needs an install with the VPro driver.
 - **The Octane takes the textured IMPACT boards.** `[graphics] board =
   "highimpact"` is the SI with texture option and `"maximpact"` the MXI
   (two GEs, two REs), with the board version bytes the IP30 kernel decodes;
@@ -475,41 +1695,13 @@ hashes are given where a change is easiest to understand by reading the commit.
   with the CPU model's own table. With jitv2 on a quiet guest, Dhrystone
   went from 111k to 317k per second, Whetstone from 210 to 500 MIPS, and a
   memory-bound benchmark from 12.2 s to 4.1 s.
-- **A new machine: the SGI Octane.** `[machine] profile = "octane_ip30"` with
-  an `[octane]` section ([guide](docs/octane-ip30.md)): a 195 MHz R10000 on
-  HEART, the Crossbow, the onboard Bridge with two QLogic ISP1040 SCSI
-  controllers, IOC3 (serial ports, PS/2, the DS1685 clock and NVRAM,
-  Ethernet on the NAT gateway) and RAD audio, the boot flash, and Solid
-  IMPACT graphics on widget 11. The stock IP30 PROM boots IRIX 6.5.30 to a
-  serial login or, on the graphics console, to the X login and desktop.
-  Needs the IP30 PROM image. Runs under jitv2 as well as the interpreter.
-  The devices are time-driven by `hptimer`. Serial input is polled every
-  2 ms by one receive thread per port; every thread is joined when the
-  machine stops.
-  iris-gui can run it.
-- **The Octane's memory and bus bookkeeping are cheaper.** A MEMCFG write
-  that leaves the decode as it was no longer rebuilds the table and empties
-  ppmem's window under the running CPU. The first 64 distinct misses and
-  unsupported accesses are still listed, but once a list is full it costs one
-  atomic load instead of a lock and a scan. A swapped Bridge DMA transfer
-  that is whole 4- or 8-byte units reverses the bytes in place rather than
-  through a spanning copy.
-- **One 1-wire bus for the board records.** `dev::w1` holds the bus, the
-  slot decode and the Dallas parts (DS2501/2502, DS2505); HEART, the Bridge,
-  IOC3 and the graphics board each own a wire. `dev::w1::sgi` only builds the
-  SGI record formats.
-- **CP0 Count writes can open the late-Compare window** (`count_write_samples`,
-  opt-in; the Octane sets it): IRIX on the Octane arms Compare a few
-  instructions after writing Count, and a host stall in between no longer
-  costs a full Count wrap.
-- **IMPACT gains hooks for boards outside the Indigo2**: a settable board
-  identity, pixel reads started at the DMA kick, a bound on how long STATUS
-  reads busy, and a board callback for GE state readbacks and raster
-  register decode. The Indigo2 path is unchanged.
+- **A new machine: the SGI Octane.** `[machine] profile = "octane_ip30"` with an
+  `[octane]` section ([guide](docs/octane-ip30.md)): a 195 MHz R10000, two
+  ISP1040 SCSI controllers, IOC3, RAD audio and Solid IMPACT graphics. The stock
+  IP30 PROM boots IRIX 6.5.30 to a serial login or the X desktop. Needs the IP30
+  PROM image; iris-gui can run it.
 - **A machine with no graphics board runs on its serial console** instead of
   stopping when it is not headless.
-- **A PCI function's configuration header can be reset** (`PciConfig::reset`),
-  as a bus reset drives it: the command register and BARs return to power-up.
 
 ### SGI O2 (IP32)
 
@@ -522,14 +1714,9 @@ hashes are given where a change is easiest to understand by reading the commit.
   O2 snapshots from before are refused unless `IRIS_SNAPSHOT_SKIP_CHECK=1` is
   set, which is safe for one taken while an OS ran and not for one taken
   during POST.
-- **O2 audio at 8 and 11 kHz no longer plays sharp.** A read of MACE's
-  audio registers now brings the rings up to date, so IRIX, which keeps
-  only about 2 ms of sound queued, no longer lets them run dry between
-  service passes.
-- **The O2's Ethernet-address chip is on the shared 1-wire bus** (`dev::mace_id`,
-  ported from the QEMU model); the MAC reads correctly at any emulator speed.
-- The O2's front LEDs show in the status bar.
-- The O2's SCSI and Ethernet lights show in the status bar.
+- **O2 audio at 8 and 11 kHz no longer plays sharp.**
+- **The O2's Ethernet address reads correctly at any emulator speed**, and its
+  front, SCSI and Ethernet lights show in the status bar.
 - **The O2 is on `Physical`.** Its bus is the same decode table and memory
   window as the Indy's: CRIME's banks are RAM banks a bank-control write
   remaps, CRIME, GBE, VICE, MACE and the flash are table entries, and
@@ -558,14 +1745,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   now gives a busy engine up to 100 us of host time before it answers.
   Tested to login with 32, 64, 128, 256, 224 (128+64+32), 384, 512 MB and
   1 GB, and headless.
-- **The same early panic on a loaded host.** That wait gave the kernel's
-  whole loop about 0.4 s of host time, which a busy host can keep the
-  engine's thread from getting: a 400 MHz R12000 O2 panicked in early
-  console setup in five boots of eleven, and holding the engine's thread for
-  a few seconds brought the same panic with either R12000 revision. A status read that follows
-  another busy one with no write between now waits up to 20 ms, ending as
-  soon as the engine is idle; the first read after a write still waits only
-  100 us, so drawing overlaps the engine as before.
+- **A 400 MHz R12000 O2 no longer panics in early console setup on a loaded
+  host.**
 - **O2 SCSI commands run on their own thread.** Each AIC-7880 now has a
   worker (`AIC-7880-0`, `AIC-7880-1`) that fetches the command, moves the
   data and does the disk I/O; the CPU's register write only queues the tag.
@@ -616,7 +1797,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   thread no longer holds up the CPU. Disk throughput under IRIX is bounded
   by the emulated CPU, not by SCSI or DMA (the controller's thread uses
   about 1% of a core while IRIX reads at its full rate).
-- **The AIC-7880 is specified.** [docs/o2/aic7880.md](docs/o2/aic7880.md)
+- **The AIC-7880 is specified.** [docs/dev/aic7880.md](docs/dev/aic7880.md)
   describes the O2's SCSI controller from the Adaptec data books, the
   open-source drivers, the MACE spec and what the PROM and IRIX download: principles of operation, PCI
   configuration space, every register and bit, the sequencer's instruction
@@ -774,7 +1955,8 @@ hashes are given where a change is easiest to understand by reading the commit.
   its brim. Both behaviours, and the deliberate divergences from a real REX3
   (reset values, visible `GFIFOLEVEL` only for the last 32 slots, no FIFO
   threshold interrupt), are now pinned by tests and recorded in
-  `docs/Indy/rex3.md`.
+  `docs/dev/rex3.md`.
+
 ### Monitor and CI
 
 - **The emulator's name matches the machine.** The IRIS expansion shown by
@@ -802,15 +1984,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### NAT gateway
 
-- **Gateway replies go to the guest at once.** A reply to a guest frame was
-  held for an engine pass, about 150 µs, against a suspected interrupt race in
-  the Indy's Ethernet that does not show up without it. On an Indy, 4 MB TFTP
-  gets through the built-in server took 8.6-10.2 s without the hold against
-  12.2-17.7 s with it in one pair of boots, and 9.0-14.9 s against 13.1-15.9 s
-  in another, with no retransmits either way. Bulk TCP into the Indy can lose
-  frames to a full receive ring with or without the hold (up to 186 in the
-  first transfer without it, 88 with it), and arriving sooner may make that
-  somewhat likelier; a separate change addresses the overflow.
+- **Gateway replies go to the guest at once** instead of after about 150 µs. In
+  one pair of Indy boots a 4 MB TFTP get through the built-in server took
+  8.6-10.2 s instead of 12.2-17.7 s.
 - **Gateway replies no longer wait for a poll tick.** A reply to a guest
   frame is still held for one engine pass, but the engine now comes back for
   it after 150 µs instead of a whole 1 ms `poll(2)` tick (about 15.6 ms on
@@ -830,6 +2006,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   is the protocol and the sandbox; `TcpService` gained `pull` (stream output
   instead of holding it) and `side_connect` (a service asks for a connection
   to the guest).
+
 
 ### CPU idle parking
 
@@ -874,19 +2051,9 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 ### Networking
 
-- **Bulk receive on the Indy no longer resets the interface.** The emulated
-  network can deliver frames far faster than IRIX re-arms its receive ring.
-  When the ring ran out in the middle of IRIX's interrupt handler, IRIX reset
-  the Ethernet and every frame in the ring was lost. Frames for the guest now
-  wait in iris while the next one would end a ring the driver has not finished
-  reaping, and flow as soon as it re-arms it (`[network] rx_hold`, on by
-  default). Frames that reach a receive channel that has stopped are lost, as
-  on the wire, and are not delivered after a restart.
-- **The Indy's HPC3 hands a filled Ethernet descriptor back before its channel
-  stops.** It stopped first and wrote the descriptor back a moment later, so a
-  driver that saw it stopped could restart it on the descriptor it had just
-  filled, and the next frame would overwrite that one. Transmit had the same
-  order and could send a packet twice.
+- **Bulk receive on the Indy no longer resets the interface.** Frames for the
+  guest wait in iris while the receive ring is full and flow when IRIX re-arms
+  it (`[network] rx_hold`, on by default).
 - **The NAT stack was rebuilt, and is faster and no longer stalls.** Through
   a port forward, host → guest TCP went from about 1 to 6 MB/s and guest →
   host from 2.7 to 7 MB/s; FTP to a LAN server from 1 to 7 MB/s; a large
@@ -914,13 +2081,10 @@ hashes are given where a change is easiest to understand by reading the commit.
   the root, as `tftpd -s` does, and serves netascii. `test/tftp/` has a
   portable client (`tftpget.c`) and a guest test script. The monitor's
   `ps2 esc` presses Esc, which stops the PROM's autoboot.
-- The SEEQ, DaynaPort, MEC and IOC3 now get their NAT or PCAP backend from one
-  shared link, so a new backend is one implementation. The backend threads are
-  named `seeq-net`, `daynaN-net`, `ip32-mec-net` and `ip30-eth-net`.
 - `mode = "pcap"` is allowed on the O2 and the Octane, untested on a real
   interface.
-- `[network] mode = "stream"` connects an Ethernet to a program speaking
-  QEMU's `-netdev stream` framing (not a DaynaPort).
+- `[network] mode = "stream"` connects an Ethernet to a program speaking the
+  `-netdev stream` framing (not a DaynaPort).
 
 ### UI / input
 
@@ -1092,6 +2256,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   `nvram` MAC helper (`nveeprom_has_mac`, `write_nveeprom_mac`,
   `ensure_nveeprom_exists`, `reset_nveeprom`) and call them alongside the
   `nvram` ones, so both chips get a real MAC regardless of machine profile.
+
 ### Graphics and host OpenGL
 
 - **GR2 span JIT (`gr2-jit`, part of `gpujit`).** RE3's SHADED and FLAT spans
@@ -1683,7 +2848,7 @@ hashes are given where a change is easiest to understand by reading the commit.
   retrace delivery for Indigo2 graphics.
 - **DaynaPort SCSI/Link** (`--features daynaport`, `734660b`): Ethernet over the
   SCSI bus as a per-ID target with its own NAT or PCAP backend
-  (`docs/daynaport.md`, `clanker/plans/iris-daynaport-target.md`).
+  (`docs/dev/daynaport.md`, `clanker/plans/iris-daynaport-target.md`).
 - **TFTP server** in the NAT gateway for PROM network boot (`--tftp-dir`,
   `src/net/tftp.rs`).
 - **SGI volume headers**: volume-directory support and the `mkvh` tool.

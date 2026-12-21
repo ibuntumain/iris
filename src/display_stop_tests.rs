@@ -11,8 +11,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use crate::config::{CpuModel, GraphicsBoard, MachineConfig, MachineProfile};
+use crate::config::{GraphicsBoard, MachineConfig, MachineProfile};
+use crate::devices::{BoardConfig, DeviceModel};
 use crate::dev::ng1::rex3::Renderer;
+use crate::test_temp::TempPath;
 use crate::workstation::Workstation;
 
 /// A stop that waits on the main thread never returns.
@@ -40,11 +42,7 @@ impl Probe {
 }
 
 impl Renderer for Probe {
-    fn present(
-        &mut self, _: &mut crate::disp::Rex3Screen, _: &mut crate::debug_overlay::DebugOverlay,
-        _: &mut crate::disp::StatusBar, _: &mut crate::disp::StatusBarTexture, _: &crate::disp::BarStats,
-        _: bool, _: Option<&[u32]>, _: Option<&[u32]>,
-    ) {
+    fn present(&mut self, _: &crate::disp::Screen, _: &[u32]) {
         self.presents.fetch_add(1, SeqCst);
     }
 
@@ -56,41 +54,44 @@ impl Renderer for Probe {
 
 /// A scratch directory for one test's files (the Octane and O2 read a PROM
 /// from a file; these tests run no guest code, so zeros will do). Tests run
-/// side by side in one process and each removes its own directory, so each
-/// takes a name of its own.
-pub(crate) fn scratch(test: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("iris-display-stop-{test}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+/// side by side in one process and each takes a directory of its own, removed
+/// when the value drops.
+pub(crate) fn scratch(test: &str) -> TempPath {
     // A REX3 saves the shapes it drew when it stops, to $HOME/.iris unless
     // told otherwise. The path is the same for every test, as in
-    // `exit_persistence_tests::serial`.
-    std::env::set_var("IRIS_REX_JIT_PROFILE", std::env::temp_dir().join("iris-display-stop-rex-jit-profile.bin"));
-    dir
+    // `exit_persistence_tests::serial`, so only the first call sets it.
+    let _ = iris_env::REX_JIT_PROFILE
+        .set_first(std::env::temp_dir().join("iris-display-stop-rex-jit-profile.bin").to_string_lossy().into_owned());
+    TempPath::dir(&format!("display-stop-{test}"))
 }
 
-pub(crate) fn config(dir: &Path, profile: MachineProfile, board: GraphicsBoard) -> MachineConfig {
-    let (mb, cpu) = match profile {
-        MachineProfile::OctaneIp30 => (64, CpuModel::R10000),
-        MachineProfile::O2Ip32 => (32, CpuModel::R5000),
-        _ => (16, CpuModel::default()),
+pub(crate) fn config(dir: &Path, profile: MachineProfile, board: Option<GraphicsBoard>) -> MachineConfig {
+    let mb = match profile {
+        MachineProfile::OctaneIp30 => 64,
+        MachineProfile::O2Ip32 => 32,
+        _ => 16,
     };
+    let cpu = profile.cpus()[0];
     let mut cfg = crate::bench_runner::bench_config([mb, 0, 0, 0], cpu);
-    cfg.headless = false;
     cfg.machine.profile = profile;
     cfg.monitor_port = Some(0);
     cfg.nvram = dir.join("nvram").to_string_lossy().into_owned();
     cfg.nveeprom = dir.join("nveeprom").to_string_lossy().into_owned();
     if matches!(profile, MachineProfile::OctaneIp30 | MachineProfile::O2Ip32) {
         let prom = dir.join("prom.bin");
-        std::fs::write(&prom, vec![0u8; 1 << 20]).unwrap();
+        // The O2 takes a whole flash (512 KiB); the Octane's is 1 MiB.
+        let len = if profile == MachineProfile::O2Ip32 { 1 << 19 } else { 1 << 20 };
+        std::fs::write(&prom, vec![0u8; len]).unwrap();
         cfg.prom = prom.to_string_lossy().into_owned();
     }
-    // The O2's GBE is its own display; it has no `[graphics] board`.
-    cfg.graphics.board = (profile != MachineProfile::O2Ip32).then_some(board);
-    if board == GraphicsBoard::Newport {
+    // The O2's GBE is its own display; its graphics slot takes no board, and no `none` either.
+    if profile == MachineProfile::O2Ip32 {
+        cfg.devices.retain(|d| !matches!(d.device, DeviceModel::Empty));
+    } else {
         // A Newport shows nothing until a video mode is programmed. Set it
         // here rather than wait for a guest to get that far.
-        cfg.graphics.resolution = crate::dev::ng1::vc2_timings::NewportResolution::Res1280x1024;
+        let resolution = crate::dev::ng1::vc2_timings::NewportResolution::Res1280x1024;
+        cfg.set_graphics(board.map(|b| BoardConfig { resolution: if b == GraphicsBoard::Newport { resolution } else { Default::default() }, ..BoardConfig::new(b) }));
     }
     cfg
 }
@@ -148,7 +149,7 @@ fn stopping_from_the_main_thread_never_waits_on_the_renderer() {
                     m
                 }
                 None => {
-                    let cfg = config(&dir, profile, board);
+                    let cfg = config(&dir, profile, Some(board));
                     let mut m = big_stack(move || crate::workstation::build(cfg).expect("machine"));
                     *m.get_display().expect("a display").renderer_slot().lock() = Some(Box::new(probe.clone()));
                     m.start();
@@ -177,7 +178,6 @@ fn stopping_from_the_main_thread_never_waits_on_the_renderer() {
             answered.store(true, SeqCst); // let a hung stop finish
         }
     }
-    let _ = std::fs::remove_dir_all(&dir);
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
@@ -187,16 +187,56 @@ fn stopping_from_the_main_thread_never_waits_on_the_renderer() {
 fn the_octane_stops_its_disks_before_its_graphics() {
     use crate::traits::Device;
     let dir = scratch("octane-order");
-    let cfg = config(&dir, MachineProfile::OctaneIp30, GraphicsBoard::SolidImpact);
+    let cfg = config(&dir, MachineProfile::OctaneIp30, Some(GraphicsBoard::SolidImpact));
     let mut machine = big_stack(move || crate::ip30_machine::OctaneMachine::new(&cfg).expect("Octane"));
     let (scsi, ioc3) = (machine.scsi.clone(), machine.ioc3.clone());
     let (probe, overlap) = Probe::watching(move || ioc3.is_running() || scsi.iter().any(|s| s.is_running()));
-    *machine.gfx.as_ref().expect("graphics").display().renderer_slot().lock() = Some(Box::new(probe.clone()));
+    *machine.gfx.first().expect("graphics").1.display().renderer_slot().lock() = Some(Box::new(probe.clone()));
     machine.restart_peripherals();
     assert!(!machine.scsi.is_empty() && machine.scsi.iter().all(|s| s.is_running()), "the SCSI controllers are running");
     assert!(machine.ioc3.is_running(), "IOC3 is running");
     machine.stop();
     assert!(probe.stopped.load(SeqCst), "the display thread released its renderer");
     assert!(!overlap.load(SeqCst), "a disk controller was still running when the graphics stopped");
-    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A recording opened before `start` replays: the fixed video mode is already
+/// on the board when its starting state is saved.
+#[cfg(feature = "gputrace")]
+#[test]
+fn a_recording_opened_before_start_replays_with_a_fixed_video_mode() {
+    let dir = scratch("rec-before-start");
+    let rec = dir.join("rec").to_string_lossy().into_owned();
+    let cfg = config(&dir, MachineProfile::IndyIp24, Some(GraphicsBoard::Newport));
+    let mut m = big_stack(move || crate::workstation::build(cfg).expect("machine"));
+    m.monitor().run("rex", &["rec", &rec]);
+    m.start();
+    m.monitor().run("rex", &["rec", "off"]);
+    m.stop();
+    crate::dev::ng1::rex3::rec::tests::replay(&rec, None).unwrap();
+}
+
+/// A `--startup` recording opens before the machine starts and replays.
+#[cfg(feature = "gputrace")]
+#[test]
+fn a_startup_recording_replays() {
+    let dir = scratch("startup-rec");
+    let rec = dir.join("rec").to_string_lossy().into_owned();
+    let mut cfg = config(&dir, MachineProfile::IndyIp24, Some(GraphicsBoard::Newport));
+    cfg.debug.startup = vec![format!("rex rec {rec}")];
+    let mut m = big_stack(move || crate::workstation::build(cfg).expect("machine"));
+    m.start();
+    m.monitor().run_line("rex rec off").unwrap();
+    m.stop();
+    crate::dev::ng1::rex3::rec::tests::replay(&rec, None).unwrap();
+}
+
+/// A startup command that fails fails the build, naming the command.
+#[test]
+fn a_failing_startup_command_fails_the_build() {
+    let dir = scratch("startup-fail");
+    let mut cfg = config(&dir, MachineProfile::IndyIp24, Some(GraphicsBoard::Newport));
+    cfg.debug.startup = vec!["bogus 1".into()];
+    let e = big_stack(move || crate::workstation::build(cfg).err()).expect("the build fails");
+    assert_eq!(e, "startup bogus 1: unknown command bogus");
 }

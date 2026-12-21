@@ -2,7 +2,7 @@
 
 ## New machine
 
-dialog-new-machine-title = New machine
+dialog-new-machine-title = New Machine
 dialog-new-machine-subtitle =
 dialog-new-machine-name = Name
 dialog-new-machine-model = Model
@@ -26,12 +26,12 @@ dialog-new-machine-ram-banks = Set each memory bank
 dialog-new-machine-mb = { $size } MB
 # $bank is the bank number, 0 to 3.
 dialog-new-machine-bank = Bank { $bank }
-dialog-new-machine-ip28-note = Indigo2 R10000 support is experimental. The machine gets IMPACT graphics, because the IRIX kernel for this model has no Newport driver. The built-in PROM is used unless you choose a PROM file.
 dialog-new-machine-disks = Disks
 dialog-new-machine-hdd = Hard disk (SCSI 1)
 dialog-new-machine-hdd-picker = Choose hard disk image
 dialog-new-machine-hdd-filter = Disk image
-dialog-new-machine-hdd-blank = Start with a blank disk if the file doesn't exist
+# $size is in GB.
+dialog-new-machine-hdd-help = A name in the machine's own folder, such as disks/scsi1.raw, gets a new blank { $size } GB raw disk. Anything else must be an image you already have.
 dialog-new-machine-cdrom = CD-ROM (SCSI 4)
 dialog-new-machine-cdrom-picker = Choose CD-ROM image
 dialog-new-machine-iso-filter = ISO image
@@ -53,5 +53,18 @@ dialog-create-disk-subtitle =
 dialog-create-disk-exists = ⚠ { $file } already exists ({ $size } MB). Creating the image erases it.
 dialog-create-disk-overwrite = Erase the existing image
 dialog-create-disk-create = Create
-dialog-new-machine-octane-note = The Octane needs the IP30 PROM image; choose it above. It has the R10000 at 195 MHz and Solid IMPACT graphics.
-dialog-new-machine-o2-note = The O2 needs the IP32 PROM image; choose it above. It has an R5000 or an R10000 at 180 MHz, and its memory is DIMM-pair kits of 32, 64, 128 or 256 MB.
+
+## The New Machine wizard
+
+wizard-step-type = Choose the machine
+wizard-step-hardware = Name and hardware
+wizard-step-disks = Disks
+wizard-step-summary = Ready to create
+# $n and $total count the steps.
+wizard-step-of = Step { $n } of { $total }
+wizard-back = Back
+wizard-continue = Continue
+wizard-none = None
+wizard-no-disc = Empty drive
+# The summary's hard disk line when the disk will be made. $size is in GB.
+wizard-new-blank-disk = { $path } (new blank { $size } GB disk)

@@ -26,7 +26,7 @@ impl std::ops::Deref for MacePs2 {
     }
 }
 
-/// The ports themselves, shared with [`Ps2Wake`] so the device model's
+/// The ports themselves, shared with `Ps2Wake` so the device model's
 /// "byte waiting" line can reach them.
 pub struct Ps2Ports {
     ports: [Mutex<Ps2Port>; 2],
@@ -281,7 +281,7 @@ impl Ps2Ports {
     /// Drive the ports' status bits. A level left high after the handler
     /// drained the port reads as a spurious interrupt to OpenBSD, so this
     /// follows every register access, and every byte the host sends
-    /// ([`Ps2Wake`]).
+    /// (`Ps2Wake`).
     pub fn update_irq(&self) {
         let (Some(lines), Some(_)) = (self.irq.get(), self.dev.as_ref()) else { return };
         let bits = self.isa_bits();
@@ -337,7 +337,6 @@ impl Device for MacePs2 {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         let mut c = vec![("maceps2".to_string(), "MACE PS/2 ports: maceps2 status | maceps2 traffic".to_string())];

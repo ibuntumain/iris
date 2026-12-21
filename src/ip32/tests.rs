@@ -1,4 +1,5 @@
 use super::*;
+use crate::hptimer::TimerManager;
 
 /// Send `b` the PROM's way: clock off, TX, then TxEN|CLKEN.
 fn ps2_send(k: &MacePs2, port: u32, b: u8) {
@@ -101,7 +102,7 @@ fn a_key_from_the_host_interrupts_without_a_poll() {
 
 #[test]
 fn crime_is_a_64_bit_register_file() {
-    let c = Crime::new(std::sync::Arc::new(MaceUst::new()));
+    let c = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
     c.write64((CRIME_BASE + crime_reg::MEM_BANK_CTRL0) as u64, 0x0123_4567_89ab_cdef);
     assert_eq!(
         c.read64((CRIME_BASE + crime_reg::MEM_BANK_CTRL0) as u64).data,
@@ -113,7 +114,7 @@ fn crime_is_a_64_bit_register_file() {
 #[test]
 fn crime_save_load_round_trip() {
     use crate::traits::Saveable;
-    let src = Crime::new(std::sync::Arc::new(MaceUst::new()));
+    let src = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
     src.write64((CRIME_BASE + crime_reg::INTMASK) as u64, 0x0000_ff00);
     src.write64((CRIME_BASE + crime_reg::SOFTINT) as u64, 0x0000_0100);
     crate::irq::InterruptController::set_line(&src, 9, true);
@@ -122,7 +123,7 @@ fn crime_save_load_round_trip() {
     src.set_revision(0xa1);
     let v1 = src.save_state();
 
-    let dst = Crime::new(std::sync::Arc::new(MaceUst::new()));
+    let dst = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
     dst.load_state(&v1).expect("load_state");
     assert_eq!(v1, dst.save_state(), "Crime save_state mismatch after load_state round-trip");
     assert!(dst.interrupting(), "a pending, unmasked interrupt is still pending");
@@ -134,7 +135,7 @@ fn crime_space_load_restores_the_memory_banks() {
     use crate::traits::Saveable;
     let make = || {
         let ram = std::sync::Arc::new(crate::dev::crime_mem::O2Memory::with_total(256).unwrap());
-        let crime = std::sync::Arc::new(Crime::new(std::sync::Arc::new(MaceUst::new())));
+        let crime = std::sync::Arc::new(Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped()))));
         (crate::dev::crime::CrimeSpace::new(crime, ram.clone()), ram)
     };
     let (src, src_ram) = make();
@@ -195,7 +196,10 @@ fn a_bus_saves_and_loads_whole() {
     std::fs::create_dir_all(&dir).unwrap();
     let mut flash = vec![0u8; PROM_SIZE as usize];
     flash[0x100] = 0x42;
-    let src = Ip32Bus::new(16 << 20, flash);
+    // A clock that stands still, or the UST moves between the two saves.
+    let board = crate::test_board::Stepped::new();
+    let bus = |prom| Ip32Bus::with_options(O2Memory::single(16 << 20), prom, Ip32Options::default(), &board.tm);
+    let src = bus(flash);
     src.write64((CRIME_BASE + crime_reg::INTMASK) as u64, 0x00ff);
     src.write32((GBE_BASE + 0x50000 + 4 * 3) as u64, 0x0011_2233);
     src.mace.com0.feed(b"x");
@@ -204,7 +208,7 @@ fn a_bus_saves_and_loads_whole() {
     let v1 = src.save_state();
     src.save_raw(&dir).unwrap();
 
-    let dst = Ip32Bus::new(16 << 20, vec![0u8; PROM_SIZE as usize]);
+    let dst = bus(vec![0u8; PROM_SIZE as usize]);
     dst.load_raw(&dir).unwrap();
     dst.load_state(&v1).expect("load_state");
     let v2 = dst.save_state();
@@ -214,15 +218,33 @@ fn a_bus_saves_and_loads_whole() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Setting CONTROL's cold-reset bit asks the machine for a reset once, and
-/// the bit reads back clear, as the hardware clears it.
+/// A snapshot an older iris took during POST kept the stack page outside
+/// the cache, which nothing can put back now: it is refused.
+#[test]
+fn a_snapshot_with_the_old_stack_page_is_refused() {
+    use crate::traits::Saveable;
+    let bus = Ip32Bus::new(16 << 20, vec![0u8; PROM_SIZE as usize]);
+    let mut v = bus.save_state();
+    v.as_table_mut().unwrap().insert("stack_page".into(), toml::Value::Array(vec![]));
+    let e = bus.load_state(&v).unwrap_err();
+    assert!(e.contains("take it again"), "{e}");
+}
+
+/// Setting CONTROL's cold-reset bit asks the machine for a reset, once per
+/// write, and the bit reads back clear, as the hardware clears it.
 #[test]
 fn crime_cold_reset_is_requested_once() {
-    let c = Crime::new(std::sync::Arc::new(MaceUst::new()));
-    assert!(!c.take_reset_request());
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let c = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let a = asked.clone();
+    c.on_cold_reset(Box::new(move || {
+        a.fetch_add(1, Ordering::SeqCst);
+    }));
+    c.write64((CRIME_BASE + crime_reg::CONTROL) as u64, 0x0200);
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
     c.write64((CRIME_BASE + crime_reg::CONTROL) as u64, 0x0200 | crime_reg::CONTROL_COLD_RESET);
-    assert!(c.take_reset_request(), "the write asks for a reset");
-    assert!(!c.take_reset_request(), "once");
+    assert_eq!(asked.load(Ordering::SeqCst), 1, "the write asks for a reset, once");
     assert_eq!(c.read64((CRIME_BASE + crime_reg::CONTROL) as u64).data, 0x0200, "the bit clears; the rest stays");
 }
 
@@ -230,7 +252,7 @@ fn crime_cold_reset_is_requested_once() {
 /// anything else, so zero is the one answer guaranteed to be wrong.
 #[test]
 fn revision_does_not_read_as_zero() {
-    let c = Crime::new(std::sync::Arc::new(MaceUst::new()));
+    let c = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
     assert_ne!(c.read64((CRIME_BASE + crime_reg::REVISION) as u64).data, 0);
 }
 
@@ -241,45 +263,42 @@ fn revision_does_not_read_as_zero() {
 /// was supposed to be, and makes the two clocks disagree.
 #[test]
 fn the_time_counter_tracks_the_clock_and_can_be_reset() {
-    let ust = std::sync::Arc::new(MaceUst::new());
+    let clock = crate::clock::Clock::stepped();
+    let ust = std::sync::Arc::new(MaceUst::new(clock.clone()));
     let c = Crime::new(ust.clone());
 
-    ust.advance_to(1_000 * UST_TICKS_DEN as u64);
+    clock.step(1_000_000);
     let a = c.read64((CRIME_BASE + crime_reg::TIME) as u64).data;
-    assert!(a >= 1_000 * CRIME_TICKS_PER_US, "counter must follow the clock, got {a}");
+    assert!(a >= 1_000 * CRIME_TICKS_PER_3_US / 3, "counter must follow the clock, got {a}");
     assert_eq!(c.read64((CRIME_BASE + crime_reg::TIME) as u64).data, a,
                "and must not advance merely because it was read");
 
-    // Zero it, wait 100us, and it must read about 100us worth of ticks.
+    // Zero it, wait 300us, and it must read 300us worth of ticks.
     c.write64((CRIME_BASE + crime_reg::TIME) as u64, 0);
     assert_eq!(c.read64((CRIME_BASE + crime_reg::TIME) as u64).data, 0, "a write sets the counter");
-    ust.advance_to(1_100 * UST_TICKS_DEN as u64);
+    clock.step(300_000);
     let d = c.read64((CRIME_BASE + crime_reg::TIME) as u64).data;
-    assert_eq!(d, 100 * CRIME_TICKS_PER_US,
-               "100us must be 100 * {CRIME_TICKS_PER_US} ticks, got {d}");
+    assert_eq!(d, 100 * CRIME_TICKS_PER_3_US,
+               "300us must be 100 * {CRIME_TICKS_PER_3_US} ticks, got {d}");
 }
 
+/// The CPU clock `hinv` prints is measured by counting CP0 Count against this
+/// timer, so the timer's rate sets it. CRIME counts its 66.67 MHz system
+/// clock: 200 ticks every 3 us. At 66 a microsecond a 250 MHz R10000 measured
+/// 252.5 MHz and printed as 255.
 #[test]
-#[cfg(not(feature = "lightning"))]
-fn the_interrupt_log_records_only_while_on() {
-    let c = Crime::new(std::sync::Arc::new(MaceUst::new()));
-    let mask = (CRIME_BASE + crime_reg::INTMASK) as u64;
-    c.write64(mask, 1);
-    assert_eq!(c.irqlog_text(), "", "off until asked for");
-    c.set_irqlog(true).unwrap();
-    // A 32-bit store merges into the register without reading it as the
-    // guest: one write, no read.
-    c.write32(mask + 4, 2);
-    assert_eq!(c.irqlog_text(), format!("W {:#04x} 0x0000000000000002\n", crime_reg::INTMASK));
-    c.set_irqlog(false).unwrap();
-    let _ = c.read64(mask);
-    assert_eq!(c.irqlog_text().lines().count(), 1, "stopped");
+fn the_time_counter_runs_at_66_67_mhz() {
+    let clock = crate::clock::Clock::stepped();
+    let c = Crime::new(std::sync::Arc::new(MaceUst::new(clock.clone())));
+    c.write64((CRIME_BASE + crime_reg::TIME) as u64, 0);
+    clock.step(3_000_000);
+    assert_eq!(c.read64((CRIME_BASE + crime_reg::TIME) as u64).data, 200_000, "3 ms of a 66.67 MHz clock");
 }
 
 #[test]
 #[cfg(not(feature = "lightning"))]
 fn every_touched_register_is_recorded_once_per_direction() {
-    let c = Crime::new(std::sync::Arc::new(MaceUst::new()));
+    let c = Crime::new(std::sync::Arc::new(MaceUst::new(crate::clock::Clock::stepped())));
     c.write64((CRIME_BASE + crime_reg::MEM_CONTROL) as u64, 1);
     c.write64((CRIME_BASE + crime_reg::MEM_CONTROL) as u64, 2);
     let _ = c.read64((CRIME_BASE + crime_reg::MEM_CONTROL) as u64);
@@ -323,7 +342,7 @@ fn the_flash_is_readable_and_writable() {
 /// silently inert — every register reads zero and nothing is ever sent.
 #[test]
 fn the_uart_decodes_maces_register_spacing() {
-    let c = MaceUart::new();
+    let c = MaceUart::new(&Arc::new(TimerManager::new()));
     // Transmit register is offset 0, so byte lane +7 of the first slot.
     c.write8((MACE_COM0 + 7) as u64, b'A');
     assert_eq!(c.output(), "A");
@@ -340,7 +359,7 @@ fn the_uart_decodes_maces_register_spacing() {
 /// With DLAB set, writes to register 0 are the baud divisor, not characters.
 #[test]
 fn the_baud_divisor_is_not_mistaken_for_output() {
-    let c = MaceUart::new();
+    let c = MaceUart::new(&Arc::new(TimerManager::new()));
     c.write8((MACE_COM0 + 0x307) as u64, com_reg::LCR_DLAB);
     c.write8((MACE_COM0 + 7) as u64, 0x0c);
     assert_eq!(c.output(), "", "divisor writes are not characters");
@@ -354,7 +373,7 @@ fn the_baud_divisor_is_not_mistaken_for_output() {
 /// prompt — which looks exactly like a hang.
 #[test]
 fn a_typed_character_becomes_readable() {
-    let c = MaceUart::new();
+    let c = MaceUart::new(&Arc::new(TimerManager::new()));
     let lsr = (MACE_COM0 + 0x507) as u64;
     assert_eq!(c.read8(lsr).data & com_reg::LSR_DR, 0, "nothing typed yet");
 
@@ -385,11 +404,10 @@ fn sdma_bus() -> std::sync::Arc<Ip32Bus> {
 }
 
 /// IRIX paces its audio by MACE's read pointer: it reads it about once a
-/// millisecond and writes about 2 ms of sound past it. The pointer it reads
-/// is where the engine is, not where the last service pass (up to 2 ms ago
-/// on a quiet machine) left it; otherwise the next pass ran the ring dry.
+/// millisecond and writes about 2 ms of sound past it. While a channel plays the
+/// pump passes again after 100 us, not after its 2 ms idle interval.
 #[test]
-fn an_audio_register_read_sees_the_ring_as_it_stands() {
+fn audio_keeps_the_pump_tight_and_a_pass_moves_the_ring() {
     use crate::dev::mace_audio::MACE_AUDIO;
     let bus = sdma_bus();
     let a = MACE_AUDIO as u64;
@@ -401,10 +419,10 @@ fn an_audio_register_read_sees_the_ring_as_it_stands() {
     codec(27, 1 << 8); // DAC1 on
     bus.write64(a + 0x40, 0x200); // output 1 running
     bus.write64(a + 0x50, 0xfe0); // a full ring
-    bus.service();
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    let rptr = bus.read64(a + 0x48).data;
-    assert!(rptr >= 0x280, "10 ms at 8 kHz is 20 blocks with no service pass between, read {rptr:#x}");
+    assert!(bus.service(), "a channel playing from a ring asks for the tight poll");
+    // 10 ms at 8 kHz is 20 blocks.
+    let passes = |bus: &Ip32Bus| { bus.service(); bus.read64(a + 0x48).data >= 0x280 };
+    assert!(crate::test_board::until(|| passes(&bus)), "the ring did not move");
 }
 
 fn sdma_reg(p: u32, reg: u32) -> u64 {
@@ -888,9 +906,9 @@ fn the_front_leds_follow_the_register() {
     use std::sync::atomic::Ordering::Relaxed;
     let id = MaceId::new(TEST_MAC);
     let hb = || id.heartbeat.load(Relaxed);
-    assert_eq!(hb(), Rex3::HB_LED_RED);
+    assert_eq!(hb(), crate::status::hb::LED_RED);
     id.write(0, 0);
-    assert_eq!(hb(), Rex3::HB_LED_RED | Rex3::HB_LED_GREEN);
+    assert_eq!(hb(), crate::status::hb::LED_RED | crate::status::hb::LED_GREEN);
     id.write(1, 0x30);
     assert_eq!(hb(), 0);
     assert_eq!(id.read(2) & 0x30, 0x30);
@@ -912,7 +930,7 @@ fn the_register_survives_save_and_load_and_resets() {
 
 #[test]
 fn nvram_survives_and_decodes_maces_spacing() {
-    let r = MaceRtc::new();
+    let r = MaceRtc::new(crate::clock::Clock::stepped());
     // Register 0x3f, byte lane +7.
     r.write8((MACE_RTC + (0x3f << 8) + 7) as u64, 0xa5);
     assert_eq!(r.read8((MACE_RTC + (0x3f << 8) + 7) as u64).data, 0xa5);
@@ -927,12 +945,19 @@ fn nvram_survives_and_decodes_maces_spacing() {
 /// CLRINT, SCBPTR and the SCB array, which is exactly right.
 #[test]
 fn the_bridge_swaps_byte_lanes_for_a_little_endian_device() {
-    assert_eq!(MacePci::lane_swizzle(0x84, 1), 0x87, "HCNTRL");
-    assert_eq!(MacePci::lane_swizzle(0x91, 1), 0x92, "CLRINT");
-    assert_eq!(MacePci::lane_swizzle(0x93, 1), 0x90, "SCBPTR");
-    assert_eq!(MacePci::lane_swizzle(0xbc, 1), 0xbf, "last byte of the SCB");
-    assert_eq!(MacePci::lane_swizzle(0x84, 2), 0x86, "16-bit lanes swap in pairs");
-    assert_eq!(MacePci::lane_swizzle(0x84, 4), 0x84, "a whole word needs no swap");
+    use crate::pci::testing::TestCard;
+    use crate::pci::Bar;
+    let reached = |off: u32, size: usize| {
+        let card = TestCard::new([Bar::Mem(0x1000), Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused], 0);
+        crate::pci::ByteOrder::values(4).read(&*card, 0, off, size);
+        card.calls()[0].0
+    };
+    assert_eq!(reached(0x84, 1), 0x87, "HCNTRL");
+    assert_eq!(reached(0x91, 1), 0x92, "CLRINT");
+    assert_eq!(reached(0x93, 1), 0x90, "SCBPTR");
+    assert_eq!(reached(0xbc, 1), 0xbf, "last byte of the SCB");
+    assert_eq!(reached(0x84, 2), 0x86, "16-bit order swap in pairs");
+    assert_eq!(reached(0x84, 4), 0x84, "a whole word needs no swap");
 }
 
 /// Every O2 device answers the monitor through the bus: its command is
@@ -950,11 +975,106 @@ fn every_device_answers_the_monitor_through_the_bus() {
     }
     let bus = Ip32Bus::new(16 << 20, vec![0u8; PROM_SIZE as usize]);
     let names: Vec<String> = bus.register_commands().into_iter().map(|(c, _)| c).collect();
-    for cmd in ["crime", "re", "gbe", "pci", "ust", "rtc", "maceps2", "onewire", "com0", "com1", "sdma", "audio", "mec"] {
+    for cmd in ["crime", "re", "gbe", "ust", "rtc", "maceps2", "onewire", "com0", "com1", "sdma", "mec"] {
         assert!(names.iter().any(|n| n == cmd), "{cmd} is listed: {names:?}");
         let out = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         bus.execute_command(cmd, &["status"], Box::new(Sink(out.clone()))).unwrap_or_else(|e| panic!("{cmd}: {e}"));
         assert!(!out.lock().unwrap().is_empty(), "{cmd} status printed nothing");
     }
     assert!(bus.execute_command("nonesuch", &[], Box::new(std::io::sink())).is_err());
+    // The audio chip answers the monitor's `audio status` through the bus.
+    assert!(bus.audio_report().is_some_and(|r| r.starts_with("audio: MACE audio\n")));
+}
+
+// ---- the physical bus keeps what it maps ----
+
+/// The physical bus keeps every device mapped on it for as long as it lives,
+/// and every configuration write updates the BAR mappings, so a run must map
+/// the same device each time or the list grows with every write.
+#[test]
+fn configuration_writes_do_not_make_the_physical_bus_keep_more_devices() {
+    use crate::pci::testing::TestCard;
+    use crate::pci::Bar;
+    let bus = Ip32Bus::new(1 << 20, vec![0u8; PROM_SIZE as usize]);
+    let pci = bus.mace.pci.bus();
+    // A card in the specification's spare slot, with one memory BAR.
+    let at = DevFn { device: 4, function: 0 };
+    let bars = [Bar::Mem(0x1000), Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused];
+    pci.attach(at, TestCard::new(bars, 0));
+    pci.config_write(at, 0x10, 4, 0x8000_2000);
+    pci.config_write(at, 0x04, 2, crate::pci::PCI_COMMAND_MEMORY);
+    let kept = bus.phys.kept_len();
+    for i in 0..1000u32 {
+        pci.config_write(at, 0x3c, 1, i & 0xff); // interrupt line
+    }
+    assert_eq!(bus.phys.kept_len(), kept, "1000 interrupt-line writes");
+    // A BAR that moves and comes back maps what it mapped before.
+    let place = |base: u32| {
+        pci.config_write(at, 0x10, 4, base);
+    };
+    place(0x8000_4000);
+    let moved = bus.phys.kept_len();
+    assert!(moved > kept, "a new placement maps new devices (one per window it appears in)");
+    for _ in 0..50 {
+        place(0x8000_2000);
+        place(0x8000_4000);
+    }
+    assert_eq!(bus.phys.kept_len(), moved, "both placements are already mapped");
+    // The BAR's device holds the card, which holds memory for its DMA, which
+    // owns the bus: let go, or none of it is freed, nor the decode table.
+    bus.phys.release_devices();
+}
+
+
+/// The DS1687's RAM survives a relaunch in the 512-byte image beside the
+/// flash, and a clock the guest set in the reference beside that; a clock
+/// it never set starts where `[rtc_offset]` puts it, with no reference.
+#[test]
+fn the_rtc_survives_a_relaunch_in_its_file() {
+    let path = std::env::temp_dir().join(format!("iris-o2-rtc-{}", std::process::id()));
+    let clock = crate::dev::battery_clock::companion(&path);
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&clock);
+    let bus = |years: i64| Ip32Bus::with_options(
+        O2Memory::single(1 << 20),
+        vec![0u8; PROM_SIZE as usize],
+        Ip32Options {
+            rtc_file: Some(path.clone()),
+            rtc_offset: crate::config::RtcOffset { years, ..Default::default() },
+            ..Default::default()
+        },
+        &Arc::new(TimerManager::new()),
+    );
+    let reg = |n: u64| MACE_RTC as u64 + (n << 8) + 7;
+    let year = |b: &Ip32Bus| { let y = b.mace.rtc.read8(reg(9)).data; i32::from((y >> 4) * 10 + (y & 0x0f)) };
+    let host = year(&bus(0));
+    let first = bus(-10);
+    assert_eq!((host - year(&first)).rem_euclid(100), 10, "no file: the seed, ten years back");
+    first.save_rtc();
+    assert!(!clock.exists(), "no reference until the guest sets the clock");
+    // IRIX's order: SET, the seconds through the year, the century, the
+    // weekday, SET clear. 2004-06-01 19:00:30, binary, 24-hour.
+    let rtc = &first.mace.rtc;
+    rtc.write8(reg(0x0a), 0x30);
+    rtc.write8(reg(0x0b), 0x86);
+    for (n, v) in [(0, 30), (2, 0), (4, 19), (7, 1), (8, 6), (9, 4), (0x48, 20), (6, 3)] {
+        rtc.write8(reg(n), v);
+    }
+    rtc.write8(reg(0x0b), 0x06);
+    rtc.write8(reg(0x0a), 0x20);
+    rtc.write8(reg(0x40), 0x99);
+    first.save_rtc();
+    drop(first);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 512);
+    let second = bus(0);
+    let rtc = &second.mace.rtc;
+    assert_eq!(rtc.read8(reg(0x40)).data, 0x99, "the RAM");
+    // A new run: register B is the part's power-up BCD, 24-hour.
+    assert_eq!(
+        [9, 8, 7, 4, 2].map(|n| rtc.read8(reg(n)).data),
+        [0x04, 0x06, 0x01, 0x19, 0x00],
+        "2004-06-01 19:00, not host time"
+    );
+    std::fs::remove_file(&path).ok();
+    std::fs::remove_file(&clock).ok();
 }

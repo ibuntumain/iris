@@ -227,19 +227,43 @@ impl State {
     }
 }
 
+impl Drop for Mec {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 pub struct Mec {
     ram: Arc<crate::dev::crime_mem::O2Memory>,
     st: Mutex<State>,
     link: Mutex<Option<crate::net::Rings>>,
+    /// The backend behind `link`, stopped and waited for when the chip is
+    /// dropped, so the next machine can bind its host sockets.
+    backend: std::sync::OnceLock<crate::net::Running>,
     /// CRIME's Ethernet input.
     irq: std::sync::OnceLock<crate::irq::IrqLine>,
     /// The status bar's activity bits, shared with the display thread.
     heartbeat: std::sync::OnceLock<Arc<AtomicU64>>,
+    /// Told by the backend when a frame arrives, and by a register write
+    /// that can let a waiting frame in (a buffer handed over, receive DMA
+    /// on); the receive thread waits on it.
+    rx_wake: std::sync::OnceLock<Arc<crate::net::Wake>>,
+    /// The receive thread, between `start` and `stop`, and its run flag.
+    rx: Mutex<Option<(Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>)>>,
 }
 
 impl Mec {
     pub fn new(ram: Arc<crate::dev::crime_mem::O2Memory>) -> Self {
-        Self { ram, st: Mutex::new(State::new()), link: Mutex::new(None), irq: std::sync::OnceLock::new(), heartbeat: std::sync::OnceLock::new() }
+        Self {
+            ram,
+            st: Mutex::new(State::new()),
+            link: Mutex::new(None),
+            backend: std::sync::OnceLock::new(),
+            irq: std::sync::OnceLock::new(),
+            heartbeat: std::sync::OnceLock::new(),
+            rx_wake: std::sync::OnceLock::new(),
+            rx: Mutex::new(None),
+        }
     }
 
     /// Light the status bar's Ethernet activity bits in `heartbeat`.
@@ -269,10 +293,64 @@ impl Mec {
 
     /// Connect to the backend `[network]` selected, and run it on a thread of
     /// its own: frames sent go on `link.to_net`, frames on `link.from_net` are
-    /// received.
+    /// received by the receive thread (`start`).
     pub fn attach(&self, mut link: crate::net::Link) {
-        link.spawn("ip32-mec-net");
-        *self.link.lock().unwrap() = Some(link.into_rings());
+        if let Some(b) = link.spawn("ip32-mec-net") {
+            let _ = self.backend.set(b);
+        }
+        let rings = link.into_rings();
+        let _ = self.rx_wake.set(rings.rx_wake.clone());
+        *self.link.lock().unwrap() = Some(rings);
+    }
+
+    /// Start the receive thread, which takes frames into guest memory as
+    /// they arrive and as the guest makes room for them. Nothing to do with
+    /// no network attached.
+    pub fn start(self: &Arc<Self>) {
+        let Some(wake) = self.rx_wake.get().cloned() else { return };
+        let mut rx = self.rx.lock().unwrap();
+        if rx.is_some() {
+            return;
+        }
+        let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (me, run) = (Arc::downgrade(self), running.clone());
+        let thread = std::thread::Builder::new()
+            .name("ip32-mec-rx".into())
+            .spawn(move || {
+                while run.load(Ordering::SeqCst) {
+                    // A notify is never lost; the timeout only bounds how
+                    // long a missed one could hold a frame.
+                    wake.wait(std::time::Duration::from_millis(100));
+                    if !run.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    let Some(this) = me.upgrade() else { return };
+                    this.poll();
+                }
+            })
+            .expect("ip32-mec-rx thread");
+        *rx = Some((running, thread));
+        drop(rx);
+        // Frames queued while stopped.
+        self.wake_rx();
+    }
+
+    /// Stop the receive thread and wait for it: no frame reaches guest
+    /// memory and the line does not move afterwards.
+    pub fn stop(&self) {
+        let Some((running, thread)) = self.rx.lock().unwrap().take() else { return };
+        running.store(false, Ordering::SeqCst);
+        self.wake_rx();
+        // The thread may hold the last reference and run this drop itself.
+        if thread.thread().id() != std::thread::current().id() {
+            let _ = thread.join();
+        }
+    }
+
+    fn wake_rx(&self) {
+        if let Some(w) = self.rx_wake.get() {
+            w.notify();
+        }
     }
 
     /// Frames sent and received so far, and received ones dropped for want of
@@ -386,6 +464,9 @@ impl Mec {
 
     pub fn write64(&self, off: u32, val: u64) {
         let mut send = false;
+        // A buffer handed over or receive DMA switched on can let a waiting
+        // frame in.
+        let room = matches!(off & !7, reg::MCL_RX_FIFO | reg::DMA_CONTROL | reg::MAC_CONTROL);
         {
             let mut s = self.st.lock().unwrap();
             match off & !7 {
@@ -461,6 +542,9 @@ impl Mec {
             self.transmit();
         }
         self.update_irq();
+        if room {
+            self.wake_rx();
+        }
     }
 
     /// Send everything from the read pointer up to the write pointer.
@@ -515,7 +599,7 @@ impl Mec {
         if frames.is_empty() {
             return;
         }
-        self.blink(crate::dev::ng1::rex3::Rex3::HB_ENET_TX);
+        self.blink(crate::status::hb::ENET_TX);
         if let Some(link) = self.link.lock().unwrap().as_mut() {
             for f in frames {
                 Self::trace("tx", &f);
@@ -525,22 +609,16 @@ impl Mec {
         }
     }
 
-    /// `IRIS_IP32_MEC_TRACE`: report frames sent and received, and why a
-    /// received one was dropped, the first 40 of each.
+    /// Frames sent and received, and why a received one was dropped, under
+    /// `log net`.
     fn trace(what: &str, frame: &[u8]) {
-        use std::sync::atomic::{AtomicU32, Ordering};
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        static N: AtomicU32 = AtomicU32::new(0);
-        if !*ON.get_or_init(|| std::env::var_os("IRIS_IP32_MEC_TRACE").is_some()) {
-            return;
-        }
-        if N.fetch_add(1, Ordering::Relaxed) >= 120 {
+        if !crate::devlog::devlog_is_active(crate::devlog::LogModule::Net) {
             return;
         }
         let hx = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join(":");
         let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
-        eprintln!("mec: {what} len {} dst {} src {} type {et:#06x}", frame.len(),
-                  hx(&frame[..6.min(frame.len())]), hx(&frame[6.min(frame.len())..12.min(frame.len())]));
+        crate::dlog!(crate::devlog::LogModule::Net, "mec: {what} len {} dst {} src {} type {et:#06x}", frame.len(),
+                     hx(&frame[..6.min(frame.len())]), hx(&frame[6.min(frame.len())..12.min(frame.len())]));
     }
 
     /// Whether the receive filter takes a frame to `dst`.
@@ -624,7 +702,7 @@ impl Mec {
             self.ram_write(u64::from(buf), &stat.to_be_bytes());
             s.int_status |= bits::INT_RX_THRESHOLD;
             s.rx_frames += 1;
-            self.blink(crate::dev::ng1::rex3::Rex3::HB_ENET_RX);
+            self.blink(crate::status::hb::ENET_RX);
         }
     }
 }
@@ -753,7 +831,6 @@ impl crate::traits::Device for Mec {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![("mec".to_string(), "MACE Ethernet: mec status".to_string())]
@@ -802,6 +879,22 @@ mod tests {
         m.write64(reg::PHY_ADDRESS, u64::from((phy << 5) | r));
         m.write64(reg::PHY_READ_INITIATE, 1);
         m.read64(reg::PHY_DATA)
+    }
+
+    /// A dropped MEC lets go of its backend's host sockets at once, so the
+    /// machine built next can bind the same port forwards.
+    #[test]
+    fn a_dropped_mec_frees_its_port_forwards() {
+        let (_hold, port, config) = crate::net::Link::forward_on_a_held_port();
+        let (m, _) = mec();
+        m.attach(crate::net::Link::with_gateway(config).unwrap().unwrap());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(std::time::Instant::now() < deadline, "the forward never listened");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(m);
+        assert!(std::net::TcpListener::bind(("127.0.0.1", port)).is_ok(), "the old backend still holds the forward");
     }
 
     #[test]

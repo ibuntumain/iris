@@ -37,9 +37,12 @@ with the corrections and shortcuts we found running it through iris.
     As with 6.5.22, an uncompressed CHD is written in place (no
     `.diff.chd` sidecar), which is what you want for a fresh install.
 
-- `prom.bin` is **not** required — iris falls back to an embedded PROM
-  image when the file is missing. You'll see one line at startup:
-  `Warning: Could not read PROM file 'prom.bin': ... — using embedded PROM`.
+- No PROM file is required: every machine has a built-in PROM, used when
+  `prom` is left at its default and neither `prom.bin` nor the machine's
+  release file name (such as the Indigo2's `070-1367-012.bin`) is in the
+  working directory.
+  iris prints `Using the built-in Ip24 PROM` (or the machine's board) at
+  start-up. A `prom` you name must load, or iris refuses to start.
 - Install ISOs:
   - **6.5.22:** six (seven with Dev Foundation) ISOs. The names below
     are the SGI 6.5.22 release-kit labels, typically on disk under
@@ -68,7 +71,7 @@ with the corrections and shortcuts we found running it through iris.
     (`sgilabel` header, not ISO9660) installed from the booted system
     via `inst`, *after* the base 5.3 install reboots. List all four
     discs in the `[scsi.4]` changer so they can be cycled in with
-    `iris-ci cdrom-eject 4` — see the config and section 11 below.
+    `iris-ci cdrom-eject scsi0/t4` — see the config and section 11 below.
 
 ## Install config
 
@@ -79,8 +82,8 @@ into normal operation. Two ready-to-edit templates live at the repo
 root: `iris-irix53.toml` for 5.3, `iris-irix65.toml` for 6.5.22.
 Launch with `--config <file> --ci --ci-display`.
 
-> ⚠️ **`headless = false` is mandatory for the install — both
-> versions.** With `headless = true`, iris doesn't map REX3 and
+> ⚠️ **The install needs a Newport — both versions.** With
+> a `none` entry at `graphics` (once, `headless = true`), iris doesn't map REX3 and
 > miniroot's hinv records `GFXBOARD=SERVER`. Inst then applies its
 > `RGFXBOARD!=SERVER` tag filters and strips every Newport-specific
 > file — `Xsgi`, `gfxinit`, `/hw/gfx` autoconfig, board-specific
@@ -94,8 +97,7 @@ Launch with `--config <file> --ci --ci-display`.
 > iris-ci stays reachable while iris draws the Newport window
 > miniroot needs to see.
 
-The disk goes at SCSI 1, CD (or CD changer) at SCSI 4. `[vino]
-source = "camera"` is fine for the install.
+The disk goes at SCSI 1, CD (or CD changer) at SCSI 4. A `camera` device is fine for the install.
 
 **6.5.22:** CD changer on SCSI 4 with Overlay 1 active and the rest
 in cycle order:
@@ -125,8 +127,10 @@ discs = [
   "irix/IRIX 6.5 Foundation 2.iso",
 ]
 
-[vino]
-source = "camera"
+[[devices]]
+type    = "camera"
+at      = "video"
+backend = "webcam:0"
 
 [[port_forward]]
 proto = "tcp"; host_port = 2323; guest_port = 23; bind = "localhost"
@@ -134,7 +138,7 @@ proto = "tcp"; host_port = 2323; guest_port = 23; bind = "localhost"
 
 **5.3:** the base install only needs the single 5.3 CD, but list the
 three Developer's Toolbox 6.0 discs in the `[scsi.4]` changer too (if
-you have them) so they can be cycled in with `iris-ci cdrom-eject 4`
+you have them) so they can be cycled in with `iris-ci cdrom-eject scsi0/t4`
 for the section 11 add-on install. The 5.3 CD stays first/active, so
 the base install (sections 3-7) is unaffected by the extra discs. The
 [scsi.2] scratch volume gives the host an out-of-band channel for
@@ -173,8 +177,10 @@ discs = [
   "irix53/Developers Toolbox 6.0 Disc 3.iso",
 ]
 
-[vino]
-source = "camera"
+[[devices]]
+type    = "camera"
+at      = "video"
+backend = "webcam:0"
 
 [[port_forward]]
 proto = "tcp"; host_port = 2323; guest_port = 23; bind = "localhost"
@@ -283,7 +289,7 @@ ic serial-wait --timeout 60 "Option?"
 
 ic serial-send "5"                # Command Monitor
 ic serial-wait --timeout 10 ">> " # PROM monitor prompt
-ic serial-send "setenv -f eaddr 08:00:69:de:ad:01"   # optional: IRIS injects [network] mac
+ic serial-send "setenv -f eaddr 08:00:69:de:ad:01"   # optional: IRIS injects the net device's mac
                                                     # (default 08:00:69:12:34:56) into a blank slot
 ic serial-wait --timeout 10 ">> "
 ic serial-send "setenv -f SystemPartition scsi(0)disk(1)rdisk(0)partition(8)"
@@ -929,7 +935,7 @@ loses these optionals:
 - **fx defaults** are correct on iris; `label/create/all` writes a
   standard SGI volume header with a root partition that mkfs will
   later format as XFS.
-- **`scsi eject 4`** vs `iris-ci cdrom-eject 4` are the same thing.
+- **`scsi eject 4`** vs `iris-ci cdrom-eject scsi0/t4` are the same thing.
   Use the iris-ci form so it's scriptable.
 
 ## Driving the installer reliably

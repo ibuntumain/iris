@@ -12,10 +12,8 @@ use glow::HasContext;
 use crate::dev::ps2::Ps2Controller;
 use crate::dev::ng1::rex3::Renderer;
 use crate::gfx_display::GfxDisplay;
-use crate::disp::{Rex3Screen, StatusBar, StatusBarTexture, BarStats, STATUS_BAR_HEIGHT};
-use crate::compositor::{Compositor, SwCompositor};
-use crate::gl_compositor::GlCompositor;
-use crate::debug_overlay::DebugOverlay;
+use crate::disp::Screen;
+use crate::status::{STATUS_BAR_HEIGHT, STRIP_STRIDE};
 use crate::hptimer::{TimerManager, TimerReturn};
 use crate::workstation::DiscChanger;
 use glutin::config::ConfigTemplateBuilder;
@@ -23,7 +21,7 @@ use glutin::context::{ContextApi, ContextAttributesBuilder, GlProfile, NotCurren
 use glutin::display::GetGlDisplay;
 use glutin::prelude::*;
 use glutin::surface::{GlSurface, SurfaceAttributesBuilder, SwapInterval, WindowSurface, Surface};
-use glutin_winit::DisplayBuilder;
+use glutin_winit::{ApiPreference, DisplayBuilder};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::num::NonZeroU32;
 use std::ffi::CString;
@@ -47,6 +45,29 @@ struct GlState {
     vao:        glow::VertexArray,
     main_vbo:   glow::Buffer,
     status_vbo: glow::Buffer,
+    /// The status bar's texture, made on first use.
+    bar_tex:    Option<glow::Texture>,
+}
+
+/// Upload a drawn status bar strip (`crate::status::StatusBar`) to `tex`,
+/// making it on first use, and return it.
+unsafe fn upload_bar(gl: &glow::Context, tex: &mut Option<glow::Texture>, bar: &[u32], width: usize) -> glow::Texture {
+    let t = *tex.get_or_insert_with(|| {
+        let t = gl.create_texture().unwrap();
+        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+        gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32,
+            STRIP_STRIDE as i32, STATUS_BAR_HEIGHT as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+        t
+    });
+    gl.bind_texture(glow::TEXTURE_2D, Some(t));
+    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, STRIP_STRIDE as i32);
+    let bytes = std::slice::from_raw_parts(bar.as_ptr() as *const u8, bar.len() * 4);
+    gl.tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, width.min(STRIP_STRIDE) as i32, STATUS_BAR_HEIGHT as i32,
+        glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)));
+    gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+    t
 }
 
 // Pending window-resize request, applied by the event-loop thread only.
@@ -83,12 +104,73 @@ enum ResizeRequest {
     ToggleFullscreen,
 }
 
-// Which context we actually got. GlCompositor and the texelFetch/integer-sampler
-// shaders need GL 3.2 core (usampler2D, #version 150). If the driver can't give us
-// that, we drop to a plain GL 2.1-compatible context and switch to SwCompositor +
-// a legacy (#version 120) copy-only shader — no integer textures, no texelFetch.
+// Which context we actually got. The texelFetch/integer-sampler shaders need
+// GL 3.2 core (#version 150). If the driver can't give us that, we drop to a
+// plain GL 2.1-compatible context and a legacy (#version 120) copy-only shader:
+// no texelFetch, only filtered sampling.
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum GlTier { Core32, Legacy }
+
+/// The GL window's copy of the board's finished frame: a 2048 x FB_MAX_H
+/// RGBA texture, uploaded from `Screen::fb_rgb` when the picture changed.
+struct FrameTexture {
+    tex: Option<glow::Texture>,
+    /// The texture holds the picture of this size.
+    current: Option<(usize, usize)>,
+    /// The last upload changed the picture.
+    changed: bool,
+}
+
+impl FrameTexture {
+    fn new() -> Self {
+        Self { tex: None, current: None, changed: true }
+    }
+
+    /// The texture holding `screen`'s picture, uploaded unless the screen
+    /// says the picture did not change and the texture holds it already.
+    unsafe fn upload(&mut self, screen: &Screen, gl: &glow::Context) -> glow::Texture {
+        self.upload_words(&screen.fb_rgb, screen.width, screen.height, screen.status_bar_only, gl)
+    }
+
+    /// The texture holding `pixels` (rows of `FB_STRIDE`, 0xAABBGGRR),
+    /// uploaded unless `unchanged` and the texture holds that size already.
+    unsafe fn upload_words(&mut self, pixels: &[u32], width: usize, height: usize, unchanged: bool, gl: &glow::Context) -> glow::Texture {
+        if let Some(tex) = self.tex {
+            if unchanged && self.current == Some((width, height)) {
+                self.changed = false;
+                return tex;
+            }
+        }
+        let tex = *self.tex.get_or_insert_with(|| {
+            let t = gl.create_texture().unwrap();
+            gl.bind_texture(glow::TEXTURE_2D, Some(t));
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::NEAREST as i32);
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::NEAREST as i32);
+            gl.tex_image_2d(glow::TEXTURE_2D, 0, glow::RGBA as i32,
+                2048, crate::disp::FB_MAX_H as i32, 0, glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(None));
+            t
+        });
+        crate::pf_scope!(crate::perfetto::events::DISPLAY_UPLOAD, width * height * 4);
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, crate::disp::FB_STRIDE as i32);
+        let bytes = std::slice::from_raw_parts(pixels.as_ptr() as *const u8, pixels.len() * 4);
+        gl.tex_sub_image_2d(
+            glow::TEXTURE_2D, 0, 0, 0, width as i32, height as i32,
+            glow::RGBA, glow::UNSIGNED_BYTE, glow::PixelUnpackData::Slice(Some(bytes)),
+        );
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        self.current = Some((width, height));
+        self.changed = true;
+        tex
+    }
+
+    fn destroy(&mut self, gl: &glow::Context) {
+        if let Some(t) = self.tex.take() {
+            unsafe { gl.delete_texture(t); }
+        }
+        self.current = None;
+    }
+}
 
 struct GlRenderer {
     window:      Arc<Window>,
@@ -129,18 +211,18 @@ struct GlRenderer {
     // event thread so it can lock the window to the right aspect ratio.
     display_res: Arc<Mutex<(u32, u32)>>,
     state:       Option<GlState>,
-    compositor:  Box<dyn Compositor>,
-    use_gl_compositor: bool,
-    // Compositor swap asked for by `disp compositor <gl|sw>`, which arrives on
-    // a monitor/CI socket thread. Swapping means `glDeleteTextures` on the old
-    // compositor, and GL calls belong to the refresh thread that owns the
-    // context — so the request is only recorded here and serviced at the top of
-    // `present()`. See clanker/gui/gl-teardown-must-run-on-the-refresh-thread.md.
-    pending_compositor: Option<bool>,
+    frame:       FrameTexture,
+    /// The head's overlay, blended over the frame when it shows one.
+    overlay:     FrameTexture,
     current_w:     usize,
     current_h:     usize,
     current_win_w: usize,
     current_win_h: usize,
+    // The main picture texture's mip chain reflects the content the
+    // texture holds now. A chain is only wanted when the window shows the
+    // picture smaller than the guest drew it; until then it is built when
+    // it is first needed.
+    main_mip_current: bool,
 }
 
 // Safety: GlRenderer is sent to the refresh thread where it owns and uses the GL context.
@@ -213,7 +295,10 @@ impl GlRenderer {
             })
         };
 
-        let _ = gl_surface.set_swap_interval(&gl_context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+        // Shown at once unless `vsync` is set: the present runs on the
+        // display refresh thread, which must not wait for the host.
+        let interval = if crate::display::host_vsync() { SwapInterval::Wait(NonZeroU32::new(1).unwrap()) } else { SwapInterval::DontWait };
+        let _ = gl_surface.set_swap_interval(&gl_context, interval);
 
         // In the Legacy tier we don't have GL 3.2 core (no texelFetch, no usampler2D),
         // so both the vertex and fragment shaders are written as plain GLSL 120 —
@@ -336,7 +421,7 @@ impl GlRenderer {
                 .expect("fallback program must link");
 
             // If integer program failed, reuse fallback as integer_program too (same draw path,
-            // just won't do texelFetch). compositor_status() will reflect this.
+            // just won't do texelFetch). status() will reflect this.
             let integer_program = int_prog.unwrap_or(fb_prog);
 
             let viewport_info_loc = gl.get_uniform_location(integer_program, "viewport_info");
@@ -375,6 +460,7 @@ impl GlRenderer {
             vao,
             main_vbo,
             status_vbo,
+            bar_tex: None,
         });
         true
     }
@@ -406,12 +492,23 @@ impl GlRenderer {
         }
     }
 
-    // Set trilinear filtering and regenerate mipmaps for a bound TEXTURE_2D.
+    // Set the filters for a bound TEXTURE_2D.
+    // `mip` says the picture is minified and its mip chain is what the
+    // sampler reads; `regen` says the chain must be built again first (the
+    // picture changed). A magnified picture needs no chain: level 0 is
+    // what it shows either way, and building one costs a pass over the
+    // whole texture and a write of a third of it again.
     // Call after binding the texture, before drawing.
-    unsafe fn setup_trilinear(gl: &glow::Context) {
-        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+    unsafe fn setup_filters(gl: &glow::Context, mip: bool, regen: bool) {
+        if mip {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR as i32);
+            if regen {
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+        } else {
+            gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, glow::LINEAR as i32);
+        }
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, glow::LINEAR as i32);
-        gl.generate_mipmap(glow::TEXTURE_2D);
     }
 
     // Draw a texture using the integer texelFetch shader.
@@ -432,8 +529,11 @@ impl GlRenderer {
             gl.uniform_2_f32(Some(&loc), win_w, win_h);
         }
         gl.bind_vertex_array(Some(state.vao));
+        gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        Self::setup_trilinear(gl);
+        // texelFetch reads level 0 exactly: no filtering, and no mip chain
+        // to keep the texture complete.
+        Self::setup_filters(gl, false, false);
         Self::bind_vbo_attribs(gl, state.integer_program, vbo);
         // viewport_info[0] = (tex_w, tex_h), viewport_info[1] = (0, quad_y_bottom)
         let info = [tex_w, tex_h, 0, quad_y_bottom];
@@ -444,13 +544,17 @@ impl GlRenderer {
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
     }
 
-    // Draw a texture using the fallback UV sampler shader with trilinear filtering.
+    // Draw a texture using the fallback UV sampler shader with filtering.
+    // `mip` says the picture is minified and its mip chain is used;
+    // `regen` says the chain must be built again first.
     unsafe fn draw_tex_fallback(
         gl: &glow::Context,
         state: &GlState,
         vbo: glow::Buffer,
         tex: glow::Texture,
         win_w: f32, win_h: f32,
+        mip: bool,
+        regen: bool,
     ) {
         gl.use_program(Some(state.fallback_program));
         if let Some(loc) = &state.fallback_ortho_loc {
@@ -462,7 +566,7 @@ impl GlRenderer {
         gl.bind_vertex_array(Some(state.vao));
         gl.active_texture(glow::TEXTURE0);
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-        Self::setup_trilinear(gl);
+        Self::setup_filters(gl, mip, regen);
         Self::bind_vbo_attribs(gl, state.fallback_program, vbo);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
     }
@@ -482,34 +586,10 @@ impl GlRenderer {
         let y0 = ((win_h - disp_h - sb_h) * 0.5).floor();
         (x0, y0, x0 + disp_w, y0 + disp_h, scale)
     }
-
-    /// Service a pending `disp compositor` swap. Refresh thread only: this is
-    /// where the old compositor's GL objects are actually deleted.
-    fn apply_pending_compositor(&mut self, gl: &glow::Context) {
-        let Some(use_gl) = self.pending_compositor.take() else { return };
-        if use_gl == self.use_gl_compositor { return; }
-        self.use_gl_compositor = use_gl;
-        self.compositor.destroy(gl);
-        self.compositor = if use_gl {
-            Box::new(GlCompositor::new())
-        } else {
-            Box::new(SwCompositor::new())
-        };
-    }
 }
 
 impl Renderer for GlRenderer {
-    fn present(
-        &mut self,
-        screen:        &mut Rex3Screen,
-        overlay:       &mut DebugOverlay,
-        status:        &mut StatusBar,
-        sbtex:         &mut StatusBarTexture,
-        stats:         &BarStats,
-        need_readback: bool,
-        live_fb_rgb:   Option<&[u32]>,
-        live_fb_aux:   Option<&[u32]>,
-    ) {
+    fn present(&mut self, screen: &Screen, bar: &[u32]) {
         // ensure_init(): runs the one-time GL setup (shader compile, VAO/
         // VBO creation, etc.) on whichever thread's first `present()` call
         // reaches it — the context genuinely does need to be created here
@@ -534,17 +614,6 @@ impl Renderer for GlRenderer {
         let width  = screen.width;
         let height = screen.height;
         if width == 0 || height == 0 { return; }
-
-        // Apply any pending `disp compositor` swap now, on the thread that owns
-        // the GL context. Done before the frame's `state` borrow so the old
-        // compositor's textures are deleted with a live, current context.
-        if self.pending_compositor.is_some() {
-            // Move the context out of `self.state` for the call: destroy() needs
-            // `&mut self` (it replaces `self.compositor`) and `&gl` at once.
-            let state = self.state.take().unwrap();
-            self.apply_pending_compositor(&state.gl);
-            self.state = Some(state);
-        }
 
         let state = self.state.as_mut().unwrap();
         let gl    = &state.gl;
@@ -585,6 +654,9 @@ impl Renderer for GlRenderer {
         // actually have a Core32 context — Legacy tier has no texelFetch shader at all.
         let use_integer = self.gl_tier == GlTier::Core32 && (scale_f == 1.0 || scale_f == 2.0);
         let scale_i = scale_f.round() as i32;
+        // The window shows the picture smaller than the guest drew it: only
+        // then does the sampler want a mip chain of the picture.
+        let minify = scale_f < 1.0;
 
         // Recompute quads when anything changes.
         if width != self.current_w || height != self.current_h
@@ -616,63 +688,59 @@ impl Renderer for GlRenderer {
         let main_quad_y_bottom = (win_h_f - qy1) as i32;
 
         unsafe {
-            // ── Compositor runs first — it sets its own FBO/viewport ─────────
-            let src      = screen.compositor_source_from(live_fb_rgb, live_fb_aux);
-            let main_tex = self.compositor.compose(&src, gl);
+            // The board's finished frame, uploaded unless it is the picture
+            // the texture holds already.
+            let main_tex = self.frame.upload(screen, gl);
+            // A picture that changed needs its mip chain built again.
+            if self.frame.changed {
+                self.main_mip_current = false;
+            }
 
-            // Restore full-window viewport/scissor — compositor FBO left them dirty.
             gl.viewport(0, 0, win_w_i, win_h_i);
             gl.enable(glow::SCISSOR_TEST);
             gl.scissor(0, 0, win_w_i, win_h_i);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);
             gl.clear(glow::COLOR_BUFFER_BIT);
 
-            // A prebuilt frame (GR2) is already final in `screen.rgba`; reading
-            // the GL framebuffer back would only replace it (it came back black).
-            if need_readback && !screen.prebuilt {
-                if let Some(pixels) = self.compositor.read_pixels() {
-                    // Visible rows only: VNC capture reads every frame back.
-                    for y in 0..height {
-                        let row = y * crate::disp::FB_STRIDE;
-                        screen.rgba[row..row + width].copy_from_slice(&pixels[row..row + width]);
-                    }
-                } else {
-                    self.compositor.readback_to_screen(&mut screen.rgba, width, height, gl);
-                }
-            }
-
             // ── Pass 1: main display ─────────────────────────────────────────
             gl.scissor(0, 0, win_w_i, win_h_i);
+            // The main picture's mip chain: built when the window shows the
+            // picture smaller than the guest drew it, and again only when
+            // the picture changed since it was built.
+            let main_mip = minify && !self.main_mip_current;
             if use_integer {
                 Self::draw_tex_integer(gl, state, state.main_vbo, main_tex,
                     width as i32, height as i32, main_quad_y_bottom, scale_i,
                     win_w_f, win_h_f);
             } else {
                 Self::draw_tex_fallback(gl, state, state.main_vbo, main_tex,
-                    win_w_f, win_h_f);
+                    win_w_f, win_h_f, minify, main_mip);
+                if main_mip {
+                    self.main_mip_current = true;
+                }
             }
 
-            // ── Pass 2: debug overlay (alpha-blended) ────────────────────────
-            if overlay.active() {
+            // ── Pass 2: the head's overlay, alpha-blended ────────────────────
+            if let Some(overlay) = screen.overlay() {
+                let ov_tex = self.overlay.upload_words(overlay, width, height, false, gl);
                 gl.enable(glow::BLEND);
                 gl.blend_func(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA);
-                let ov_src = screen.overlay_source();
-                let ov_tex = overlay.render(&ov_src, gl);
                 if use_integer {
                     Self::draw_tex_integer(gl, state, state.main_vbo, ov_tex,
                         width as i32, height as i32, main_quad_y_bottom, scale_i,
                         win_w_f, win_h_f);
                 } else {
                     Self::draw_tex_fallback(gl, state, state.main_vbo, ov_tex,
-                        win_w_f, win_h_f);
+                        win_w_f, win_h_f, minify, minify);
                 }
                 gl.disable(glow::BLEND);
             }
 
             // ── Pass 3: status bar ───────────────────────────────────────────
             gl.scissor(0, 0, win_w_i, win_h_i);
-            let sb_tex = sbtex.render_and_upload(status, stats, width, gl);
-            Self::draw_tex_fallback(gl, state, state.status_vbo, sb_tex, win_w_f, win_h_f);
+            let sb_tex = upload_bar(gl, &mut state.bar_tex, bar, width);
+            Self::draw_tex_fallback(gl, state, state.status_vbo, sb_tex, win_w_f, win_h_f,
+                minify, minify);
 
             gl.disable(glow::SCISSOR_TEST);
 
@@ -696,7 +764,11 @@ impl Renderer for GlRenderer {
 
     fn stop(&mut self) {
         if let Some(state) = self.state.take() {
-            self.compositor.destroy(&state.gl);
+            self.frame.destroy(&state.gl);
+            self.overlay.destroy(&state.gl);
+            if let Some(t) = state.bar_tex {
+                unsafe { state.gl.delete_texture(t); }
+            }
             // Hand the context back to `not_current_context` so the next
             // `ensure_init()` call (on whatever thread REX3's next
             // start() respawns) sees a genuine "first call ever since the
@@ -723,31 +795,101 @@ impl Renderer for GlRenderer {
         self.current_h     = 0;
         self.current_win_w = 0;
         self.current_win_h = 0;
+        // The compositor's texture is gone with the context.
+        self.main_mip_current = false;
     }
 
-    fn gl_compositor(&self) -> bool {
-        self.pending_compositor.unwrap_or(self.use_gl_compositor)
+    fn status(&self) -> String {
+        format!("renderer=gl tier={:?}", self.gl_tier)
     }
 
-    fn compositor_status(&self) -> String {
-        let comp = if self.use_gl_compositor { "gl" } else { "sw" };
-        format!("compositor={} shader=integer+fallback", comp)
-    }
 
-    // Called from the monitor/CI socket thread — NOT the context-owning refresh
-    // thread — so it must not touch GL. Record the request; `present()` applies
-    // it. The returned name is what the swap will settle on, which for a Legacy
-    // (GL 2.1) context is always "sw": GlCompositor needs 3.2 core.
-    fn switch_compositor(&mut self, use_gl: bool) -> &'static str {
-        let use_gl = use_gl && self.gl_tier == GlTier::Core32;
-        if use_gl == self.use_gl_compositor {
-            self.pending_compositor = None;
-            return if use_gl { "gl" } else { "sw" };
+}
+
+/// The window drawn through wgpu (`renderer = "wgpu"`): the frame, the
+/// head's overlay and the status bar presented by `crate::wgpu::Presenter`,
+/// on the device of the board that draws on one, else on its own. Every
+/// board hands over a finished frame: in `Screen::fb_rgb`, or on this
+/// device when it can compose there (`Renderer::gpu`).
+#[cfg(feature = "wgpu")]
+struct WgpuRenderer {
+    presenter: crate::wgpu::Presenter,
+    window_size: Arc<Mutex<Option<(u32, u32)>>>,
+    resize_request: Arc<Mutex<Option<ResizeRequest>>>,
+    event_proxy: EventLoopProxy<()>,
+    scale: u32,
+    display_res: Arc<Mutex<(u32, u32)>>,
+    /// The first presentation error, reported once.
+    failed: bool,
+}
+
+#[cfg(feature = "wgpu")]
+impl WgpuRenderer {
+    fn report(&mut self, r: Result<(), String>) {
+        if let Err(e) = r {
+            if !self.failed {
+                self.failed = true;
+                eprintln!("iris: wgpu present: {e}");
+            }
         }
-        self.pending_compositor = Some(use_gl);
-        if use_gl { "gl" } else { "sw" }
     }
 
+    /// Takes a pending window resize and publishes the frame size.
+    fn prepare(&mut self, width: u32, height: u32) {
+        if let Some((w, h)) = self.window_size.lock().take() {
+            self.presenter.resize(w, h);
+        }
+        *self.display_res.lock() = (width, height);
+    }
+}
+
+#[cfg(feature = "wgpu")]
+impl Renderer for WgpuRenderer {
+    fn present(&mut self, screen: &Screen, bar: &[u32]) {
+        let (width, height) = (screen.width, screen.height);
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.prepare(width as u32, height as u32);
+        let frame = crate::wgpu::Frame::Cpu { rgba: &screen.fb_rgb, stride: crate::disp::FB_STRIDE, width: width as u32, height: height as u32 };
+        let r = self.presenter.present(frame, screen.overlay(), bar, crate::disp::FB_STRIDE);
+        self.report(r);
+    }
+
+    fn resize(&mut self, width: usize, height: usize) {
+        // As the GL renderer: publish the resolution, ask the event thread
+        // to snap the window (never touch the window from here).
+        *self.display_res.lock() = (width as u32, height as u32);
+        *self.resize_request.lock() = Some(ResizeRequest::Scale(self.scale));
+        let _ = self.event_proxy.send_event(());
+    }
+
+    fn status(&self) -> String {
+        format!("renderer=wgpu adapter={}", self.presenter.gpu().caps.adapter)
+    }
+
+    fn gpu(&self) -> Option<Arc<crate::wgpu::Gpu>> {
+        Some(Arc::clone(self.presenter.gpu()))
+    }
+
+    fn present_gpu_frame(&mut self, frame: &wgpu::Buffer, width: u32, height: u32, overlay: Option<&[u32]>, bar: &[u32]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        self.prepare(width, height);
+        let r = self.presenter.present(crate::wgpu::Frame::Gpu { buffer: frame, width, height }, overlay, bar, crate::disp::FB_STRIDE);
+        self.report(r);
+    }
+
+    #[cfg(test)]
+    fn resident_presented_frames(&self) -> Option<u64> {
+        Some(self.presenter.frames)
+    }
+
+    #[cfg(test)]
+    fn resident_presented_texture(&self) -> Option<&wgpu::Texture> {
+        Some(self.presenter.frame_texture_for_test())
+    }
 }
 
 struct MouseDelta {
@@ -757,37 +899,120 @@ struct MouseDelta {
 }
 
 /// UI Manager handling Window, OpenGL context, and Input
-pub struct Ui {
-    ps2: Arc<Ps2Controller>,
+/// One head's window and what its renderer shares with the event loop.
+struct View {
     display: Arc<dyn GfxDisplay>,
-    discs: Option<Arc<dyn DiscChanger>>,
     window: Arc<Window>,
     window_size: Arc<Mutex<Option<(u32, u32)>>>,
     resize_request: Arc<Mutex<Option<ResizeRequest>>>,
     display_res: Arc<Mutex<(u32, u32)>>,
+    // Last accepted window size: tells which edge is being dragged when locking the aspect ratio.
+    last_win_size: (u32, u32),
+}
+
+impl View {
+    fn new(display: Arc<dyn GfxDisplay>, window: Arc<Window>, window_size: Arc<Mutex<Option<(u32, u32)>>>,
+           resize_request: Arc<Mutex<Option<ResizeRequest>>>, display_res: Arc<Mutex<(u32, u32)>>) -> Self {
+        let s = window.inner_size();
+        Self { display, window, window_size, resize_request, display_res, last_win_size: (s.width, s.height) }
+    }
+}
+
+pub struct Ui {
+    ps2: Arc<Ps2Controller>,
+    // One per head; the first is the machine's main display.
+    views: Vec<View>,
+    discs: Option<Arc<dyn DiscChanger>>,
     timer_manager: Arc<TimerManager>,
     initial_scale: u32,
     scroll_pixels_per_line: f64,
     lock_aspect_ratio: bool,
+    renderer: crate::config::UiRenderer,
+    /// `[graphics] gpu_present`: with `direct`, a board drawing on the GPU
+    /// is presented from its own device or not at all.
+    gpu_present: crate::config::WgpuPresent,
 }
 
 impl Ui {
-    pub fn new(ps2: Arc<Ps2Controller>, display: Arc<dyn GfxDisplay>, discs: Option<Arc<dyn DiscChanger>>, timer_manager: Arc<TimerManager>, event_loop: &EventLoop<()>, scale: u32, scroll_pixels_per_line: f64, lock_aspect_ratio: bool) -> Self {
+    pub fn new(ps2: Arc<Ps2Controller>, display: Arc<dyn GfxDisplay>, discs: Option<Arc<dyn DiscChanger>>, timer_manager: Arc<TimerManager>, event_loop: &EventLoop<()>, scale: u32, scroll_pixels_per_line: f64, lock_aspect_ratio: bool, renderer: crate::config::UiRenderer, gpu_present: crate::config::WgpuPresent) -> Result<Self, String> {
+        let view = Self::open(display, event_loop, crate::machine::emulator_name().to_string(), scale, renderer, gpu_present)?;
+        Ok(Self { ps2, views: vec![view], discs, timer_manager, initial_scale: scale, scroll_pixels_per_line, lock_aspect_ratio, renderer, gpu_present })
+    }
+
+    /// A window of its own for another head of the machine (a second Newport).
+    /// Keyboard and mouse reach the guest from either window.
+    pub fn add_head(&mut self, display: Arc<dyn GfxDisplay>, event_loop: &EventLoop<()>) -> Result<(), String> {
+        let title = format!("{} (head {})", crate::machine::emulator_name(), self.views.len());
+        self.views.push(Self::open(display, event_loop, title, self.initial_scale, self.renderer, self.gpu_present)?);
+        Ok(())
+    }
+
+    /// Open a window and put its renderer in `display`'s renderer slot.
+    fn open(display: Arc<dyn GfxDisplay>, event_loop: &EventLoop<()>, title: String, scale: u32, renderer: crate::config::UiRenderer, gpu_present: crate::config::WgpuPresent) -> Result<View, String> {
+        let board_presenter = crate::gfx_display::needs_board_presenter(&*display, gpu_present);
+        #[cfg(feature = "wgpu")]
+        if board_presenter && renderer != crate::config::UiRenderer::Wgpu {
+            return Err(
+                "a GPU raster presented directly requires renderer = \"wgpu\" and cannot fall back to GL;                  select graphics.gpu_present = \"readback\" explicitly to read every frame back"
+                    .into(),
+            );
+        }
         // The Indy's default video mode is 1280×1024; open the window at that
         // size (plus the status bar). The renderer snaps to the real resolution
         // via resize() once the PROM/IRIX programs its actual mode, keeping `scale`.
         let w = 1280 * scale;
         let h = (1024 + STATUS_BAR_HEIGHT as u32) * scale;
         let window_builder = WindowAttributes::default()
-            .with_title(crate::machine::emulator_name())
+            .with_title(title)
             .with_resizable(true)
             .with_inner_size(winit::dpi::PhysicalSize::new(w, h));
+
+        #[cfg(feature = "wgpu")]
+        if renderer == crate::config::UiRenderer::Wgpu {
+            match Self::new_wgpu(&display, event_loop, window_builder.clone(), scale) {
+                Ok((window, window_size, resize_request, display_res)) => {
+                    return Ok(View::new(display, window, window_size, resize_request, display_res));
+                }
+                Err(e) if board_presenter => {
+                    return Err(format!(
+                        "a GPU raster presented directly requires a wgpu presenter on the board's device: {e}"
+                    ));
+                }
+                Err(e) => eprintln!("iris: the wgpu renderer is unavailable ({e}); drawing with GL"),
+            }
+        }
+        #[cfg(not(feature = "wgpu"))]
+        let _ = (renderer, board_presenter);
 
         let template = ConfigTemplateBuilder::new()
             .with_alpha_size(8)
             .with_transparency(false);
 
-        let display_builder = DisplayBuilder::new().with_window_attributes(Some(window_builder));
+        // Only the wgpu build on Linux changes it below.
+        #[cfg_attr(not(all(feature = "wgpu", target_os = "linux")), allow(unused_mut))]
+        let mut display_builder = DisplayBuilder::new().with_window_attributes(Some(window_builder));
+        // A board that draws on the host GPU (IMPACT with `raster = "wgpu"`)
+        // shares its wgpu device with this window, and the thread that runs
+        // this renderer is the board's refresh thread — the same one that
+        // submits the board's batches to wgpu.
+        //
+        // libglvnd tags a thread's current GL context with the window system
+        // that made it current, and its `eglMakeCurrent` refuses to make an
+        // EGL context current while a GLX one is: EGL_BAD_ACCESS, "Another
+        // window API already has a current context". glutin defaults to
+        // GLX-first on X11, so the window's context went current as GLX and
+        // wgpu-hal's `AdapterContext::lock()` — which unwraps that error —
+        // panicked on the display refresh thread. Ask for EGL instead: it is the
+        // window system wgpu-hal's GLES backend uses, so the two contexts
+        // simply take turns being current on the one thread, as EGL allows.
+        //
+        // Linux only: this is a GLVND tag conflict, and elsewhere glutin's
+        // preference is ignored (CGL on macOS) or there is no shared dispatch
+        // layer (WGL on Windows).
+        #[cfg(all(feature = "wgpu", target_os = "linux"))]
+        if display.gpu().is_some() {
+            display_builder = display_builder.with_preference(ApiPreference::PreferEgl);
+        }
 
         let (window, gl_config) = display_builder
             .build(event_loop, template, |configs| {
@@ -876,15 +1101,6 @@ impl Ui {
         // the real resolution on the first frame and on any mode change.
         let display_res = Arc::new(Mutex::new((1280u32, 1024u32)));
 
-        // GlCompositor needs GL 3.2 core (usampler2D/texelFetch); Legacy tier falls
-        // back to SwCompositor, which only ever uploads a plain RGBA texture.
-        let use_gl_compositor = gl_tier == GlTier::Core32;
-        let compositor: Box<dyn Compositor> = if use_gl_compositor {
-            Box::new(GlCompositor::new())
-        } else {
-            Box::new(SwCompositor::new())
-        };
-
         let renderer = GlRenderer {
             window:      window.clone(),
             gl_config,
@@ -898,29 +1114,68 @@ impl Ui {
             scale,
             display_res: display_res.clone(),
             state:       None,
-            compositor,
-            use_gl_compositor,
-            pending_compositor: None,
+            frame:       FrameTexture::new(),
+            overlay:     FrameTexture::new(),
             current_w:     0,
             current_h:     0,
             current_win_w: 0,
             current_win_h: 0,
+            main_mip_current: false,
         };
 
         *display.renderer_slot().lock() = Some(Box::new(renderer));
 
-        Self { ps2, display, discs, window, window_size, resize_request, display_res, timer_manager, initial_scale: scale, scroll_pixels_per_line, lock_aspect_ratio }
+        Ok(View::new(display, window, window_size, resize_request, display_res))
+    }
+
+    /// The window and its wgpu renderer, installed in the board's renderer
+    /// slot. The window is a plain winit one (GL's needs a GL-capable visual
+    /// from glutin, this one does not); the device is the board's when it
+    /// draws on one, so a frame it composes there stays on it.
+    #[cfg(feature = "wgpu")]
+    #[allow(clippy::type_complexity)]
+    fn new_wgpu(
+        display: &Arc<dyn GfxDisplay>,
+        event_loop: &EventLoop<()>,
+        attrs: WindowAttributes,
+        scale: u32,
+    ) -> Result<(Arc<Window>, Arc<Mutex<Option<(u32, u32)>>>, Arc<Mutex<Option<ResizeRequest>>>, Arc<Mutex<(u32, u32)>>), String> {
+        let gpu = match display.gpu() {
+            Some(g) => g,
+            None => crate::wgpu::Gpu::new(&crate::wgpu::GpuOptions::default())?,
+        };
+        #[allow(deprecated)]
+        let window = Arc::new(event_loop.create_window(attrs).map_err(|e| format!("create the window: {e}"))?);
+        let size = window.inner_size();
+        let presenter = crate::wgpu::Presenter::new(
+            &gpu,
+            window.clone(),
+            (size.width, size.height),
+            (crate::disp::FB_STRIDE as u32, crate::disp::FB_MAX_H as u32),
+            (crate::disp::FB_STRIDE as u32, STATUS_BAR_HEIGHT as u32),
+        )?;
+        eprintln!("iris: drawing the window with wgpu on {}", gpu.caps.adapter);
+        let window_size = Arc::new(Mutex::new(None));
+        let resize_request = Arc::new(Mutex::new(None));
+        let display_res = Arc::new(Mutex::new((1280u32, 1024u32)));
+        let renderer = WgpuRenderer {
+            presenter,
+            window_size: window_size.clone(),
+            resize_request: resize_request.clone(),
+            event_proxy: event_loop.create_proxy(),
+            scale,
+            display_res: display_res.clone(),
+            failed: false,
+        };
+        *display.renderer_slot().lock() = Some(Box::new(renderer));
+        Ok((window, window_size, resize_request, display_res))
     }
 
     /// Run the UI event loop (blocks the current thread)
     pub fn run(self, event_loop: EventLoop<()>) {
-        let Ui { ps2, display, discs, window, window_size, resize_request, display_res, timer_manager, initial_scale, scroll_pixels_per_line, lock_aspect_ratio } = self;
+        let Ui { ps2, views, discs, timer_manager, initial_scale, scroll_pixels_per_line, lock_aspect_ratio, renderer: _, gpu_present: _ } = self;
         let scale = initial_scale;
 
-        let last_win_size = {
-            let s = window.inner_size();
-            (s.width, s.height)
-        };
         let mouse_delta = Arc::new(Mutex::new(MouseDelta { accum: (0.0, 0.0), wheel: 0.0, buttons: 0 }));
 
         {
@@ -929,9 +1184,8 @@ impl Ui {
             timer_manager.add_recurring(
                 Instant::now() + Duration::from_millis(10),
                 Duration::from_millis(10),
-                (ps2, delta),
-                |(ps2, delta)| {
-                    Self::flush_mouse_delta(ps2, delta, true);
+                move || {
+                    Self::flush_mouse_delta(&ps2, &delta, true);
                     TimerReturn::Continue
                 },
             );
@@ -939,9 +1193,9 @@ impl Ui {
 
         event_loop.set_control_flow(ControlFlow::Wait);
         let mut app = UiApp {
-            ps2, display, discs, window, window_size, resize_request, display_res, mouse_delta,
+            ps2, views, discs, mouse_delta,
             scale, scroll_pixels_per_line, lock_aspect_ratio,
-            mouse_grabbed: false, rctrl_held: false, held_keys: Vec::new(), last_win_size,
+            mouse_grabbed: false, grab: 0, rctrl_held: false, held_keys: Vec::new(),
         };
         event_loop.run_app(&mut app).unwrap();
     }
@@ -1131,32 +1385,38 @@ impl Ui {
     }
 }
 
+#[cfg(all(test, feature = "wgpu", any(windows, target_os = "linux")))]
+pub(crate) fn install_test_wgpu_renderer(
+    display: &Arc<dyn GfxDisplay>,
+    event_loop: &EventLoop<()>,
+    attrs: WindowAttributes,
+) -> Result<Arc<Window>, String> {
+    Ui::new_wgpu(display, event_loop, attrs, 1).map(|(window, _, _, _)| window)
+}
+
 /// `Ui::run`'s event-loop state: `run_app` takes the old closure's captures as a struct.
 struct UiApp {
     ps2:         Arc<Ps2Controller>,
-    display:     Arc<dyn GfxDisplay>,
+    views:       Vec<View>,
     discs:       Option<Arc<dyn DiscChanger>>,
-    window:      Arc<Window>,
-    window_size: Arc<Mutex<Option<(u32, u32)>>>,
-    resize_request: Arc<Mutex<Option<ResizeRequest>>>,
-    display_res: Arc<Mutex<(u32, u32)>>,
     mouse_delta: Arc<Mutex<MouseDelta>>,
     scale: u32,
     scroll_pixels_per_line: f64,
     lock_aspect_ratio: bool,
     mouse_grabbed: bool,
+    // The view whose window holds the pointer grab.
+    grab: usize,
     rctrl_held: bool,
     // Keys sent to the guest as pressed and not yet released.
     held_keys: Vec<KeyCode>,
-    // Last accepted window size: tells which edge is being dragged when locking the aspect ratio.
-    last_win_size: (u32, u32),
 }
 
 impl ApplicationHandler for UiApp {
     // Window and GL context are created up front in Ui::new — nothing to (re)create here.
     fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let Some(v) = self.views.iter().position(|view| view.window.id() == id) else { return };
         match event {
             WindowEvent::CloseRequested => { event_loop.exit() },
             WindowEvent::Resized(size) => {
@@ -1172,25 +1432,25 @@ impl ApplicationHandler for UiApp {
                     // moment later, which also coalesces a burst of Resized
                     // events (a mouse drag) into a single correction.
                     if self.lock_aspect_ratio
-                        && self.window.fullscreen().is_none()
-                        && !self.window.is_maximized()
+                        && self.views[v].window.fullscreen().is_none()
+                        && !self.views[v].window.is_maximized()
                     {
-                        let (dw, dh) = *self.display_res.lock();
+                        let (dw, dh) = *self.views[v].display_res.lock();
                         if let Some((w, h)) = Ui::aspect_fit(
-                            size.width, size.height, self.last_win_size, dw, dh)
+                            size.width, size.height, self.views[v].last_win_size, dw, dh)
                         {
-                            *self.resize_request.lock() =
+                            *self.views[v].resize_request.lock() =
                                 Some(ResizeRequest::Fit { w, h });
                         }
                     }
                     let new_size = (size.width, size.height);
-                    self.last_win_size = new_size;
-                    *self.window_size.lock() = Some(new_size);
+                    self.views[v].last_win_size = new_size;
+                    *self.views[v].window_size.lock() = Some(new_size);
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                Ui::handle_keyboard(&self.ps2, &*self.display, &self.discs, &self.resize_request, event,
-                    &mut self.mouse_grabbed, &mut self.rctrl_held, &mut self.held_keys, &self.window);
+                Ui::handle_keyboard(&self.ps2, &*self.views[v].display, &self.discs, &self.views[v].resize_request, event,
+                    &mut self.mouse_grabbed, &mut self.rctrl_held, &mut self.held_keys, &self.views[v].window);
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 if self.mouse_grabbed {
@@ -1209,10 +1469,11 @@ impl ApplicationHandler for UiApp {
                     }
                 } else if state == ElementState::Pressed && button == MouseButton::Left {
                     self.mouse_grabbed = true;
-                    if self.window.set_cursor_grab(winit::window::CursorGrabMode::Locked).is_err() {
-                        let _ = self.window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
+                    self.grab = v;
+                    if self.views[v].window.set_cursor_grab(winit::window::CursorGrabMode::Locked).is_err() {
+                        let _ = self.views[v].window.set_cursor_grab(winit::window::CursorGrabMode::Confined);
                     }
-                    self.window.set_cursor_visible(false);
+                    self.views[v].window.set_cursor_visible(false);
                     self.mouse_delta.lock().accum = (0.0, 0.0);
                 }
             }
@@ -1228,10 +1489,10 @@ impl ApplicationHandler for UiApp {
             WindowEvent::Focused(false) => {
                 Ui::release_held_input(&self.ps2, &self.mouse_delta, &mut self.held_keys);
                 self.rctrl_held = false;
-                if self.mouse_grabbed {
+                if self.mouse_grabbed && self.grab == v {
                     self.mouse_grabbed = false;
-                    let _ = self.window.set_cursor_grab(winit::window::CursorGrabMode::None);
-                    self.window.set_cursor_visible(true);
+                    let _ = self.views[v].window.set_cursor_grab(winit::window::CursorGrabMode::None);
+                    self.views[v].window.set_cursor_visible(true);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1255,48 +1516,50 @@ impl ApplicationHandler for UiApp {
     // off-thread at all (see `ResizeRequest`), that removes both halves of the
     // re-entrancy hazard.
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        let Some(req) = self.resize_request.lock().take() else { return };
+        for v in 0..self.views.len() {
+            let Some(req) = self.views[v].resize_request.lock().take() else { continue };
 
-        // Fullscreen is a mode change, not a resize, so it is handled before
-        // the "don't resize while fullscreen" guard below — that guard would
-        // otherwise swallow every request to *leave* fullscreen. The window
-        // manager sends a Resized event of its own afterwards, which
-        // re-establishes window_size/last_win_size, so nothing to publish here.
-        if req == ResizeRequest::ToggleFullscreen {
-            let new_mode = if self.window.fullscreen().is_some() {
-                None
-            } else {
-                Some(winit::window::Fullscreen::Borderless(None))
-            };
-            self.window.set_fullscreen(new_mode);
-            return;
-        }
-
-        // A resize is meaningless while fullscreen or maximized — the window
-        // manager owns the size — and applying one would fight it.
-        if self.window.fullscreen().is_some() || self.window.is_maximized() {
-            return;
-        }
-
-        let (w, h) = match req {
-            ResizeRequest::Fit { w, h } => (w, h),
-            ResizeRequest::Scale(s) => {
-                let (dw, dh) = *self.display_res.lock();
-                if dw == 0 || dh == 0 { return; }
-                (dw * s, (dh + STATUS_BAR_HEIGHT as u32) * s)
+            // Fullscreen is a mode change, not a resize, so it is handled before
+            // the "don't resize while fullscreen" guard below — that guard would
+            // otherwise swallow every request to *leave* fullscreen. The window
+            // manager sends a Resized event of its own afterwards, which
+            // re-establishes window_size/last_win_size, so nothing to publish here.
+            if req == ResizeRequest::ToggleFullscreen {
+                let new_mode = if self.views[v].window.fullscreen().is_some() {
+                    None
+                } else {
+                    Some(winit::window::Fullscreen::Borderless(None))
+                };
+                self.views[v].window.set_fullscreen(new_mode);
+                continue;
             }
-            // Handled above; listed so a new variant is a compile error here.
-            ResizeRequest::ToggleFullscreen => return,
-        };
-        if w == 0 || h == 0 { return; }
 
-        let size = winit::dpi::PhysicalSize::new(w, h);
-        if let Some(actual) = self.window.request_inner_size(size) {
-            // Applied synchronously: no Resized event will follow, so publish
-            // the new size ourselves or the renderer keeps the stale one.
-            if actual.width != 0 && actual.height != 0 {
-                self.last_win_size = (actual.width, actual.height);
-                *self.window_size.lock() = Some((actual.width, actual.height));
+            // A resize is meaningless while fullscreen or maximized — the window
+            // manager owns the size — and applying one would fight it.
+            if self.views[v].window.fullscreen().is_some() || self.views[v].window.is_maximized() {
+                continue;
+            }
+
+            let (w, h) = match req {
+                ResizeRequest::Fit { w, h } => (w, h),
+                ResizeRequest::Scale(s) => {
+                    let (dw, dh) = *self.views[v].display_res.lock();
+                    if dw == 0 || dh == 0 { continue; }
+                    (dw * s, (dh + STATUS_BAR_HEIGHT as u32) * s)
+                }
+                // Handled above; listed so a new variant is a compile error here.
+                ResizeRequest::ToggleFullscreen => continue,
+            };
+            if w == 0 || h == 0 { continue; }
+
+            let size = winit::dpi::PhysicalSize::new(w, h);
+            if let Some(actual) = self.views[v].window.request_inner_size(size) {
+                // Applied synchronously: no Resized event will follow, so publish
+                // the new size ourselves or the renderer keeps the stale one.
+                if actual.width != 0 && actual.height != 0 {
+                    self.views[v].last_win_size = (actual.width, actual.height);
+                    *self.views[v].window_size.lock() = Some((actual.width, actual.height));
+                }
             }
         }
     }

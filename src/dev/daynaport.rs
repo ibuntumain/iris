@@ -10,9 +10,10 @@
 // ── Where this sits in IRIS ──────────────────────────────────────────────────
 //
 // This is the same shape as `seeq8003` with a different front end: the device
-// owns the near ends of a `Link`'s two `rtrb` rings and the link's backend (a
-// `NatEngine` or a PcapEngine) runs on its own `daynaN-net` thread. Instead of DMA descriptor rings driven
-// by MMIO registers, the front end is five SCSI CDBs:
+// owns the near ends of a `Link`'s two `rtrb` rings, and its `net::Session`
+// runs the link's backend (a `NatEngine` or a PcapEngine) on its own
+// `daynaN-net` thread, a fresh one each `start`. Instead of DMA descriptor
+// rings driven by MMIO registers, the front end is five SCSI CDBs:
 //
 //     WRITE(6)  → push a frame to `tx_prod`   (guest → world)
 //     READ(6)   → pop frames from `rx_cons`   (world → guest), each wrapped in
@@ -23,7 +24,8 @@
 //
 // ── Concurrency ──────────────────────────────────────────────────────────────
 //
-// `request()` runs on the WD33C93A worker thread with `Wd33c93aState` locked.
+// `request()` runs on the WD33C93A worker thread (only the WD33C93A builds a
+// DaynaPort), with `Wd33c93aState` and the bus's target table locked.
 // Everything it touches is either owned outright (`&mut self`) or lock-free
 // (the rtrb rings, the atomics), so it never blocks and never calls back up
 // into the controller — see HACKING.md on per-device concurrency.
@@ -43,9 +45,9 @@ use crate::net::{eth_summary, mac_str, GatewayConfig, Link, NatControl};
 use crate::scsi::{ScsiRequest, ScsiResponse};
 
 // ── Command set ──────────────────────────────────────────────────────────────
-// NB: 0x08 and 0x0A collide with SCSI READ(6)/WRITE(6). A DaynaPort target is
-// dispatched *before* the storage opcodes in `ScsiDevice::request`, so these
-// never reach the disk path.
+// NB: 0x08 and 0x0A collide with SCSI READ(6)/WRITE(6). A DaynaPort is a
+// `ScsiTarget` of its own (`scsi/bus.rs`), not a `ScsiDevice`, so these never
+// reach the disk path.
 pub mod dp_cmd {
     /// Receive queued packet(s). Device → host.
     pub const READ: u8 = 0x08;
@@ -135,11 +137,8 @@ pub struct DaynaPort {
     rx_cons: Option<rtrb::Consumer<Vec<u8>>>,
     /// Signalled by us when a TX frame is queued (the NAT thread waits on it).
     tx_wake: Option<Arc<crate::net::Wake>>,
-    /// The link the next `start` runs. Each `start` attaches a fresh one for
-    /// the next, so a restarted target gets new rings and a new backend.
-    next: Option<Link>,
-    /// The flag the running backend watches.
-    live: Option<Arc<AtomicBool>>,
+    /// The backend: each `start` runs a fresh one with new rings.
+    session: crate::net::Session,
 
     stats: DpStats,
     /// Sense data served on REQUEST SENSE, set by the last CHECK CONDITION.
@@ -161,8 +160,7 @@ impl DaynaPort {
             tx_prod: None,
             rx_cons: None,
             tx_wake: None,
-            next: None,
-            live: None,
+            session: Default::default(),
             stats: DpStats::default(),
             pending_sense: [0u8; 18],
         }
@@ -186,24 +184,16 @@ impl DaynaPort {
     /// first `start`, which a target with no link ignores.
     pub fn attach(&mut self, link: Link) {
         self.nat_ctl = link.nat();
-        self.next = Some(link);
+        self.session.attach(link);
     }
 
     /// Spawn the backend thread.
     pub fn start(&mut self) {
         if self.running.swap(true, Ordering::SeqCst) { return; }
-        let Some(mut link) = self.next.take() else {
+        let Some((Some(rings), _)) = self.session.start(&format!("dayna{}-net", self.target_id)) else {
             self.running.store(false, Ordering::SeqCst);
             return;
         };
-        match link.renew() {
-            Ok(next) => self.next = Some(next),
-            Err(e) => eprintln!("iris: DaynaPort {}: network: {e}; down after this run", self.target_id),
-        }
-        self.live = Some(link.running());
-        eprintln!("iris: DaynaPort {} backend = {}", self.target_id, link.describe());
-        link.spawn(&format!("dayna{}-net", self.target_id));
-        let rings = link.into_rings();
         self.tx_prod = Some(rings.to_net);
         self.rx_cons = Some(rings.from_net);
         self.tx_wake = Some(rings.tx_wake);
@@ -214,12 +204,8 @@ impl DaynaPort {
     /// frames are discarded — the same answer `seeq8003::stop` gives.
     pub fn stop(&mut self) {
         if !self.running.swap(false, Ordering::SeqCst) { return; }
-        if let Some(live) = self.live.take() {
-            live.store(false, Ordering::SeqCst);
-        }
-        if let Some(w) = self.tx_wake.take() {
-            w.notify();
-        }
+        self.session.stop();
+        self.tx_wake = None;
         self.tx_prod = None;
         self.rx_cons = None;
     }
@@ -384,7 +370,7 @@ impl DaynaPort {
         }
         if n > 0 {
             self.stats.rx_frames += n as u64;
-            self.heartbeat.fetch_or(crate::dev::ng1::rex3::Rex3::HB_ENET_RX, Ordering::Relaxed);
+            self.heartbeat.fetch_or(crate::status::hb::ENET_RX, Ordering::Relaxed);
         } else {
             // Nothing queued (or the interface is disabled): a zero pktlen is
             // how the driver is told to stop parsing. Even that never exceeds
@@ -427,7 +413,7 @@ impl DaynaPort {
         } else {
             self.stats.tx_frames += 1;
             if let Some(w) = &self.tx_wake { w.notify(); }
-            self.heartbeat.fetch_or(crate::dev::ng1::rex3::Rex3::HB_ENET_TX, Ordering::Relaxed);
+            self.heartbeat.fetch_or(crate::status::hb::ENET_TX, Ordering::Relaxed);
         }
         good()
     }
@@ -512,6 +498,14 @@ mod tests {
         d.attach(link);
         d.start();
         (d, tx_cons, rx_prod)
+    }
+
+    #[test]
+    fn a_restart_keeps_the_port_forwards() {
+        let (_hold, port, config) = Link::forward_on_a_held_port();
+        let d = std::cell::RefCell::new(DaynaPort::new(3, default_mac(3), config.clone(), Arc::new(AtomicU64::new(0))));
+        d.borrow_mut().attach(Link::with_gateway(config).unwrap().unwrap());
+        Link::assert_restart_keeps_the_forward(port, &|| d.borrow_mut().start(), &|| d.borrow_mut().stop());
     }
 
     fn cdb6(b: [u8; 6]) -> ScsiRequest {

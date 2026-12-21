@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use winit::keyboard::KeyCode;
@@ -56,8 +56,21 @@ struct Ps2State {
 /// The most a mouse packet carries an axis.
 const MOUSE_MAX: i32 = 127;
 
+/// A place for the host's keyboard and mouse to go instead of the PS/2 ports,
+/// for a machine whose real keyboard and mouse sit on another bus (the
+/// I-brick's are USB). The UI and the monitor keep talking to the controller.
+pub trait InputSink: Send + Sync {
+    fn key(&self, key: KeyCode, pressed: bool);
+    /// `buttons` as for [`Ps2Controller::push_mouse_input`], `dy` down-positive.
+    fn mouse(&self, buttons: u8, dx: i32, dy: i32, dz: i32);
+    fn mouse_enabled(&self) -> bool;
+    fn mouse_pending(&self) -> usize;
+}
+
 /// Combined PS/2 Keyboard and Mouse Controller
 pub struct Ps2Controller {
+    /// Where the host's input goes when it does not go to the PS/2 ports.
+    sink: OnceLock<Arc<dyn InputSink>>,
     state: Mutex<Ps2State>,
     /// The controller's interrupt: up while a byte waits to be read.
     irq: Option<IrqLine>,
@@ -65,12 +78,59 @@ pub struct Ps2Controller {
     /// Host keyboard shape (`KeyboardLayout as u8`). Host config, not guest
     /// state, so it is not in snapshots.
     layout: AtomicU8,
+    /// Whether a keyboard is plugged in. Host config, not guest state, so it
+    /// is not in snapshots.
+    keyboard: AtomicBool,
+    /// Whether an 8042 sits between the keyboard and the guest, so that
+    /// command-byte bit 6 translates the keyboard's codes to set 1. Hosts
+    /// that reach each device on its own port ([`Self::write_to`]) have no
+    /// command byte and never translate.
+    has_8042: bool,
+}
+
+/// Command-byte bit 6: the 8042 translates keyboard bytes to set 1.
+const CTR_XLATE: u8 = 0x40;
+
+/// The 8042's translation of the keyboard's bytes (scan code set 2) to set 1,
+/// for the bytes below 0x80. Of the bytes above, the 8042 changes only 0x83
+/// (F7) and 0x84 (SysRq); see [`xlate`].
+#[rustfmt::skip]
+static XLATE_TABLE: [u8; 128] = [
+    0xff, 0x43, 0x41, 0x3f, 0x3d, 0x3b, 0x3c, 0x58, 0x64, 0x44, 0x42, 0x40, 0x3e, 0x0f, 0x29, 0x59,
+    0x65, 0x38, 0x2a, 0x70, 0x1d, 0x10, 0x02, 0x5a, 0x66, 0x71, 0x2c, 0x1f, 0x1e, 0x11, 0x03, 0x5b,
+    0x67, 0x2e, 0x2d, 0x20, 0x12, 0x05, 0x04, 0x5c, 0x68, 0x39, 0x2f, 0x21, 0x14, 0x13, 0x06, 0x5d,
+    0x69, 0x31, 0x30, 0x23, 0x22, 0x15, 0x07, 0x5e, 0x6a, 0x72, 0x32, 0x24, 0x16, 0x08, 0x09, 0x5f,
+    0x6b, 0x33, 0x25, 0x17, 0x18, 0x0b, 0x0a, 0x60, 0x6c, 0x34, 0x35, 0x26, 0x27, 0x19, 0x0c, 0x61,
+    0x6d, 0x73, 0x28, 0x74, 0x1a, 0x0d, 0x62, 0x6e, 0x3a, 0x36, 0x1c, 0x1b, 0x75, 0x2b, 0x63, 0x76,
+    0x55, 0x56, 0x77, 0x78, 0x79, 0x7a, 0x0e, 0x7b, 0x7c, 0x4f, 0x7d, 0x4b, 0x47, 0x7e, 0x7f, 0x6f,
+    0x52, 0x53, 0x50, 0x4c, 0x4d, 0x48, 0x01, 0x45, 0x57, 0x4e, 0x51, 0x4a, 0x37, 0x49, 0x46, 0x54,
+];
+
+/// One keyboard byte as the translating 8042 passes it on.
+fn xlate(b: u8) -> u8 {
+    match b {
+        0x00..=0x7f => XLATE_TABLE[b as usize],
+        0x83 => 0x41,
+        0x84 => 0x54,
+        _ => b,
+    }
 }
 
 impl Ps2Controller {
-    /// Create a new PS/2 Controller
+    /// A keyboard and a mouse, each on its own port, with no 8042 in front.
     pub fn new(irq: Option<IrqLine>) -> Self {
+        Self::build(irq, false)
+    }
+
+    /// A keyboard and a mouse behind an 8042 (the Indy's and Indigo2's IOC),
+    /// which translates the keyboard's codes while the guest asks it to.
+    pub fn new_8042(irq: Option<IrqLine>) -> Self {
+        Self::build(irq, true)
+    }
+
+    fn build(irq: Option<IrqLine>, has_8042: bool) -> Self {
         Self {
+            sink: OnceLock::new(),
             state: Mutex::new(Ps2State {
                 rx_queue: VecDeque::new(),
                 mouse_queue_bytes: 0,
@@ -93,7 +153,47 @@ impl Ps2Controller {
             irq,
             running: AtomicBool::new(false),
             layout: AtomicU8::new(KeyboardLayout::Ansi as u8),
+            keyboard: AtomicBool::new(true),
+            has_8042,
         }
+    }
+
+    /// Queue bytes from the keyboard, as one sequence, through the 8042's
+    /// translation when it is on. Translating, the 8042 swallows a break
+    /// prefix (0xF0) and sets bit 7 of the byte after it instead.
+    fn queue_kbd(&self, state: &mut Ps2State, bytes: &[u8]) {
+        let translate = self.has_8042 && state.config & CTR_XLATE != 0;
+        let mut brk = 0;
+        for &b in bytes {
+            let out = if !translate {
+                b
+            } else if b == 0xF0 {
+                brk = 0x80;
+                continue;
+            } else {
+                let t = xlate(b) | brk;
+                brk = 0;
+                t
+            };
+            if crate::devlog::devlog_is_active(LogModule::Ps2) {
+                dlog!(LogModule::Ps2, "PS2: Pushed KB byte {:02x}", out);
+            }
+            state.rx_queue.push_back((out, Ps2Source::Keyboard));
+        }
+    }
+
+    /// Send the host's keys and pointer to `sink` from now on. Once, at build.
+    pub fn redirect_input(&self, sink: Arc<dyn InputSink>) {
+        assert!(self.sink.set(sink).is_ok(), "input redirected twice");
+    }
+
+    /// Unplug the keyboard: its commands go unanswered and the host's keys go nowhere. The mouse stays.
+    pub fn unplug_keyboard(&self) {
+        self.keyboard.store(false, Ordering::Relaxed);
+    }
+
+    pub fn has_keyboard(&self) -> bool {
+        self.keyboard.load(Ordering::Relaxed)
     }
 
     /// Set the host keyboard's physical shape; see [`KeyboardLayout`].
@@ -244,6 +344,9 @@ impl Ps2Controller {
                     }
                 }
             }
+        } else if !self.has_keyboard() && !matches!(state.command_state, CommandState::WriteConfig | CommandState::MouseData) {
+            // Nothing answers a keyboard command with no keyboard to hear it.
+            return;
         } else {
             // Set-3 per-key mode commands accept scan codes until the next
             // command. IRIX exempts Caps Lock and Num Lock from typematic.
@@ -302,9 +405,8 @@ impl Ps2Controller {
                     }
                     0xF2 => {
                         if dbg { dlog!(LogModule::Ps2, "PS2: Keyboard Read ID <- {:02x}", val); }
-                        state.rx_queue.push_back((0xFA, Ps2Source::Keyboard));
-                        state.rx_queue.push_back((0xAB, Ps2Source::Keyboard));
-                        state.rx_queue.push_back((0x83, Ps2Source::Keyboard));
+                        // Through a translating 8042 the ID reads AB 41.
+                        self.queue_kbd(&mut state, &[0xFA, 0xAB, 0x83]);
                     }
                     0xF6 => {
                         if dbg { dlog!(LogModule::Ps2, "PS2: Keyboard Reset to Defaults <- {:02x}", val); }
@@ -340,9 +442,9 @@ impl Ps2Controller {
                 CommandState::SetScancodeSet => {
                     if val == 0 {
                         if dbg { dlog!(LogModule::Ps2, "PS2: Keyboard Get Scancode Set <- {:02x}", val); }
-                        state.rx_queue.push_back((0xFA, Ps2Source::Keyboard));
+                        // Translated, sets 1, 2 and 3 read 43, 41 and 3F.
                         let current_set = state.scancode_set;
-                        state.rx_queue.push_back((current_set, Ps2Source::Keyboard));
+                        self.queue_kbd(&mut state, &[0xFA, current_set]);
                     } else {
                         if dbg { dlog!(LogModule::Ps2, "PS2: Keyboard Set Scancode Set <- {:02x}", val); }
                         state.scancode_set = val;
@@ -404,7 +506,9 @@ impl Ps2Controller {
                     dlog!(LogModule::Ps2, "PS2: Command Self-Test (AA)");
                 }
                 state.rx_queue.push_back((0x55, Ps2Source::Keyboard)); // controller self-test pass
-                state.rx_queue.push_back((0xAA, Ps2Source::Keyboard)); // keyboard BAT success
+                if self.has_keyboard() {
+                    state.rx_queue.push_back((0xAA, Ps2Source::Keyboard)); // keyboard BAT success
+                }
                 state.next_write_is_mouse = false;
             }
             0x20 => {
@@ -479,7 +583,8 @@ impl Ps2Controller {
         self.update_interrupt();
     }
 
-    /// Type one character as a press and release, with Shift where needed.
+    /// Type one US-keymap character, independent of the host keyboard shape,
+    /// as a press and release with Shift where needed.
     /// `\r` and `\n` are Enter, `\x1b` is Escape and `\x08` Backspace.
     /// False, and nothing sent, if there is no key for it.
     pub fn type_char(&self, ch: char) -> bool {
@@ -492,10 +597,10 @@ impl Ps2Controller {
                 None => return false,
             },
         };
-        if shifted { self.push_kb(KeyCode::ShiftLeft, true); }
-        self.push_kb(k, true);
-        self.push_kb(k, false);
-        if shifted { self.push_kb(KeyCode::ShiftLeft, false); }
+        if shifted { self.push_kb_us(KeyCode::ShiftLeft, true); }
+        self.push_kb_us(k, true);
+        self.push_kb_us(k, false);
+        if shifted { self.push_kb_us(KeyCode::ShiftLeft, false); }
         true
     }
 
@@ -525,66 +630,69 @@ impl Ps2Controller {
     /// Whether the guest has turned the mouse on: until it has, moves and
     /// clicks are dropped.
     pub fn mouse_enabled(&self) -> bool {
+        if let Some(sink) = self.sink.get() {
+            return sink.mouse_enabled();
+        }
         let state = self.state.lock();
         state.mouse_enabled && state.config & 0x20 == 0
     }
 
     /// Mouse bytes queued that the guest has not read yet.
     pub fn mouse_pending(&self) -> usize {
+        if let Some(sink) = self.sink.get() {
+            return sink.mouse_pending();
+        }
         self.state.lock().mouse_queue_bytes
     }
 
     /// Push a scancode byte to the keyboard queue (called from UI)
     pub fn push_kb(&self, key: KeyCode, pressed: bool) {
+        self.push_kb_layout(key, pressed, self.layout.load(Ordering::Relaxed));
+    }
+
+    /// A synthetic key on a US keyboard, for clipboard/text injection. The
+    /// guest still chooses its character map. Physical host input continues
+    /// to use `push_kb` and the configured ANSI/ISO/JIS shape, unchanged.
+    pub fn push_kb_us(&self, key: KeyCode, pressed: bool) {
+        self.push_kb_layout(key, pressed, KeyboardLayout::Ansi as u8);
+    }
+
+    fn push_kb_layout(&self, key: KeyCode, pressed: bool, layout: u8) {
+        if !self.has_keyboard() { return; }
+        if let Some(sink) = self.sink.get() {
+            return sink.key(key, pressed);
+        }
         if !self.running.load(Ordering::Relaxed) { return; }
         let mut state = self.state.lock();
         if !state.scanning_enabled || state.config & 0x10 != 0 {
             return;
         }
 
+        let mut seq: Vec<u8> = Vec::with_capacity(3);
         match state.scancode_set {
             1 => {
                 if let Some(scancode) = self.map_keycode_set1(key) {
                     let val = scancode as u16;
                     if (val & 0xFF00) == 0xE000 {
-                        state.rx_queue.push_back((0xE0, Ps2Source::Keyboard));
-                        if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                            dlog!(LogModule::Ps2, "PS2: Pushed KB byte E0");
-                        }
+                        seq.push(0xE0);
                     }
-                    let mut code = (val & 0xFF) as u8;
-                    if !pressed {
-                        code |= 0x80;
-                    }
-                    if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                        dlog!(LogModule::Ps2, "PS2: Pushed KB byte {:02x}", code);
-                    }
-                    state.rx_queue.push_back((code, Ps2Source::Keyboard));
+                    seq.push((val & 0xFF) as u8 | if pressed { 0 } else { 0x80 });
                 }
             }
             2 => {
                 if let Some(scancode) = self.map_keycode_set2(key) {
                     let val = scancode as u16;
                     if (val & 0xFF00) == 0xE000 {
-                        state.rx_queue.push_back((0xE0, Ps2Source::Keyboard));
-                        if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                            dlog!(LogModule::Ps2, "PS2: Pushed KB byte E0");
-                        }
+                        seq.push(0xE0);
                     }
                     if !pressed {
-                        state.rx_queue.push_back((0xF0, Ps2Source::Keyboard));
-                        if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                            dlog!(LogModule::Ps2, "PS2: Pushed KB byte F0");
-                        }
+                        seq.push(0xF0);
                     }
-                    if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                        dlog!(LogModule::Ps2, "PS2: Pushed KB byte {:02x}", (val & 0xFF) as u8);
-                    }
-                    state.rx_queue.push_back(((val & 0xFF) as u8, Ps2Source::Keyboard));
+                    seq.push((val & 0xFF) as u8);
                 }
             }
             3 => {
-                if let Some(scancode) = self.map_keycode_set3(key) {
+                if let Some(scancode) = self.map_keycode_set3(key, layout) {
                     let val = scancode as u8;
                     let mode = state.key_modes[val as usize];
                     let held = state.held_keys[val as usize];
@@ -596,19 +704,14 @@ impl Ps2Controller {
                         return;
                     }
                     if !pressed {
-                        state.rx_queue.push_back((0xF0, Ps2Source::Keyboard));
-                        if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                            dlog!(LogModule::Ps2, "PS2: Pushed KB byte F0");
-                        }
+                        seq.push(0xF0);
                     }
-                    if crate::devlog::devlog_is_active(LogModule::Ps2) {
-                        dlog!(LogModule::Ps2, "PS2: Pushed KB byte {:02x}", val);
-                    }
-                    state.rx_queue.push_back((val, Ps2Source::Keyboard));
+                    seq.push(val);
                 }
             }
             _ => {}
         }
+        self.queue_kbd(&mut state, &seq);
         drop(state);
         self.update_interrupt();
     }
@@ -839,7 +942,7 @@ impl Ps2Controller {
         }
     }
 
-    fn map_keycode_set3(&self, code: KeyCode) -> Option<ScancodeSet3> {
+    fn map_keycode_set3(&self, code: KeyCode, layout: u8) -> Option<ScancodeSet3> {
         match code {
             KeyCode::KeyA => Some(ScancodeSet3::A),
             KeyCode::KeyB => Some(ScancodeSet3::B),
@@ -883,7 +986,7 @@ impl Ps2Controller {
             KeyCode::BracketRight => Some(ScancodeSet3::RBracket),
             // Sets 1 and 2 give the ANSI `\|` key and the ISO/JIS key left of
             // Enter one code; set 3 does not, and the host can't tell them apart.
-            KeyCode::Backslash if self.layout.load(Ordering::Relaxed) != KeyboardLayout::Ansi as u8 =>
+            KeyCode::Backslash if layout != KeyboardLayout::Ansi as u8 =>
                 Some(ScancodeSet3::NonUsHash),
             KeyCode::Backslash => Some(ScancodeSet3::Backslash),
             KeyCode::IntlBackslash => Some(ScancodeSet3::IntlBackslash),
@@ -967,6 +1070,9 @@ impl Ps2Controller {
     /// - `dx`, `dy`: signed X/Y delta (Y is screen-down-positive; flipped here)
     /// - `dz`: scroll wheel delta (positive = scroll up/away from user)
     pub fn push_mouse_input(&self, buttons: u8, dx: i32, dy: i32, dz: i32) {
+        if let Some(sink) = self.sink.get() {
+            return sink.mouse(buttons, dx, dy, dz);
+        }
         if !self.running.load(Ordering::Relaxed) { return; }
         let mut state = self.state.lock();
         if !state.mouse_enabled || state.config & 0x20 != 0 { return; }
@@ -998,7 +1104,7 @@ impl Ps2Controller {
         let packet_size = if mouse_id >= 3 { 4 } else { 3 };
 
         // Coalesce into tail packet when queue is congested (≥8 pending packets),
-        // the tail has the same button state and the sum still fits a packet.
+        // the tail has the same button state and the sum still stays within a packet.
         let mouse_packets = state.mouse_queue_bytes / packet_size;
         let coalesced = if mouse_packets >= 8 {
             let len = state.rx_queue.len();
@@ -1068,24 +1174,13 @@ impl Device for Ps2Controller {
     fn stop(&self) { self.running.store(false, Ordering::Relaxed); }
     fn start(&self) { self.running.store(true, Ordering::Relaxed); }
     fn is_running(&self) -> bool { self.running.load(Ordering::Relaxed) }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("ps2".to_string(), "PS/2 commands: ps2 debug <on|off> | ps2 type <ascii> | ps2 enter | ps2 esc | ps2 key <shift|ctrl|alt> <down|up> | ps2 mouse <dx> <dy> [buttons] | ps2 status".to_string())]
+        vec![("ps2".to_string(), "PS/2 commands: ps2 type <ascii> | ps2 enter | ps2 esc | ps2 key <shift|ctrl|alt> <down|up> | ps2 mouse <dx> <dy> [buttons] | ps2 status".to_string())]
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], mut writer: Box<dyn Write + Send>) -> Result<(), String> {
         if cmd == "ps2" {
-            if !args.is_empty() && args[0] == "debug" {
-                let val = match args.get(1).map(|s| *s) {
-                    Some("on") => true,
-                    Some("off") => false,
-                    _ => return Err("Usage: ps2 debug <on|off>".to_string()),
-                };
-                if val { crate::devlog::devlog().enable(LogModule::Ps2); } else { crate::devlog::devlog().disable(LogModule::Ps2); }
-                writeln!(writer, "PS/2 debug {}", if val { "enabled" } else { "disabled" }).unwrap();
-                return Ok(());
-            }
             if !args.is_empty() && args[0] == "type" {
                 let text = args[1..].join(" ");
                 let mut n = 0usize;
@@ -1162,7 +1257,7 @@ impl Device for Ps2Controller {
                     s.mouse_queue_bytes, s.scancode_set, s.config, s.last_read).unwrap();
                 return Ok(());
             }
-            return Err("Usage: ps2 debug <on|off> | ps2 type <ascii> | ps2 enter | ps2 esc | ps2 key <shift|ctrl|alt> <down|up> | ps2 mouse <dx> <dy> [buttons] | ps2 status".to_string());
+            return Err("Usage: ps2 type <ascii> | ps2 enter | ps2 esc | ps2 key <shift|ctrl|alt> <down|up> | ps2 mouse <dx> <dy> [buttons] | ps2 status".to_string());
         }
         Err("Command not found".to_string())
     }
@@ -1348,6 +1443,66 @@ impl Saveable for Ps2Controller {
 mod tests {
     use super::*;
 
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<String>>,
+    }
+    impl InputSink for Recorder {
+        fn key(&self, key: KeyCode, pressed: bool) {
+            self.events.lock().push(format!("key {key:?} {pressed}"));
+        }
+        fn mouse(&self, buttons: u8, dx: i32, dy: i32, dz: i32) {
+            self.events.lock().push(format!("mouse {buttons} {dx} {dy} {dz}"));
+        }
+        fn mouse_enabled(&self) -> bool {
+            true
+        }
+        fn mouse_pending(&self) -> usize {
+            7
+        }
+    }
+
+    /// With a sink set, keys, typed text and the pointer go to it and the
+    /// PS/2 queue stays empty, even with the guest's scanning enabled.
+    #[test]
+    fn redirected_input_bypasses_the_ps2_queue() {
+        let p = Ps2Controller::new(None);
+        p.start();
+        p.write_to(0xF4, false);
+        assert_eq!(p.pop_from(false), Some(0xFA));
+        let sink = Arc::new(Recorder::default());
+        p.redirect_input(sink.clone());
+        p.push_kb(KeyCode::KeyA, true);
+        assert!(p.type_char('b'));
+        p.push_mouse_input(1, 2, 3, 0);
+        assert_eq!(
+            *sink.events.lock(),
+            ["key KeyA true", "key KeyB true", "key KeyB false", "mouse 1 2 3 0"]
+        );
+        assert_eq!(p.pop_from(false), None);
+        assert!(p.mouse_enabled());
+        assert_eq!(p.mouse_pending(), 7);
+    }
+
+    /// With the keyboard unplugged its commands get no answer and the host's
+    /// keys go nowhere, while the mouse still answers.
+    #[test]
+    fn an_unplugged_keyboard_is_silent_and_the_mouse_is_not() {
+        let p = Ps2Controller::new(None);
+        p.start();
+        p.write_to(0xF4, false);
+        assert_eq!(p.pop_from(false), Some(0xFA), "a plugged keyboard acknowledges");
+        p.unplug_keyboard();
+        p.write_to(0xFF, false);
+        p.push_kb(KeyCode::KeyA, true);
+        assert_eq!(p.pop_from(false), None);
+        p.write_command(0xAA);
+        assert_eq!(p.pop_from(false), Some(0x55), "the controller's self-test passes");
+        assert_eq!(p.pop_from(false), None, "no keyboard reports its BAT");
+        p.write_to(0xFF, true);
+        assert_eq!(p.pop_from(true), Some(0xFA));
+    }
+
     /// `type_char` sends what the keys themselves would: Shift around a
     /// shifted character, Enter for a newline, and nothing for a character
     /// with no key.
@@ -1379,6 +1534,34 @@ mod tests {
         assert_eq!(drain(&typed), Vec::<u8>::new(), "and nothing sent");
     }
 
+    #[test]
+    fn synthetic_us_keys_ignore_host_shape_without_changing_physical_keys() {
+        for layout in KeyboardLayout::ALL {
+            for set in 1..=3 {
+                let p = Ps2Controller::new(None);
+                p.set_layout(layout);
+                p.start();
+                for byte in [0xf0, set, 0xfa, 0xf4] { p.write_to(byte, false); }
+                let drain = || std::iter::from_fn(|| p.pop_from(false)).collect::<Vec<_>>();
+                drain();
+                p.push_kb_us(KeyCode::Backslash, true);
+                p.push_kb_us(KeyCode::Backslash, false);
+                let expected = match set {
+                    1 => vec![0x2b, 0xab],
+                    2 => vec![0x5d, 0xf0, 0x5d],
+                    _ => vec![0x5c, 0xf0, 0x5c],
+                };
+                assert_eq!(drain(), expected, "synthetic {layout:?}, set {set}");
+                p.push_kb(KeyCode::Backslash, true);
+                p.push_kb(KeyCode::Backslash, false);
+                let physical = if set == 3 && layout != KeyboardLayout::Ansi {
+                    vec![0x53, 0xf0, 0x53]
+                } else { expected };
+                assert_eq!(drain(), physical, "physical {layout:?}, set {set}");
+            }
+        }
+    }
+
     /// A host with a port per device talks to each without 8042 commands,
     /// and takes only that device's bytes from the shared queue.
     #[test]
@@ -1405,6 +1588,101 @@ mod tests {
         assert!(!probe.level(), "and once read, the line drops");
     }
 
+    /// An 8042 set up as NetBSD's pckbc and pckbd leave it: ports on, then
+    /// translation on (read back), the keyboard in set 2, scanning on.
+    fn netbsd_8042() -> Ps2Controller {
+        let ps2 = Ps2Controller::new_8042(None);
+        ps2.start();
+        ps2.write_command(0x60);
+        ps2.write_data(0x04); // KC8_CPU
+        ps2.write_command(0x60);
+        ps2.write_data(0x44); // KC8_CPU | KC8_TRANS
+        ps2.write_command(0x20);
+        assert_eq!(ps2.read_data(), 0x44, "the command byte reads back");
+        for b in [0xF0, 2, 0xF4] {
+            ps2.write_data(b);
+            assert_eq!(ps2.read_data(), 0xFA);
+        }
+        ps2
+    }
+
+    fn drain(ps2: &Ps2Controller) -> Vec<u8> {
+        std::iter::from_fn(|| ps2.pop_from(false)).collect()
+    }
+
+    fn tap(ps2: &Ps2Controller, k: KeyCode) -> Vec<u8> {
+        ps2.push_kb(k, true);
+        ps2.push_kb(k, false);
+        drain(ps2)
+    }
+
+    #[test]
+    fn translating_8042_sends_set_1_make_and_break() {
+        let ps2 = netbsd_8042();
+        assert_eq!(tap(&ps2, KeyCode::KeyA), [0x1E, 0x9E], "a: no F0, break has bit 7");
+        assert_eq!(tap(&ps2, KeyCode::Enter), [0x1C, 0x9C]);
+        assert_eq!(tap(&ps2, KeyCode::ArrowUp), [0xE0, 0x48, 0xE0, 0xC8]);
+        assert_eq!(tap(&ps2, KeyCode::ArrowDown), [0xE0, 0x50, 0xE0, 0xD0]);
+        assert_eq!(tap(&ps2, KeyCode::ArrowLeft), [0xE0, 0x4B, 0xE0, 0xCB]);
+        assert_eq!(tap(&ps2, KeyCode::ArrowRight), [0xE0, 0x4D, 0xE0, 0xCD]);
+        assert_eq!(tap(&ps2, KeyCode::ControlRight), [0xE0, 0x1D, 0xE0, 0x9D]);
+    }
+
+    #[test]
+    fn without_translation_the_8042_passes_set_2() {
+        let ps2 = netbsd_8042();
+        ps2.write_command(0x60);
+        ps2.write_data(0x04);
+        assert_eq!(tap(&ps2, KeyCode::KeyA), [0x1C, 0xF0, 0x1C]);
+        assert_eq!(tap(&ps2, KeyCode::ArrowUp), [0xE0, 0x75, 0xE0, 0xF0, 0x75]);
+    }
+
+    #[test]
+    fn a_port_without_an_8042_never_translates() {
+        // The O2's MACE and the IOC3/IOC4 ports have no command byte; the
+        // power-on value (bit 6 set) must not translate there.
+        let ps2 = Ps2Controller::new(None);
+        ps2.start();
+        assert_ne!(ps2.state.lock().config & CTR_XLATE, 0);
+        ps2.write_to(0xF4, false);
+        assert_eq!(ps2.pop_from(false), Some(0xFA));
+        assert_eq!(tap(&ps2, KeyCode::KeyA), [0x1C, 0xF0, 0x1C]);
+    }
+
+    #[test]
+    fn translating_8042_turns_set_2_into_set_1_for_every_key() {
+        let ps2 = netbsd_8042();
+        let mut compared = 0;
+        for xt in (0x01..0x80).chain(0x81..0x100) {
+            let Some(k) = crate::keysym::from_xt(xt) else { continue };
+            let (Some(s1), Some(_)) = (ps2.map_keycode_set1(k), ps2.map_keycode_set2(k)) else { continue };
+            let s1 = s1 as u16;
+            let mut want = Vec::new();
+            for brk in [0, 0x80] {
+                if s1 & 0xFF00 == 0xE000 { want.push(0xE0); }
+                want.push((s1 & 0xFF) as u8 | brk);
+            }
+            assert_eq!(tap(&ps2, k), want, "{k:?}");
+            compared += 1;
+        }
+        assert!(compared > 90, "only {compared} keys compared");
+    }
+
+    #[test]
+    fn translating_8042_translates_the_keyboard_s_replies() {
+        let ps2 = netbsd_8042();
+        ps2.write_data(0xF2);
+        assert_eq!(drain(&ps2), [0xFA, 0xAB, 0x41], "Read ID");
+        ps2.write_data(0xF0);
+        ps2.write_data(0x00);
+        assert_eq!(drain(&ps2), [0xFA, 0xFA, 0x41], "Get Scancode Set: 2");
+        ps2.write_data(0xEE);
+        assert_eq!(drain(&ps2), [0xEE], "Echo");
+        // The controller's own bytes are not the keyboard's.
+        ps2.write_command(0x20);
+        assert_eq!(drain(&ps2), [0x44], "Read Command Byte");
+    }
+
     #[test]
     fn set3_make_break_suppresses_host_repeat_and_preserves_release() {
         let ps2 = Ps2Controller::new(None);
@@ -1413,7 +1691,7 @@ mod tests {
             ps2.write_data(b);
             assert_eq!(ps2.read_data(), 0xFA);
         }
-        let scan = ps2.map_keycode_set3(KeyCode::Space).unwrap() as u8;
+        let scan = ps2.map_keycode_set3(KeyCode::Space, KeyboardLayout::Ansi as u8).unwrap() as u8;
         ps2.push_kb(KeyCode::Space, true);
         for _ in 0..10 { ps2.push_kb(KeyCode::Space, true); }
         ps2.push_kb(KeyCode::Space, false);
@@ -1427,7 +1705,7 @@ mod tests {
     fn set3_per_key_modes_and_snapshot_preserve_console_repeat() {
         let ps2 = Ps2Controller::new(None);
         ps2.start();
-        let space = ps2.map_keycode_set3(KeyCode::Space).unwrap() as u8;
+        let space = ps2.map_keycode_set3(KeyCode::Space, KeyboardLayout::Ansi as u8).unwrap() as u8;
         for b in [0xF0, 3, 0xFA, 0xFC, space, 0xF4] {
             ps2.write_data(b);
             assert_eq!(ps2.read_data(), 0xFA);
@@ -1443,7 +1721,7 @@ mod tests {
         assert_eq!(dst.state.lock().rx_queue.len(), 3, "a key in make/break mode does not repeat");
         assert!(dst.state.lock().scanning_enabled, "FC sets a key mode; it does not disable scanning");
         while dst.read_status() & 1 != 0 { dst.read_data(); }
-        let a = dst.map_keycode_set3(KeyCode::KeyA).unwrap() as u8;
+        let a = dst.map_keycode_set3(KeyCode::KeyA, KeyboardLayout::Ansi as u8).unwrap() as u8;
         dst.push_kb(KeyCode::KeyA, true);
         dst.push_kb(KeyCode::KeyA, true);
         dst.push_kb(KeyCode::KeyA, false);

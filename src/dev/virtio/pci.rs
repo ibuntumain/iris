@@ -12,7 +12,7 @@
 //! | `0x3000` | notifications, one dword per queue | 2 |
 //!
 //! Everything in the BAR is little-endian as the device sees it; the host
-//! bridge has already applied its byte-lane rules (see `PciBusDevice`), so a
+//! bridge has already applied its byte-lane rules (see `PciFunction`), so a
 //! guest driver swaps exactly as it does for any other PCI device on that
 //! machine.
 //!
@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use crate::irq::IrqLine;
-use crate::pci::{Bar, PciBusDevice, PciConfig, PciDma, PCI_INTA};
+use crate::pci::{Bar, PciConfig, PciFunction, PciFunctionState, PCI_INTA};
 use crate::traits::Resettable;
 
 use super::{PciMemory, VirtioCore};
@@ -57,19 +57,18 @@ fn cap(cfg_type: u8, next: u8, len: u8, offset: u32, length: u32, extra: Option<
 /// A virtio device as a PCI function.
 pub struct VirtioPci {
     core: VirtioCore,
-    pci: PciConfig,
-    sel: parking_lot::Mutex<Selectors>,
-}
-
-#[derive(Default)]
-struct Selectors {
-    device_features: u32,
-    driver_features: u32,
-    queue: u16,
+    pci: PciFunctionState,
 }
 
 impl VirtioPci {
+    /// A function on interrupt pin A.
     pub fn new(core: VirtioCore) -> Self {
+        Self::with_pin(core, PCI_INTA)
+    }
+
+    /// A function whose interrupt is on `pin` (1 = INTA .. 4 = INTD), for a
+    /// slot whose INTA line is taken by the board.
+    pub fn with_pin(core: VirtioCore, pin: u8) -> Self {
         let id = core.device_id() as u16;
         // The capability list starts at 0x40: common, notify, ISR, device.
         let mut caps = Vec::new();
@@ -83,12 +82,21 @@ impl VirtioPci {
             CLASS_COMM_OTHER,
             1,
             [Bar::Mem(BAR_SIZE), Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused, Bar::Unused],
-            PCI_INTA,
+            pin,
         )
         .with_capabilities(16, &caps);
-        // Subsystem: vendor and the virtio device ID, dword 11.
-        pci.write(11, ((id as u32) << 16) | VENDOR_ID as u32);
-        Self { core, pci, sel: Default::default() }
+        // Subsystem: vendor and the virtio device ID.
+        pci.set_subsystem_identity(((id as u32) << 16) | VENDOR_ID as u32);
+        // The function's DMA goes through the host bridge, where a bus
+        // address need not be the physical one: behind the Octane's Bridge a
+        // physical address below 1 GB is PCI-local space, and memory is
+        // reached through the direct windows. A driver that
+        // knows this flag (Linux) then gives the queue addresses its DMA
+        // mapping returns; without it Linux hands over physical addresses,
+        // which no bridge carries to memory. Not required: a driver that
+        // does not accept it is still taken.
+        core.offer(super::F_ACCESS_PLATFORM);
+        Self { core, pci: PciFunctionState::new(pci) }
     }
 
     pub fn core(&self) -> &VirtioCore {
@@ -97,7 +105,7 @@ impl VirtioPci {
 
     fn read_common(&self, off: u32) -> u32 {
         let c = &self.core;
-        let s = self.sel.lock();
+        let s = c.sel();
         let q = s.queue as usize;
         match off {
             0x00 => s.device_features,
@@ -130,7 +138,7 @@ impl VirtioPci {
     /// the `width`-byte number the device sees, not positioned in a dword.
     fn write_common(&self, off: u32, val: u32, width: usize) {
         let c = &self.core;
-        let mut s = self.sel.lock();
+        let mut s = c.sel();
         let q = s.queue as usize;
         let v = if width == 4 { val } else { val & ((1u32 << (width * 8)) - 1) };
         match (off, width) {
@@ -141,7 +149,7 @@ impl VirtioPci {
                 drop(s);
                 c.set_status(v as u8);
             }
-            (0x16, 2) => s.queue = v as u16,
+            (0x16, 2) => s.queue = v,
             (0x18, 2) => {
                 let n = if v <= super::queue::QUEUE_MAX as u32 { v as u16 } else { 0 };
                 c.with_queue(q, |qu| qu.size = n);
@@ -171,8 +179,8 @@ fn lanes(off: u32, width: usize, word: impl Fn(u32) -> u32) -> u32 {
     }
 }
 
-impl PciBusDevice for VirtioPci {
-    fn config(&self) -> &PciConfig {
+impl PciFunction for VirtioPci {
+    fn state(&self) -> &PciFunctionState {
         &self.pci
     }
 
@@ -208,12 +216,14 @@ impl PciBusDevice for VirtioPci {
         }
     }
 
-    fn connect_interrupt(&self, line: IrqLine) {
-        self.core.connect_interrupt(line);
-    }
-
-    fn connect_dma(&self, dma: Arc<dyn PciDma>) {
-        self.core.connect_dma(Arc::new(PciMemory(dma)));
+    /// The shared core drives the line and reaches memory through the bus.
+    fn attached(&self) {
+        if let Some(dma) = self.pci.dma() {
+            self.core.connect_dma(Arc::new(PciMemory(dma.clone())));
+        }
+        if let Some(line) = self.pci.irq() {
+            self.core.connect_interrupt(line.clone());
+        }
     }
 }
 
@@ -228,15 +238,11 @@ impl crate::traits::Device for VirtioPci {
     fn is_running(&self) -> bool {
         self.core.is_running()
     }
-    fn get_clock(&self) -> u64 {
-        0
-    }
 }
 
 impl Resettable for VirtioPci {
     fn power_on(&self) {
-        self.pci.reset();
-        *self.sel.lock() = Selectors::default();
+        self.pci.config().reset();
         self.core.power_on();
     }
 }
@@ -248,7 +254,7 @@ mod tests {
     use crate::dev::virtio::console::{Console, PortConfig};
     use crate::dev::virtio::{VecMemory, Waker, F_VERSION_1};
     use crate::irq::LevelProbe;
-    use crate::pci::PciDmaStatus;
+    use crate::pci::{PciDma, PciDmaStatus};
 
     struct Dma(Arc<VecMemory>);
     impl PciDma for Dma {
@@ -272,15 +278,23 @@ mod tests {
         let dev = Arc::new(VirtioPci::new(core));
         let mem = Arc::new(VecMemory::new(0x2_0000));
         let (probe, line) = LevelProbe::line();
-        dev.connect_dma(Arc::new(Dma(mem.clone())));
-        dev.connect_interrupt(line);
+        dev.state().connect_dma(Arc::new(Dma(mem.clone())));
+        dev.state().connect_irq(line);
+        dev.attached();
         (dev, mem, port, probe)
+    }
+
+    #[test]
+    fn subsystem_survives_a_reset() {
+        let (dev, ..) = rig();
+        dev.power_on();
+        assert_eq!(dev.state().config().read(11), (3 << 16) | 0x1af4);
     }
 
     #[test]
     fn header_and_capability_list() {
         let (dev, ..) = rig();
-        let c = dev.config();
+        let c = dev.state().config();
         assert_eq!(c.read(0), (0x1043 << 16) | 0x1af4);
         assert_eq!(c.read(2) >> 8, 0x07_80_00);
         assert_eq!(c.read(1) & 0x0010_0000, 0x0010_0000, "capability list present");
@@ -307,6 +321,25 @@ mod tests {
         // BAR size probe.
         c.write(4, 0xffff_ffff);
         assert_eq!(c.read(4), !(BAR_SIZE - 1));
+    }
+
+    /// The PCI transport offers ACCESS_PLATFORM (bit 33) beside VERSION_1,
+    /// and takes a driver that accepts it as well as one that does not.
+    #[test]
+    fn offers_access_platform() {
+        use crate::dev::virtio::F_ACCESS_PLATFORM;
+        for accept in [F_VERSION_1 | F_ACCESS_PLATFORM, F_VERSION_1] {
+            let (dev, ..) = rig();
+            let w = |off: u32, v: u32, n: usize| dev.bar_write(0, off, v, n);
+            let r = |off: u32, n: usize| dev.bar_read(0, off, n);
+            w(0x00, 1, 4); // device_feature_select = 1
+            assert_eq!(r(0x04, 4), ((F_VERSION_1 | F_ACCESS_PLATFORM) >> 32) as u32);
+            w(0x14, 3, 1);
+            w(0x08, 1, 4);
+            w(0x0c, (accept >> 32) as u32, 4);
+            w(0x14, 0xb, 1);
+            assert_eq!(r(0x14, 1) & 8, 8, "FEATURES_OK with {accept:#x}");
+        }
     }
 
     #[test]
@@ -347,6 +380,49 @@ mod tests {
         assert_eq!(r(ISR, 1), 1);
         assert!(!irq.level(), "reading the ISR clears it");
         assert_eq!(r(ISR, 1), 0);
+    }
+
+    /// A device saved after the driver sent one buffer, loaded into a fresh one, carries on
+    /// at the next ring slot: the second buffer is taken, the first not sent again.
+    #[test]
+    fn a_saved_queue_carries_on_where_the_driver_left_it() {
+        use crate::dev::virtio::GuestMemory;
+        use crate::traits::Saveable;
+        let (dev, mem, port, _irq) = rig();
+        let w = |dev: &VirtioPci, off: u32, v: u32, n: usize| dev.bar_write(0, off, v, n);
+        w(&dev, 0x14, 3, 1);
+        w(&dev, 0x08, 1, 4);
+        w(&dev, 0x0c, (F_VERSION_1 >> 32) as u32, 4);
+        w(&dev, 0x14, 0xb, 1);
+        w(&dev, 0x16, 1, 2);
+        for (off, v) in [(0x18, 8), (0x20, 0x1000), (0x28, 0x1200), (0x30, 0x1400), (0x1c, 1)] {
+            w(&dev, off, v, if off == 0x20 || off == 0x28 || off == 0x30 { 4 } else { 2 });
+        }
+        w(&dev, 0x14, 0xf, 1);
+        let send = |dev: &VirtioPci, mem: &VecMemory, slot: u16, data: &[u8]| {
+            let at = 0x1800 + 0x10 * slot as u64;
+            mem.write(at, data);
+            let mut d = [0u8; 16];
+            d[0..8].copy_from_slice(&at.to_le_bytes());
+            d[8..12].copy_from_slice(&(data.len() as u32).to_le_bytes());
+            mem.write(0x1000 + 16 * slot as u64, &d);
+            mem.write(0x1204 + 2 * slot as u64, &slot.to_le_bytes());
+            mem.write(0x1202, &(slot + 1).to_le_bytes());
+            w(dev, NOTIFY + NOTIFY_MULTIPLIER, 1, 2);
+        };
+        send(&dev, &mem, 0, b"one");
+        assert_eq!(port.take_tx(), b"one");
+        let saved = dev.core().save_state();
+
+        let (fresh, mem2, port2, _) = rig();
+        fresh.power_on();
+        let mut ram = vec![0u8; 0x2_0000];
+        mem.read(0, &mut ram);
+        mem2.write(0, &ram);
+        fresh.core().load_state(&saved).unwrap();
+        assert_eq!(fresh.core().status(), 0xf, "the driver's status is back");
+        send(&fresh, &mem2, 1, b"two");
+        assert_eq!(port2.take_tx(), b"two", "the next buffer is taken, the first not sent again");
     }
 
     #[test]

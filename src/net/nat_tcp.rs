@@ -125,7 +125,7 @@ impl NatEngine {
         let ends = Endpoints { guest_mac: client_mac, guest_ip: src_ip, guest_port: syn.sport(),
                                remote_ip: dst_ip, remote_port: dport };
         let to_gw = dst_ip == self.config.gateway_ip;
-        if dport == RSH_PORT && super::rsh::trace_enabled() {
+        if dport == RSH_PORT {
             // Where did this guest rsh go? "No trace from the built-in server"
             // usually means it never got the connection.
             let verdict = if to_gw && self.config.rsh_dir.is_some() {
@@ -135,7 +135,7 @@ impl NatEngine {
             } else {
                 "relayed to that address: it is not the gateway"
             };
-            eprintln!("iris: rsh: guest {}:{} -> {}:{}: {}", src_ip, syn.sport(), dst_ip, dport, verdict);
+            dlog!(LogModule::Net, "rsh: guest {}:{} -> {}:{}: {}", src_ip, syn.sport(), dst_ip, dport, verdict);
         }
         let backend = if to_gw && dport == TIME_PORT {
             Backend::Service(ServiceConn::new(Box::new(TimeService(super::services::rfc868_time()))))
@@ -146,7 +146,7 @@ impl NatEngine {
         } else {
             let (host_ip, host_port) = self.gateway_to_host(dst_ip, dport);
             dlog_dev!(LogModule::Net, "NAT TCP connect {}:{} → {}:{}", src_ip, syn.sport(), host_ip, host_port);
-            match HostConn::connect(SocketAddr::new(IpAddr::V4(host_ip), host_port)) {
+            match HostConn::connect(SocketAddr::new(IpAddr::V4(host_ip), host_port), &self.tx_wake) {
                 Ok(h) => Backend::Host(h),
                 Err(e) => {
                     dlog_dev!(LogModule::Net, "NAT TCP connect {}:{} failed: {}", host_ip, host_port, e);
@@ -166,7 +166,7 @@ impl NatEngine {
         let mut budget = self.queue_room();
         let mut side_connects = Vec::new();
         for conn in self.tcp_nat.values_mut() {
-            let out = conn.poll(gw_mac, budget);
+            let out = conn.poll(gw_mac, budget, &self.events);
             budget = budget.saturating_sub(out.len());
             frames.extend(out);
             // A service (rsh) may have just asked for a connection back to the guest.
@@ -200,10 +200,8 @@ impl NatEngine {
         };
         dlog_dev!(LogModule::Net, "NAT TCP side connection {}:{} → guest {}:{}",
                   main.remote_ip, sport, main.guest_ip, side.guest_port);
-        if super::rsh::trace_enabled() {
-            eprintln!("iris: rsh: connecting back to guest {}:{} (stderr) from {}:{}",
-                      main.guest_ip, side.guest_port, main.remote_ip, sport);
-        }
+        dlog!(LogModule::Net, "rsh: connecting back to guest {}:{} (stderr) from {}:{}",
+              main.guest_ip, side.guest_port, main.remote_ip, sport);
         let ends = Endpoints { guest_port: side.guest_port, remote_port: sport, ..main };
         let conn = TcpConn::open(ends, Backend::Service(ServiceConn::new(side.service)));
         let syn = conn.syn(self.config.gateway_mac);
@@ -213,7 +211,14 @@ impl NatEngine {
 
     /// Open a connection toward the guest for an accepted forward.
     pub(super) fn tcp_open_to_guest(&mut self, ends: Endpoints, stream: std::net::TcpStream) {
-        let conn = TcpConn::open(ends, Backend::Host(HostConn::connected(stream)));
+        let host = match HostConn::connected(stream, &self.tx_wake) {
+            Ok(h) => h,
+            Err(e) => {
+                dlog_dev!(LogModule::Net, "NAT FWD TCP: cannot watch the accepted socket: {}", e);
+                return;
+            }
+        };
+        let conn = TcpConn::open(ends, Backend::Host(host));
         let syn = conn.syn(self.config.gateway_mac);
         self.tcp_nat.insert((u32::from(ends.remote_ip), ends.remote_port, ends.guest_port), conn);
         self.send(syn);

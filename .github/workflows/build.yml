@@ -8,6 +8,13 @@
 # behind as workflow artifacts. Run it by hand (Actions > Build > Run workflow)
 # to check that a branch builds everywhere without publishing anything.
 #
+# The boot-test job then boots every IRIX image on the Linux, macOS and Windows
+# CLI builds: a platform x irix matrix, each image listed once and pinned by URL
+# and sha256. IRIX 5.3 boots once on the serial console and once on the
+# graphics console, each against a golden screenshot of its login; so do IRIX
+# 6.5.22 and 6.5.30. The 6.5.30 image is an O2, which boots on its built-in
+# PROM like the others.
+#
 # Runner images are pinned: a glibc-linked Linux binary needs at least the
 # build host's glibc, so ubuntu-24.04 decides which distros our packages run on,
 # and macos-26 keeps the macOS job off GitHub's moving `macos-latest`.
@@ -25,15 +32,16 @@ on:
         description: Commit to build
         type: string
         required: true
+      # Empty builds the set scripts/dist/lib.sh ships.
       gui_features:
         type: string
-        required: true
+        default: ""
       cli_features:
         type: string
-        required: true
+        default: ""
       macos_runner:
         type: string
-        default: macos-26
+        default: &macos_runner macos-26
       require_notarization:
         description: Fail the macOS job instead of shipping an unnotarized app
         type: boolean
@@ -41,14 +49,14 @@ on:
   workflow_dispatch:
     inputs:
       gui_features:
-        description: iris-gui features
-        default: iris/lightning,iris/jitv2,iris/gpujit,iris/idle-pause,hostgl
+        description: Desktop app features (empty for the shipping set in scripts/dist/lib.sh)
+        default: ""
       cli_features:
-        description: iris and iris-ci features
-        default: lightning,jitv2,gpujit,idle-pause,hostgl
+        description: iris and iris-ci features (empty for the shipping set in scripts/dist/lib.sh)
+        default: ""
       macos_runner:
         description: macOS runner image
-        default: macos-26
+        default: *macos_runner
 
 permissions:
   contents: read
@@ -59,11 +67,14 @@ env:
   # what it downloads, so tracking main keeps the two in step; set a commit SHA
   # here to hold back an upstream change.
   ANYLINUX_REF: refs/heads/main
+  # libchdman-rs downloads a prebuilt archive from GitHub releases at build
+  # time and fails the build if the download does. Compile from source then.
+  LIBCHDMAN_PREBUILT_FALLBACK: "1"
 
 jobs:
   version:
     name: Version
-    runs-on: ubuntu-24.04
+    runs-on: &ubuntu ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
       ref: ${{ steps.v.outputs.ref }}
@@ -80,6 +91,9 @@ jobs:
           echo "ref=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "Building \`$VERSION\` from \`$(git rev-parse --short HEAD)\`" >> "$GITHUB_STEP_SUMMARY"
 
+  # The Windows app is the native Win32 one (iris-win32,
+  # iris-gui/frontends/win32), on x64 and arm64; the egui iris-gui.exe is no
+  # longer built for Windows. package-windows.sh fails if it finds its way in.
   windows:
     name: Windows (${{ matrix.arch }})
     needs: version
@@ -88,7 +102,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   target: x86_64-pc-windows-msvc,  runner: windows-latest }
+          - { arch: x64,   target: x86_64-pc-windows-msvc,  runner: &windows windows-latest }
           - { arch: arm64, target: aarch64-pc-windows-msvc, runner: windows-11-arm }
     steps:
       - uses: actions/checkout@v5
@@ -97,12 +111,12 @@ jobs:
       - name: Toolchain
         shell: bash
         run: rustup show && rustup target add ${{ matrix.target }}
+      # Registry and git only: release `target` trees overflow the cache quota.
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: dist-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: dist-${{ matrix.target }}-
       - name: Install Inno Setup
@@ -121,27 +135,110 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
-  macos:
-    name: macOS (universal)
+  # Each macOS architecture builds on its own runner, at the same time, like
+  # the Windows and Linux matrices; `macos` below glues the two slices into
+  # universal binaries and signs, notarizes and packages them. x86_64 is
+  # cross-compiled on the arm64 runner, as it always was. The macOS app is the
+  # native AppKit one ("IRIS.app", iris-gui/frontends/appkit); the
+  # egui IRIS.app is no longer built for macOS.
+  macos-build:
+    name: macOS build (${{ matrix.arch }})
     needs: version
     runs-on: ${{ inputs.macos_runner || 'macos-26' }}
-    # Two slices of three binaries plus three notarization round trips. The
-    # ceiling leaves room for an Apple-side queue without hiding a hang.
-    timeout-minutes: 150
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { arch: arm64,  target: aarch64-apple-darwin }
+          - { arch: x86_64, target: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.version.outputs.ref }}
       - name: Toolchain
-        run: rustup show && rustup target add aarch64-apple-darwin x86_64-apple-darwin
+        run: rustup show && rustup target add ${{ matrix.target }}
+      # Only macOS caches `target`: its build is the slowest, and a hit pays.
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: dist-macos-universal-${{ hashFiles('**/Cargo.toml') }}
-          restore-keys: dist-macos-universal-
+          key: dist-macos-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: dist-macos-${{ matrix.target }}-
+      # The version is compiled into the binaries, so it must match the one
+      # the packaging job stamps on the file names.
+      - name: Build
+        run: >
+          scripts/dist/package-macos.sh --build-only
+          --target ${{ matrix.target }}
+          --version "${{ needs.version.outputs.version }}"
+          --gui-features "${{ inputs.gui_features }}"
+          --cli-features "${{ inputs.cli_features }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-slice-${{ matrix.target }}
+          path: |
+            target/${{ matrix.target }}/release/iris-appkit
+            target/${{ matrix.target }}/release/iris
+            target/${{ matrix.target }}/release/iris-ci
+          if-no-files-found: error
+          retention-days: 1
+
+  # The iPad app (iris-gui/frontends/uikit), built for the iOS simulator and
+  # signed ad hoc: proof that the core and the shell still build for iOS.
+  # Nothing is published from it, and it cannot hold up a release. A device
+  # or App Store build needs a team's signing identity and profile
+  # (bundle.sh --sign ... --provisioning-profile ... --ipa).
+  ios:
+    name: iPad app (simulator build)
+    needs: version
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    timeout-minutes: 90
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      - name: Toolchain
+        run: rustup show && rustup target add aarch64-apple-ios aarch64-apple-ios-sim
+      - name: Build
+        run: iris-gui/frontends/uikit/scripts/bundle.sh --sim --iphone --out dist/ios-sim
+      - name: Pack
+        run: cd dist/ios-sim && /usr/bin/zip -qry IRIS-ipad-simulator.zip IRIS.app
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ios-simulator-app
+          path: dist/ios-sim/IRIS-ipad-simulator.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  macos:
+    name: macOS (universal)
+    needs: [version, macos-build]
+    runs-on: ${{ inputs.macos_runner || 'macos-26' }}
+    # Three notarization round trips, each retrying a dropped connection. The
+    # ceiling leaves room for an Apple-side queue without hiding a hang.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+      # Each slice into the target/ directory --skip-build packages from.
+      # Artifacts drop the executable bit, so put it back.
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-slice-aarch64-apple-darwin
+          path: target/aarch64-apple-darwin/release
+      - uses: actions/download-artifact@v8
+        with:
+          name: macos-slice-x86_64-apple-darwin
+          path: target/x86_64-apple-darwin/release
+      - name: Check the slices
+        run: |
+          chmod +x target/*-apple-darwin/release/{iris-appkit,iris,iris-ci}
+          lipo -info target/*-apple-darwin/release/{iris-appkit,iris,iris-ci}
 
       # Signing and notarization switch on when the secrets exist. Without
       # them the app is signed ad hoc and Gatekeeper warns on first launch.
@@ -182,7 +279,7 @@ jobs:
             echo "$APP_STORE_CONNECT_PRIVATE_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
           fi
 
-      - name: Build, sign, notarize and package
+      - name: Sign, notarize and package
         env:
           MACOS_SIGN_IDENTITY: ${{ steps.signing.outputs.identity }}
           # API key notarization (preferred; the same key the App Store
@@ -195,7 +292,8 @@ jobs:
           NOTARY_TEAM_ID: ${{ secrets.MACOS_TEAM_ID }}
           REQUIRE_NOTARIZATION: ${{ inputs.require_notarization && '1' || '0' }}
         run: >
-          scripts/dist/package-macos.sh
+          scripts/dist/package-macos.sh --skip-build
+          --target aarch64-apple-darwin
           --version "${{ needs.version.outputs.version }}"
           --gui-features "${{ inputs.gui_features }}"
           --cli-features "${{ inputs.cli_features }}"
@@ -220,8 +318,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   target: x86_64-unknown-linux-gnu,  runner: ubuntu-24.04 }
-          - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - &linux_x64   { arch: x64,   target: x86_64-unknown-linux-gnu,  runner: *ubuntu }
+          - &linux_arm64 { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
     steps:
       - uses: actions/checkout@v5
         with:
@@ -230,18 +328,19 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y pkg-config clang libclang-dev libasound2-dev libgtk-3-dev \
+            libgtk-4-dev libadwaita-1-dev \
             libssl-dev libv4l-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
             libxkbcommon-dev libwayland-dev libgl-dev dpkg-dev liblzma-dev rpm zstd
       - name: Toolchain and packagers
         run: |
           rustup show
           cargo install --locked cargo-deb cargo-generate-rpm
+      # Registry and git only: release `target` trees overflow the cache quota.
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: dist-${{ matrix.target }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: dist-${{ matrix.target }}-
       - name: Build and package
@@ -266,8 +365,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { arch: x64,   target: x86_64-unknown-linux-gnu,  runner: ubuntu-24.04 }
-          - { arch: arm64, target: aarch64-unknown-linux-gnu, runner: ubuntu-24.04-arm }
+          - *linux_x64
+          - *linux_arm64
     steps:
       # git first, so checkout makes a real clone (build.rs reads the commit).
       - name: git
@@ -277,12 +376,12 @@ jobs:
           ref: ${{ needs.version.outputs.ref }}
       - name: Trust the checkout
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # Registry and git only: release `target` trees overflow the cache quota.
       - uses: actions/cache@v5
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            target
           key: dist-appimage-${{ matrix.arch }}-${{ hashFiles('**/Cargo.toml') }}
           restore-keys: dist-appimage-${{ matrix.arch }}-
       - name: Build and bundle
@@ -304,7 +403,7 @@ jobs:
   riscv64:
     name: Linux riscv64 (cross)
     needs: version
-    runs-on: ubuntu-24.04
+    runs-on: *ubuntu
     container: debian:trixie
     env:
       # The container runs as root but Actions sets HOME=/github/home; rustup
@@ -330,6 +429,7 @@ jobs:
             ca-certificates curl xz-utils git pkg-config file rpm zstd \
             build-essential crossbuild-essential-riscv64 clang libclang-dev llvm \
             libasound2-dev:riscv64 libgtk-3-dev:riscv64 libssl-dev:riscv64 libv4l-dev:riscv64 \
+            libgtk-4-dev:riscv64 libadwaita-1-dev:riscv64 \
             libxcb-render0-dev:riscv64 libxcb-shape0-dev:riscv64 libxcb-xfixes0-dev:riscv64 \
             libxkbcommon-dev:riscv64 libwayland-dev:riscv64 libgl-dev:riscv64
       - uses: actions/checkout@v5
@@ -362,11 +462,120 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Boots a stock IRIX install with `iris-ci boot-test`, one matrix entry per
+  # image; see clanker/testing/ci-unattended-irix-boot.md. Publishing waits on it.
+  boot-test:
+    name: Boot test (${{ matrix.platform.os }}-${{ matrix.platform.arch }}, IRIX ${{ matrix.irix.version }})
+    needs: [version, windows, macos, linux]
+    runs-on: ${{ matrix.platform.runner }}
+    # Worst case, every wait running out on both boots, is about 2540 s. Every
+    # image makes both boots, so every image has that bound.
+    timeout-minutes: 50
+    env:
+      VER: ${{ needs.version.outputs.version }}
+      # Per boot. The graphical login appeared within 80 s on all three
+      # runners in the 2026-11-09 nightly, the one run there is so far.
+      BOOT_TIMEOUT: 600
+    strategy:
+      fail-fast: false
+      # Every host boots every image: platform x irix. Each image is listed once.
+      # A job boots one image, so the limit above is per image, not per matrix.
+      matrix:
+        platform:
+          - { os: linux,   arch: x64,       runner: *ubuntu }
+          - { os: macos,   arch: universal, runner: "${{ inputs.macos_runner || 'macos-26' }}" }
+          - { os: windows, arch: x64,       runner: *windows }
+        # Stock installs on origami-dist. Each path carries the first eight hex
+        # digits of the file's sha256, so a rebuilt disk is a new URL. To rotate
+        # one, change its url and sha256 together (and the golden for 5.3).
+        irix:
+          # Stock IRIX 5.3 Indy install, 222 MB. No steps file: boot-test's
+          # built-in one checks serial and graphics against the built-in golden.
+          - { version: "5.3", url: "https://origami-dist.irix.fans/irix/5.3/indy-uber-ad5c07c6.chd", sha256: ad5c07c61c6e4f64eb3c864e3af501a3ffe13f5dead40102fd4322ca31dd02b5, steps: "" }
+          # IRIX 6.5.22 Indy install, 868 MB, with the audio driver in its kernel.
+          # The install ran without the HAL2 audio card, so its kernel had no
+          # driver for it; this image was booted once with the card present, so
+          # the kernel was rebuilt with the driver and written out. Its graphics
+          # login is matched against scripts/boot-goldens/indy-irix6522.png,
+          # captured from the earlier install.
+          - { version: "6.5.22", url: "https://origami-dist.irix.fans/irix/6.5.22/indy-uber-f83b5c1e.chd", sha256: f83b5c1e794c9aedbc68fdb1855367eedd3793796fa81fc71cdd16cf81b74dfd, steps: tests/irix/boot-irix65.toml }
+          # Stock IRIX 6.5.30 O2 install, 879 MB, on the O2's built-in PROM. Its
+          # graphics login is matched against scripts/boot-goldens/o2-irix6530.png.
+          # The others leave machine empty and boot an Indy.
+          - { version: "6.5.30", url: "https://origami-dist.irix.fans/irix/6.5.30/o2-uber-1ee192e6.chd", sha256: 1ee192e6fb32801f88a153cac7d6915ae9c3197b7b32a4aee12ffefd79ada804, steps: tests/irix/boot-irix6530-o2.toml, machine: o2_ip32 }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.version.outputs.ref }}
+
+      - name: Download the CLI build
+        uses: actions/download-artifact@v8
+        with:
+          name: dist-${{ matrix.platform.os }}-${{ matrix.platform.arch }}
+          path: dist
+
+      - name: Unpack the CLI build
+        run: |
+          mkdir -p core
+          if [ "${{ matrix.platform.os }}" = windows ]; then
+            7z x -ocore "dist/IRIS-cli-windows-${{ matrix.platform.arch }}-${VER}.zip"
+          else
+            tar -C core -xzf "dist/IRIS-cli-${{ matrix.platform.os }}-${{ matrix.platform.arch }}-${VER}.tar.gz"
+          fi
+          ls -la core
+
+      # The CLI links libGL through the hostgl feature.
+      - name: Install runtime libraries
+        if: ${{ matrix.platform.os == 'linux' }}
+        run: sudo apt-get update && sudo apt-get install -y libasound2t64 libgl1
+
+      # No Actions cache: the repository's 10 GB quota is already full of Rust
+      # caches, so the image would be evicted before the next night.
+      - name: Download the disk image
+        run: |
+          mkdir -p boot-image
+          curl -fL --retry 3 --retry-delay 10 -o boot-image/disk.chd "${{ matrix.irix.url }}"
+          # shasum first, as scripts/build-manifest.sh does: macOS ships a BSD
+          # sha256sum whose -c does not read a GNU check line from stdin.
+          got=$({ shasum -a 256 2>/dev/null || sha256sum; } < boot-image/disk.chd | cut -d' ' -f1)
+          if [ "$got" != "${{ matrix.irix.sha256 }}" ]; then
+            echo "::error::boot-image/disk.chd sha256 $got, expected ${{ matrix.irix.sha256 }}"
+            exit 1
+          fi
+          ls -la boot-image
+
+      - name: Boot IRIX ${{ matrix.irix.version }}
+        run: core/iris-ci boot-test boot-image/disk.chd ${{ matrix.irix.steps && format('--steps {0}', matrix.irix.steps) || '' }} ${{ matrix.irix.machine && format('--machine {0}', matrix.irix.machine) || '' }} --out boot-test --timeout "$BOOT_TIMEOUT"
+
+      # boot-test writes each check as a JUnit case, so a failed run is
+      # annotated with the check that failed.
+      - uses: mikepenz/action-junit-report@a16be3a69023e9bd7e748ede768b3282ea7b30ce  # v6.7.1
+        if: ${{ always() }}
+        with:
+          report_paths: boot-test/boot-test.xml
+          annotate_only: true
+
+      # Named boot-test-*, so the publish jobs' dist-* download leaves it out.
+      - name: Upload the boot test results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: boot-test-${{ matrix.platform.os }}-${{ matrix.platform.arch }}-irix${{ matrix.irix.version }}
+          path: |
+            boot-test/*.png
+            boot-test/*.log
+            boot-test/boot-test.toml
+            boot-test/boot-test.xml
+          if-no-files-found: warn
+
   # Everything the downloads table links to must exist before anyone publishes.
   check:
     name: Check the release files
     needs: [version, windows, macos, linux, appimage, riscv64]
-    runs-on: ubuntu-24.04
+    runs-on: *ubuntu
     steps:
       - uses: actions/checkout@v5
         with:

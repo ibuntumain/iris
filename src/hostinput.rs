@@ -434,43 +434,64 @@ impl HostInput {
     pub fn type_text(&self, text: &str) -> usize {
         text.chars().filter(|&ch| match crate::keysym::char_key(ch) {
             Some((k, shifted)) => {
-                if shifted { self.key(KeyCode::ShiftLeft, true); }
-                self.key(k, true);
-                self.key(k, false);
-                if shifted { self.key(KeyCode::ShiftLeft, false); }
+                if shifted { self.ps2.push_kb_us(KeyCode::ShiftLeft, true); }
+                self.ps2.push_kb_us(k, true);
+                self.ps2.push_kb_us(k, false);
+                if shifted { self.ps2.push_kb_us(KeyCode::ShiftLeft, false); }
                 true
             }
             None => self.ps2.type_char(ch),
         }).count()
     }
 
-    /// A fresh frame, tight, with its size.
-    pub fn frame(&self) -> Result<(usize, usize, Vec<u32>), String> {
-        let d = self.display.as_ref().ok_or("no display (headless)")?;
+    /// A frame, tight, with its size, and whether it is fresh: false when the
+    /// board did not compose a new one within 250 ms, so it is the last one
+    /// it did.
+    pub fn frame(&self) -> Result<(usize, usize, Vec<u32>, bool), String> {
+        let d = self.display.as_ref().ok_or("no display (no graphics board)")?;
+        let fresh = crate::gfx_display::wait_fresh_frame(&**d, Duration::from_millis(250));
         let mut px = Vec::new();
-        let (w, h, _) = crate::gfx_display::fresh_frame(&**d, &mut px, Duration::from_millis(250))
-            .ok_or("the display has no video mode yet")?;
-        Ok((w, h, px))
+        let (w, h, _) = crate::gfx_display::copy_frame(&**d, &mut px).ok_or("the display has no video mode yet")?;
+        Ok((w, h, px, fresh))
     }
 
     /// Wait until the screen has not changed for `quiet`, at most `timeout`.
-    /// Returns whether it settled.
+    /// Returns whether it settled. Only fresh frames count: an old frame
+    /// repeats whatever the guest draws.
     pub fn wait_still(&self, quiet: Duration, timeout: Duration) -> Result<bool, String> {
         let start = Instant::now();
-        let mut last = self.frame()?;
+        let mut last = None;
         let mut since = Instant::now();
         while start.elapsed() < timeout {
-            std::thread::sleep(Duration::from_millis(50));
-            let f = self.frame()?;
-            if f != last {
-                last = f;
-                since = Instant::now();
-            } else if since.elapsed() >= quiet {
-                return Ok(true);
+            let (w, h, px, fresh) = self.frame()?;
+            if fresh {
+                if last.as_ref() != Some(&(w, h, px.clone())) {
+                    last = Some((w, h, px));
+                    since = Instant::now();
+                } else if since.elapsed() >= quiet {
+                    return Ok(true);
+                }
             }
+            std::thread::sleep(Duration::from_millis(50));
         }
         Ok(false)
     }
+}
+
+/// blake3 of a frame: width and height as little-endian `u32`s, then each
+/// pixel's red, green and blue bytes.
+fn frame_hash(w: usize, h: usize, px: &[u32]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(w as u32).to_le_bytes());
+    hasher.update(&(h as u32).to_le_bytes());
+    let rgb: Vec<u8> = px.iter().flat_map(|p| [*p as u8, (*p >> 8) as u8, (*p >> 16) as u8]).collect();
+    hasher.update(&rgb);
+    hasher.finalize().to_hex().to_string()
+}
+
+/// What a reply adds when its frame is not a fresh one.
+fn stale_note(fresh: bool) -> &'static str {
+    if fresh { "" } else { " (an old frame: the display composed no new one in 250 ms)" }
 }
 
 /// A hotspot is inside its glyph, give or take how far the board draws the
@@ -481,31 +502,8 @@ fn hotspot_plausible(c: &HwCursor, (hx, hy): (i32, i32)) -> bool {
     (-8..size + 8).contains(&hx) && (-8..size + 8).contains(&hy)
 }
 
-/// Save tight `0xAABBGGRR` pixels (row length `w`) as an RGB PNG, cropped to
-/// `crop` (x, y, w, h) when given.
-pub fn save_png(path: &str, px: &[u32], w: usize, h: usize, crop: Option<(usize, usize, usize, usize)>) -> Result<(usize, usize), String> {
-    let (cx, cy, cw, ch) = crop.unwrap_or((0, 0, w, h));
-    if cw == 0 || ch == 0 || cx + cw > w || cy + ch > h {
-        return Err(format!("crop {cx},{cy} {cw}x{ch} is outside the {w}x{h} screen"));
-    }
-    let mut rgb = Vec::with_capacity(cw * ch * 3);
-    for y in cy..cy + ch {
-        for &p in &px[y * w + cx..y * w + cx + cw] {
-            rgb.extend_from_slice(&[p as u8, (p >> 8) as u8, (p >> 16) as u8]);
-        }
-    }
-    let tmp = format!("{path}.tmp");
-    {
-        let f = std::fs::File::create(&tmp).map_err(|e| format!("{path}: {e}"))?;
-        let mut enc = png::Encoder::new(std::io::BufWriter::new(f), cw as u32, ch as u32);
-        enc.set_color(png::ColorType::Rgb);
-        enc.set_depth(png::BitDepth::Eight);
-        let mut wr = enc.write_header().map_err(|e| e.to_string())?;
-        wr.write_image_data(&rgb).map_err(|e| e.to_string())?;
-    }
-    std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))?;
-    Ok((cw, ch))
-}
+pub use crate::disp::save_png;
+
 
 fn parse_button(s: Option<&&str>) -> Result<u8, String> {
     Ok(match s.copied().unwrap_or("left") {
@@ -520,7 +518,7 @@ fn num<T: std::str::FromStr>(args: &[&str], i: usize, what: &str) -> Result<T, S
     args.get(i).ok_or(format!("missing {what}"))?.parse().map_err(|_| format!("bad {what} '{}'", args[i]))
 }
 
-const SCREEN_HELP: &str = "screen info | screen cursor | screen shot <file.png> [x y w h] | screen pix <x> <y> | screen wait [quiet_ms] [timeout_ms]";
+const SCREEN_HELP: &str = "screen info | screen cursor | screen shot <file.png> [x y w h] | screen pix <x> <y> | screen hash | screen wait [quiet_ms] [timeout_ms]";
 const PTR_HELP: &str = "ptr pos | ptr move <x> <y> | ptr click <x> <y> [left|middle|right] [count] | ptr down|up [button] | ptr drag <x1> <y1> <x2> <y2> [button] | ptr rel <dx> <dy> | ptr calibrate";
 const KEY_HELP: &str = "key <name>[+<name>...] [down|up] | key type <text> | key names";
 
@@ -529,7 +527,6 @@ impl crate::traits::Device for HostInput {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         vec![
@@ -579,19 +576,24 @@ impl crate::traits::Device for HostInput {
                 let crop = if args.len() >= 6 {
                     Some((num(args, 2, "x")?, num(args, 3, "y")?, num(args, 4, "w")?, num(args, 5, "h")?))
                 } else { None };
-                let (fw, fh, px) = self.frame()?;
+                let (fw, fh, px, fresh) = self.frame()?;
                 let (cw, ch) = save_png(path, &px, fw, fh, crop)?;
-                out(&mut w, format!("saved {path} {cw}x{ch} (screen {fw}x{fh})"));
+                out(&mut w, format!("saved {path} {cw}x{ch} (screen {fw}x{fh}){}", stale_note(fresh)));
                 Ok(())
             }
             ("screen", "pix") => {
                 let (x, y): (usize, usize) = (num(args, 1, "x")?, num(args, 2, "y")?);
-                let (fw, fh, px) = self.frame()?;
+                let (fw, fh, px, fresh) = self.frame()?;
                 if x >= fw || y >= fh {
                     return Err(format!("{x},{y} is outside the {fw}x{fh} screen"));
                 }
                 let p = px[y * fw + x];
-                out(&mut w, format!("{x},{y} = {:02x}{:02x}{:02x}", p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff));
+                out(&mut w, format!("{x},{y} = {:02x}{:02x}{:02x}{}", p & 0xff, (p >> 8) & 0xff, (p >> 16) & 0xff, stale_note(fresh)));
+                Ok(())
+            }
+            ("screen", "hash") => {
+                let (fw, fh, px, fresh) = self.frame()?;
+                out(&mut w, format!("{} {fw}x{fh}{}", frame_hash(fw, fh, &px), stale_note(fresh)));
                 Ok(())
             }
             ("screen", "wait") => {
@@ -698,6 +700,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn synthetic_text_keeps_us_mapping_on_every_host_keyboard_shape() {
+        use crate::config::KeyboardLayout;
+        use crate::traits::Device;
+
+        for layout in KeyboardLayout::ALL {
+            for set in 1..=3 {
+                let ps2 = Arc::new(Ps2Controller::new(None));
+                ps2.set_layout(layout);
+                ps2.start();
+                // Select the scan set, make/break/typematic mode, and scanning.
+                for byte in [0xf0, set, 0xfa, 0xf4] { ps2.write_to(byte, false); }
+                let drain = || std::iter::from_fn(|| ps2.pop_from(false)).collect::<Vec<_>>();
+                drain();
+                let input = HostInput::new(None, ps2.clone());
+                assert_eq!(input.type_text("\\|"), 2);
+                let (slash, shift, release) = match set {
+                    1 => (0x2b, 0x2a, vec![0xab]),
+                    2 => (0x5d, 0x12, vec![0xf0, 0x5d]),
+                    _ => (0x5c, 0x12, vec![0xf0, 0x5c]),
+                };
+                let mut expected = vec![slash];
+                expected.extend_from_slice(&release);
+                expected.extend_from_slice(&[shift, slash]);
+                expected.extend_from_slice(&release);
+                expected.extend(if set == 1 { vec![shift | 0x80] } else { vec![0xf0, shift] });
+                assert_eq!(drain(), expected, "typed text: {layout:?}, set {set}");
+                input.key(KeyCode::Backslash, true);
+                input.key(KeyCode::Backslash, false);
+                let physical = if set == 3 && layout != KeyboardLayout::Ansi {
+                    vec![0x53, 0xf0, 0x53]
+                } else {
+                    let mut keys = vec![slash];
+                    keys.extend_from_slice(&release);
+                    keys
+                };
+                assert_eq!(drain(), physical, "physical key: {layout:?}, set {set}");
+            }
+        }
+    }
+
+    #[test]
     fn tip_and_shape() {
         let mut mask = vec![0u64; 32];
         mask[2] = 0b1100;
@@ -708,6 +751,45 @@ mod tests {
         other[4] = 1;
         let d = HwCursor { x: 0, y: 0, size: 32, mask: other };
         assert_ne!(c.shape_key(), d.shape_key());
+    }
+
+    /// A board that composes no new frame says nothing about whether the
+    /// screen is still: the old frame repeats however the guest draws, so
+    /// `screen wait` must not call that settled.
+    #[test]
+    fn a_screen_that_composes_no_frame_is_not_still() {
+        let display: Arc<dyn GfxDisplay> = Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, true));
+        let hi = HostInput::new(Some(display), Arc::new(Ps2Controller::new(None)));
+        assert!(!hi.wait_still(Duration::from_millis(1), Duration::from_millis(600)).unwrap());
+        let display: Arc<dyn GfxDisplay> = Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false));
+        let hi = HostInput::new(Some(display), Arc::new(Ps2Controller::new(None)));
+        assert!(hi.wait_still(Duration::from_millis(1), Duration::from_secs(5)).unwrap(), "a composed, unchanging screen is still");
+    }
+
+    /// Equal frames hash equal and one changed pixel changes the hash.
+    #[test]
+    fn screen_hash_follows_the_pixels() {
+        struct Out(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for Out {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> { self.0.lock().unwrap().extend_from_slice(b); Ok(b.len()) }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        std::thread::Builder::new().stack_size(64 * 1024 * 1024).spawn(|| {
+            let display = Arc::new(crate::gfx_display::testing::FakeDisplay::new(4, 2, false));
+            let hi = HostInput::new(Some(display.clone() as Arc<dyn GfxDisplay>), Arc::new(Ps2Controller::new(None)));
+            let hash = || {
+                let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+                crate::traits::Device::execute_command(&hi, "screen", &["hash"], Box::new(Out(buf.clone()))).unwrap();
+                let text = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+                text.split_whitespace().next().unwrap().to_string()
+            };
+            let first = hash();
+            assert_eq!(first.len(), 64);
+            assert_eq!(hash(), first, "an unchanged screen hashes the same");
+            display.screen().lock().rgba[crate::disp::FB_STRIDE + 1] ^= 0x01;
+            assert_ne!(hash(), first, "one changed pixel changes it");
+            assert_ne!(frame_hash(4, 2, &[0; 8]), frame_hash(2, 4, &[0; 8]), "the size is part of the hash");
+        }).unwrap().join().unwrap();
     }
 
     #[test]

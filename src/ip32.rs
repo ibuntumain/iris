@@ -23,20 +23,11 @@ use crate::dev::mace::Mace;
 use crate::traits::{BusDevice, BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR};
 
 // ── IP32 physical map ───────────────────────
-/// RAM base.
-///
-/// **Not zero.** The PROM's SizeMEM writes its probe patterns at `base + 0`,
-/// `+0x01fffff8`, `+0x02000000` and `+0x07fffff8`, and the physical address
-/// those land on is 0x40000000 — visible as the target of the `sd` at
-/// 0xbfc05c9c. This is the "RAM at a non-zero base address" the O2 is known
-/// for, and it collides with what NetBSD's `macereg.h` calls `MACE_PCI_NATIVE_VIEW`;
-/// main memory wins that address, so the PCI window is not mapped here.
-pub const RAM_BASE: u32 = 0x4000_0000;
-/// CRIME: memory controller, interrupt controller and video DMA.
-pub const CRIME_BASE: u32 = 0x1400_0000;
-pub const CRIME_SIZE: u32 = 0x0000_1000;
 /// GBE, the graphics back end, which scans the frame buffer out of RAM
 /// (`crate::dev::o2gfx::Gbe`).
+// The addresses CRIME decodes itself are defined with it.
+pub use crate::dev::crime::addr::{CRIME_BASE, CRIME_RE_BASE, CRIME_RE_SIZE, CRIME_SIZE, LOW_ALIAS_SIZE, RAM_BASE, RAM_WINDOW_SIZE};
+
 pub const GBE_BASE: u32 = 0x1600_0000;
 pub const GBE_SIZE: u32 = 0x0010_0000;
 /// VICE, the video and image compression engine.
@@ -87,10 +78,6 @@ pub const MACE_UST_MSC_SIZE: u32 = 0x0001_0000;
 pub const MACEPCI_BASE: u32 = MACE_BASE + 0x0008_0000;
 pub const MACEPCI_SIZE: u32 = 0x0001_0000;
 
-/// CRIME's rendering-engine block (`crate::dev::o2gfx::CrimeRe`). NetBSD's
-/// `crmfb` maps exactly `0x15000000, 0x6000` for this.
-pub const CRIME_RE_BASE: u32 = 0x1500_0000;
-pub const CRIME_RE_SIZE: u32 = 0x0000_6000;
 
 /// Low memory aliases the base of RAM.
 ///
@@ -122,8 +109,36 @@ pub use crate::dev::mace_uart::*;
 pub use crate::dev::ns16550::*;
 pub use crate::dev::mace_id::*;
 
+use crate::pci::{DevFn, IntxRouting, PCI_INTA};
+use crate::topology::MachineSlotKind;
 
-pub const RAM_WINDOW_SIZE: u32 = 8 * 128 * 1024 * 1024;
+/// MACE's PCI bus 0; the outputs are CRIME inputs. Source: the MACE
+/// specification (Tables 85 and 87, pp. 164 and 166; Table 90, p. 179), which
+/// gives the routing the software uses. No published document shows how the
+/// board connects INTB-D of the option slot. The Adaptec buses are wide, but
+/// stay at ids 1-7 until they are widened on purpose.
+pub static PCI0_ROUTING: IntxRouting = IntxRouting {
+    devices: 32,
+    irqs: 16,
+    intx: &[
+        (1, [Some(8), None, None, None]),                // internal SCSI
+        (2, [Some(9), None, None, None]),                // external SCSI
+        (3, [Some(10), Some(13), Some(14), Some(15)]),   // INTB-D shared
+        // The specification routes device 4; no O2 board populates it. Using
+        // it for virtio-serial is iris's choice of a spare number, not
+        // hardware use.
+        (4, [Some(11), None, None, None]),
+    ],
+    board_irqs: &[],
+};
+
+/// The O2 system board's PCI devices.
+pub(crate) const PCI0_SLOTS: &[(u8, MachineSlotKind, Option<&str>)] = &[
+    (IP32_SCSI_SLOT, MachineSlotKind::ScsiBus { part: "aic7880", ids: 7 }, None),
+    (IP32_SCSI_SLOT_B, MachineSlotKind::ScsiBus { part: "aic7880", ids: 7 }, None),
+    (IP32_OPTION_SLOT, MachineSlotKind::PCI_SLOT, Some("pci_slot")),
+];
+
 /// CRIME's no-ECC alias of the memory window: the same memory as
 /// [`RAM_BASE`], read without ECC checking, at CPU physical 0x00_8000_0000.
 /// IRIX maps pages it reads uncached here (`/dev/mem`, `/dev/kmem`). The bus
@@ -131,8 +146,13 @@ pub const RAM_WINDOW_SIZE: u32 = 8 * 128 * 1024 * 1024;
 /// 0x8000_0000 ([`PCI_HI_MEM_BASE`]), so the CPU folds this one onto
 /// `RAM_BASE` before the bus sees it (`MipsExecutor::phys_alias`).
 pub const NO_ECC_BASE: u64 = 0x8000_0000;
-/// How much of memory also answers from address 0: the first 256 MB.
-pub const LOW_ALIAS_SIZE: u32 = 0x1000_0000;
+/// MACE's 64-bit window onto PCI memory space, CPU physical 0x2_0000_0000 for
+/// the whole 4 GB (`docs/dev/aic7880.md` §3.2). OpenBSD reaches its PCI
+/// devices here, from 0x2_8000_0000: the same low 32 bits as
+/// [`NO_ECC_BASE`], so the CPU keeps the alias away from this window
+/// (`MipsExecutor::phys_alias_bypass`).
+pub const PCI_MEM_64_BASE: u64 = 0x2_0000_0000;
+pub const PCI_MEM_64_SIZE: u64 = 0x1_0000_0000;
 
 /// Where an O2 can answer with memory. The no-ECC alias is left out: the CPU
 /// folds it onto [`RAM_BASE`], so no other code sees an address in it.
@@ -175,19 +195,16 @@ pub struct Ip32Options {
     pub keyboard: Option<bool>,
     /// The Ethernet address in the 1-Wire ID chip, if not the default.
     pub mac: Option<[u8; 6]>,
+    /// A file holding the DS1687's RAM, in the 512-byte image the Octane's
+    /// DS1685 uses, with its clock beside it once the guest sets it, so both
+    /// survive from run to run as the battery keeps them.
+    pub rtc_file: Option<std::path::PathBuf>,
+    /// Where the clock starts with no saved clock (`[rtc_offset]`).
+    pub rtc_offset: crate::config::RtcOffset,
 }
 
-/// Whether the per-register access counters (MACE's, GBE's, the rendering
-/// engine's) run: `IRIS_IP32_HOT`. They are for finding a driver polling a
-/// bit nothing sets, and each access took a lock and a map update, every
-/// status poll of a GL scene included.
-pub fn hot_counters() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("IRIS_IP32_HOT").is_some())
-}
-
-/// A register file that remembers what it is told, and counts accesses per
-/// offset. Stands in for MACE until there is a reason to build it properly.
+/// A register file that remembers what it is told. Stands in for MACE until
+/// there is a reason to build it properly.
 ///
 /// Storing matters more than it looks: the PROM does read-modify-write on
 /// several of these (the LED register among them), and a register that always
@@ -197,9 +214,6 @@ pub struct Stub {
     pub name: &'static str,
     reads: std::sync::atomic::AtomicU64,
     writes: std::sync::atomic::AtomicU64,
-    /// Per-offset access counts. A stub that is being polled hard is the guest
-    /// waiting on a bit we are not setting, and the offset says which.
-    hot: Mutex<std::collections::BTreeMap<u32, (u64, u64)>>,
     /// Per-offset stored value.
     cells: Mutex<std::collections::BTreeMap<u32, u64>>,
 }
@@ -210,19 +224,11 @@ impl Stub {
             name,
             reads: std::sync::atomic::AtomicU64::new(0),
             writes: std::sync::atomic::AtomicU64::new(0),
-            hot: Mutex::new(std::collections::BTreeMap::new()),
             cells: Mutex::new(std::collections::BTreeMap::new()),
         }
     }
     pub fn counts(&self) -> (u64, u64) {
         (self.reads.load(Ordering::Relaxed), self.writes.load(Ordering::Relaxed))
-    }
-    /// Offsets by access count, busiest first: `(offset, reads, writes)`.
-    pub fn hottest(&self) -> Vec<(u32, u64, u64)> {
-        let mut v: Vec<(u32, u64, u64)> =
-            self.hot.lock().unwrap().iter().map(|(&o, &(r, w))| (o, r, w)).collect();
-        v.sort_by_key(|&(_, r, w)| std::cmp::Reverse(r + w));
-        v
     }
     // The totals are for the bring-up report; a `lightning` build keeps
     // none.
@@ -248,19 +254,9 @@ impl Stub {
     fn set_cell(&self, addr: u32, val: u64) {
         self.cells.lock().unwrap().insert(addr & 0x007f_ffff & !7, val);
     }
-    pub(crate) fn hit(&self, addr: u32, write: bool) {
-        if !hot_counters() {
-            return;
-        }
-        let off = addr & 0x007f_ffff & !3;
-        let mut h = self.hot.lock().unwrap();
-        let e = h.entry(off).or_insert((0, 0));
-        if write { e.1 += 1 } else { e.0 += 1 }
-    }
 }
 
-/// The values written, by offset; the access counts are for finding a
-/// driver waiting on a missing bit, not state.
+/// The values written, by offset; the access totals are not state.
 impl crate::traits::Saveable for Stub {
     fn save_state(&self) -> toml::Value {
         let mut t = toml::map::Map::new();
@@ -287,14 +283,14 @@ impl crate::traits::Saveable for Stub {
 }
 
 impl BusDevice for Stub {
-    fn read8(&self, a: u64) -> BusRead8 { self.r(); self.hit(a as u32, false); BusRead8::ok(self.cell(a as u32) as u8) }
-    fn read16(&self, a: u64) -> BusRead16 { self.r(); self.hit(a as u32, false); BusRead16::ok(self.cell(a as u32) as u16) }
-    fn read32(&self, a: u64) -> BusRead32 { self.r(); self.hit(a as u32, false); BusRead32::ok(self.cell(a as u32) as u32) }
-    fn read64(&self, a: u64) -> BusRead64 { self.r(); self.hit(a as u32, false); BusRead64::ok(self.cell(a as u32)) }
-    fn write8(&self, a: u64, v: u8) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write16(&self, a: u64, v: u16) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write32(&self, a: u64, v: u32) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v as u64); BUS_OK }
-    fn write64(&self, a: u64, v: u64) -> u32 { self.w(); self.hit(a as u32, true); self.set_cell(a as u32, v); BUS_OK }
+    fn read8(&self, a: u64) -> BusRead8 { self.r(); BusRead8::ok(self.cell(a as u32) as u8) }
+    fn read16(&self, a: u64) -> BusRead16 { self.r(); BusRead16::ok(self.cell(a as u32) as u16) }
+    fn read32(&self, a: u64) -> BusRead32 { self.r(); BusRead32::ok(self.cell(a as u32) as u32) }
+    fn read64(&self, a: u64) -> BusRead64 { self.r(); BusRead64::ok(self.cell(a as u32)) }
+    fn write8(&self, a: u64, v: u8) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write16(&self, a: u64, v: u16) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write32(&self, a: u64, v: u32) -> u32 { self.w(); self.set_cell(a as u32, v as u64); BUS_OK }
+    fn write64(&self, a: u64, v: u64) -> u32 { self.w(); self.set_cell(a as u32, v); BUS_OK }
 }
 
 /// The flash at [`PROM_BASE`]: the PROM and, behind it, the environment the
@@ -406,14 +402,18 @@ pub struct Ip32Bus {
     /// The bus everything is mapped on: what the CPU and the DMA masters use.
     pub phys: Arc<Physical>,
     /// The runs of the PCI windows a BAR decodes whole, mapped over MACE
-    /// (`MacePci::on_bar_runs`).
-    pci_runs: Mutex<Vec<crate::pci::BarRun>>,
+    /// (`PciBus::on_bar_mappings`): where each starts and ends.
+    pci_runs: Mutex<Vec<(u64, u64)>>,
+    /// The devices made for MACE's BAR mappings, once each.
+    bar_devices: crate::pci::BarDevices,
     pub(crate) ram: Arc<O2Memory>,
     pub(crate) flash: O2Flash,
     /// Where to keep the flash between runs, if anywhere. Never the image the
     /// caller supplied: settings written by a guest belong in the user's
     /// working directory, not in their copy of the PROM.
     flash_file: Option<std::path::PathBuf>,
+    /// Where to keep the DS1687's RAM and clock between runs, if anywhere.
+    rtc_file: Option<std::path::PathBuf>,
     /// CRIME: its registers (interrupts, memory banks) and its rendering
     /// engine, which draws into RAM through its tile tables.
     pub crime: CrimeSpace,
@@ -430,13 +430,17 @@ pub struct Ip32Bus {
     /// The SCSI controller, when one is attached, so the trace can report
     /// what the driver asked it for.
     pub scsi: Mutex<Vec<Arc<crate::dev::aic7880::Aic7880>>>,
+    /// The NVMe, virtio and audio cards the entries placed, set once when the machine attaches them.
+    pub cards: std::sync::OnceLock<crate::devices::AttachedCards>,
 }
 
 impl Ip32Bus {
     /// Flush the disks on every SCSI controller.
     pub fn flush_disks(&self) -> std::io::Result<()> {
+        use crate::scsi_monitor::ScsiTargets;
         let controllers = self.scsi.lock().unwrap().clone();
-        controllers.iter().try_for_each(|c| c.bus().flush())
+        controllers.iter().try_for_each(|c| c.bus().flush())?;
+        self.cards.get().into_iter().flat_map(|c| &c.nvme).try_for_each(|c| c.nvme.scsi_bus().flush())
     }
 
     /// `ram_bytes` of memory in the usual fitting for that size, or, for a
@@ -447,22 +451,24 @@ impl Ip32Bus {
             .ok()
             .filter(|m| m.total() as usize == ram_bytes)
             .unwrap_or_else(|| O2Memory::single(ram_bytes));
-        Self::with_options(mem, prom, Ip32Options::default())
+        Self::with_options(mem, prom, Ip32Options::default(), &Arc::new(crate::hptimer::TimerManager::new()))
     }
 
     /// A machine with `mem` fitted, configured by `opts`, its devices mapped
     /// on `mem`'s bus.
-    pub fn with_options(mem: O2Memory, prom: Vec<u8>, opts: Ip32Options) -> Arc<Self> {
+    pub fn with_options(mem: O2Memory, prom: Vec<u8>, opts: Ip32Options, timers: &Arc<crate::hptimer::TimerManager>) -> Arc<Self> {
         let ram = Arc::new(mem);
         let phys = ram.phys().clone();
-        let ust = Arc::new(MaceUst::new());
+        let ust = Arc::new(MaceUst::new(timers.clock().clone()));
         let crime = Arc::new(Crime::new(ust.clone()));
         let mut bus = Self {
             phys: phys.clone(),
             pci_runs: Mutex::new(Vec::new()),
+            bar_devices: Default::default(),
             ram: ram.clone(),
             flash: O2Flash { bytes: Mutex::new(prom), writes: Mutex::new(Vec::new()) },
             flash_file: opts.flash_file.clone(),
+            rtc_file: opts.rtc_file.clone(),
             crime: CrimeSpace::new(crime.clone(), ram.clone()),
             vice: Stub::new("vice"),
             gbe: {
@@ -471,11 +477,11 @@ impl Ip32Bus {
                 gbe.tr = crime.tr.clone();
                 gbe
             },
-            mace: Mace::new(ram.clone(), crime, ust),
+            mace: Mace::new(ram.clone(), crime, ust, &PCI0_ROUTING, timers),
             misses: Arc::new(Misses::default()),
             scsi: Mutex::new(Vec::new()),
+            cards: std::sync::OnceLock::new(),
         };
-        bus.gbe.tr.start_from_env();
         if let Some(mac) = opts.mac {
             bus.mace.id = crate::dev::mace_id::MaceId::new(mac);
         }
@@ -498,8 +504,9 @@ impl Ip32Bus {
             let scsi_b = crate::dev::aic7880::Aic7880::new_at(1, bus_b);
             scsi.set_heartbeat(bus.mace.id.heartbeat.clone());
             scsi_b.set_heartbeat(bus.mace.id.heartbeat.clone());
-            bus.mace.pci.attach(IP32_SCSI_SLOT_B, "aic7880-b", scsi_b.clone());
-            bus.mace.pci.attach(IP32_SCSI_SLOT, "aic7880", scsi.clone());
+            let pci = bus.mace.pci.bus();
+            pci.attach(DevFn { device: IP32_SCSI_SLOT_B, function: 0 }, scsi_b.clone());
+            pci.attach(DevFn { device: IP32_SCSI_SLOT, function: 0 }, scsi.clone());
             let mut list = bus.scsi.lock().unwrap();
             list.push(scsi);
             list.push(scsi_b);
@@ -517,11 +524,25 @@ impl Ip32Bus {
                 Err(_) => {}
             }
         }
+        bus.mace.rtc.set_offset(crate::dev::battery_clock::seed(&opts.rtc_offset));
+        if let Some(path) = &bus.rtc_file {
+            match std::fs::read(path) {
+                Ok(saved) if bus.mace.rtc.load_image(&saved) => {}
+                Ok(_) => eprintln!("ip32: RTC {} is the wrong size; ignoring", path.display()),
+                Err(_) => {}
+            }
+            let clock = crate::dev::battery_clock::companion(path);
+            if let Some(guest) = crate::dev::battery_clock::read_or_warn(&clock)
+                .and_then(|r| bus.mace.rtc.restore_clock(&r))
+            {
+                crate::dev::battery_clock::note_override(&opts.rtc_offset, &clock, guest);
+            }
+        }
         let bus = Arc::new(bus);
         bus.map();
         // Window pages a PCI BAR decodes whole go straight to the function.
         let weak = Arc::downgrade(&bus);
-        bus.mace.pci.on_bar_runs(Box::new(move |runs| {
+        bus.mace.pci.bus().on_bar_mappings(Box::new(move |runs| {
             if let Some(b) = weak.upgrade() {
                 b.set_pci_runs(runs);
             }
@@ -531,16 +552,19 @@ impl Ip32Bus {
 
     /// MACE says which runs of its PCI windows a BAR decodes whole: map
     /// them over MACE, giving the runs it named before back to it.
-    fn set_pci_runs(&self, new: Vec<crate::pci::BarRun>) {
+    fn set_pci_runs(&self, new: Vec<crate::pci::BarMapping>) {
+        use crate::pci::ByteOrder;
         let mut runs = self.pci_runs.lock().unwrap();
-        for r in runs.iter() {
+        for &(start, end) in runs.iter() {
             // SAFETY: MACE is a field of this bus, alive as long as it is.
-            unsafe { self.phys.map_borrowed(r.start, r.end, &self.mace, "mace") };
+            unsafe { self.phys.map_borrowed(start, end, &self.mace, "mace") };
         }
         for r in &new {
-            self.phys.map(r.start, r.end, r.dev.clone(), "pci bar");
+            // MACE's three windows share one set of order, so a run needs
+            // nothing from the window it lies in.
+            self.phys.map(r.cpu, r.cpu + r.len, self.bar_devices.get(r, 0xffff_ffff, ByteOrder::values(4)), "pci bar");
         }
-        *runs = new;
+        *runs = new.iter().map(|r| (r.cpu, r.cpu + r.len)).collect();
     }
 
     /// Put everything where CRIME and MACE decode it. The devices are fields
@@ -588,31 +612,56 @@ impl Ip32Bus {
         self.gbe.render_from(&self.ram, out)
     }
 
+    /// GBE's programmed timing: pixels a line, lines a frame and the dot
+    /// clock in Hz. See [`crate::dev::o2gfx::Gbe::video_totals`].
+    pub fn video_totals(&self) -> Option<(u32, u32, u64)> {
+        self.gbe.video_totals()
+    }
+
     /// Where CRIME's output goes: the CPU's IP2, for a machine whose CPU
     /// runs on its own thread. Without it (the harness) nothing is pushed.
     pub fn connect_cpu_irq(&self, line: crate::irq::IrqLine) {
         self.crime.regs.connect_output(line);
     }
 
-    /// What time and the outside world have done since the last call:
-    /// frames from the network, console input, audio and serial DMA moving,
-    /// and the beam's timing interrupts. As on the Indy, there is no
-    /// refresh of interrupt lines: each device drives its own when its state
-    /// changes, from the register access, the event or this tick that
-    /// changed it. Returns whether CRIME is interrupting the CPU (IP2).
+    /// What time has done since the last call: audio and serial DMA moving
+    /// (the machine's pump, `O2Pump`, calls this; the Ethernet receives on
+    /// its own thread and the display raises GBE's timing interrupts). As
+    /// on the Indy, there is no refresh of interrupt lines: each device
+    /// drives its own when its state changes, from the register access, the
+    /// event or this tick that changed it. Returns whether CRIME is
+    /// interrupting the CPU (IP2) or audio is playing from a ring: the pump
+    /// then passes again soon.
     pub fn service(&self) -> bool {
         self.mace.service();
-        self.gbe.service();
-        self.crime.regs.interrupting()
+        self.crime.regs.interrupting() || self.mace.audio.active()
+    }
+
+    /// The file the flash is kept in, if one was named.
+    pub fn flash_path(&self) -> Option<&std::path::Path> {
+        self.flash_file.as_deref()
     }
 
     /// Write the flash out, if a file was named for it.
     pub fn save_flash(&self) {
         let Some(path) = &self.flash_file else { return };
         let p = self.flash.bytes.lock().unwrap();
-        match std::fs::write(path, &p[..]) {
+        match crate::nv_storage::save(&path.to_string_lossy(), &p[..]) {
             Ok(()) => eprintln!("ip32: flash saved to {}", path.display()),
             Err(e) => eprintln!("ip32: flash {}: {e}", path.display()),
+        }
+    }
+
+    /// Write the DS1687's RAM out, and its clock once the guest has set it,
+    /// if a file was named for them.
+    pub fn save_rtc(&self) {
+        let Some(path) = &self.rtc_file else { return };
+        let mut result = crate::dev::battery_clock::write(path, &self.mace.rtc.image());
+        if let (Ok(()), Some(c)) = (&result, self.mace.rtc.clock_reference()) {
+            result = crate::dev::battery_clock::write(&crate::dev::battery_clock::companion(path), &c);
+        }
+        if let Err(e) = result {
+            eprintln!("ip32: RTC {}: {e}", path.display());
         }
     }
 
@@ -667,14 +716,18 @@ impl crate::traits::Saveable for Ip32Bus {
         t.insert("mace".into(), self.mace.save_state());
         let scsi = self.scsi.lock().unwrap().iter().map(|c| c.save_state()).collect();
         t.insert("scsi".into(), toml::Value::Array(scsi));
-        if let Some(words) = self.ram.stack_page_words() {
-            t.insert("stack_page".into(), toml::Value::Array(words.into_iter().map(crate::snapshot::hex_u64).collect()));
-        }
         toml::Value::Table(t)
     }
 
     fn load_state(&self, v: &toml::Value) -> Result<(), String> {
         use crate::snapshot::get_field;
+        // Older snapshots taken while POST's stack stood kept the page the
+        // uncached path saw. The stack lives in the CPU's cached view now,
+        // and they hold no cache lines to rebuild it from.
+        if get_field(v, "stack_page").is_some() {
+            return Err("this snapshot was taken during POST by an older iris, which kept the \
+                        stack page outside the cache; take it again".into());
+        }
         if let Some(m) = get_field(v, "mace") {
             self.mace.load_state(m)?;
         }
@@ -696,10 +749,9 @@ impl crate::traits::Saveable for Ip32Bus {
                 c.load_state(s)?;
             }
         }
-        if let Some(toml::Value::Array(a)) = get_field(v, "stack_page") {
-            let words: Option<Vec<u64>> = a.iter().map(crate::snapshot::toml_u64).collect();
-            self.ram.restore_stack_page(&words.ok_or("stack_page: not a list of dwords")?)?;
-        }
+        // MACE loaded before CRIME and the controllers: tell CRIME the pin
+        // levels now that it can take them.
+        self.mace.pci.bus().redrive();
         Ok(())
     }
 }
@@ -710,13 +762,15 @@ impl Ip32Bus {
     /// on the hardware. The PROM sets up the rest again as it starts.
     pub fn power_on(&self) {
         use crate::traits::Resettable;
-        self.ram.set_stack_page(false);
         self.crime.regs.power_on();
         let m = &self.mace;
         let devices: [&dyn Resettable; 8] =
-            [&*m.ust, &m.rtc, &m.ps2, &m.id, &m.com0, &m.com1, &m.sdma, &*m.isa];
+            [&*m.ust, &m.rtc, &m.ps2, &m.id, &*m.com0, &*m.com1, &m.sdma, &*m.isa];
         for d in devices {
             d.power_on();
+        }
+        if let Some(cards) = self.cards.get() {
+            cards.power_on();
         }
     }
 
@@ -744,10 +798,13 @@ impl crate::traits::Device for Ip32Bus {
     fn stop(&self) {}
     fn start(&self) {}
     fn is_running(&self) -> bool { true }
-    fn get_clock(&self) -> u64 { 0 }
 
     fn register_commands(&self) -> Vec<(String, String)> {
         self.devices().iter().flat_map(|d| d.register_commands()).collect()
+    }
+
+    fn audio_report(&self) -> Option<String> {
+        self.devices().iter().find_map(|d| d.audio_report())
     }
 
     fn execute_command(&self, cmd: &str, args: &[&str], writer: Box<dyn std::io::Write + Send>) -> Result<(), String> {
@@ -765,6 +822,8 @@ impl crate::traits::Device for Ip32Bus {
 impl BusDevice for Ip32Bus {
     #[cfg(feature = "jitv2")]
     fn gen_ptr(&self, addr: u64) -> *const std::sync::atomic::AtomicU64 { self.phys.gen_ptr(addr) }
+    #[cfg(feature = "jitv2")]
+    fn code_page(&self, addr: u64) -> Option<crate::traits::CodePage> { self.phys.code_page(addr) }
     fn read8(&self, addr: u64) -> BusRead8 { self.phys.read8(addr) }
     fn read16(&self, addr: u64) -> BusRead16 { self.phys.read16(addr) }
     fn read32(&self, addr: u64) -> BusRead32 { self.phys.read32(addr) }

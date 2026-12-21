@@ -43,7 +43,7 @@ not chased — the bars/ramp look clean.
 **Committed/shipped (safe, keep):**
 - VINO bit-30 descriptor-pointer strip (`desc::PTR_MASK = 0x3FFF_FFF0` in
   `src/dev/vino.rs`). Makes 6.5 capture engage + DESC fire. 5.3-neutral. This
-  REPLACES the earlier `src/physical.rs` `alias_phys()` (commit `8426efd`):
+  REPLACES the earlier `iris-mem/src/physical.rs` `alias_phys()` (commit `8426efd`):
   the `0x4000_0000` accesses were VINO DMA, not the CPU, and there is no RAM
   alias there on real hardware — the bit-30 JUMP control flag must be stripped
   in VINO, not aliased across the whole physical bus. See "Fix #1" below.
@@ -389,7 +389,7 @@ apparent "skip" of the `0x...0` slot is what MAME does too).
 - `vinograb.c` (VL one-frame grab), `mempeek.c` (`/dev/mem` physical reader) —
   both in repo root, stream to `/var/tmp` and `cc` on the guest.
 - Build iris with `--features chd,camera,lightning,developer` and run with
-  `IRIS_DEBUG_LOG=vino,mc` to trace register access + MC errors.
+  `--log vino,mc` to trace register access + MC errors.
 - `/tmp` is wiped on boot — put guest test binaries in `/var/tmp`.
 - root's shell is now `/bin/sh` on the klindert disk (POSIX redirects work).
 
@@ -397,7 +397,7 @@ apparent "skip" of the `0x...0` slot is what MAME does too).
 
 Two findings this session, one a fix and one a self-inflicted regression now reverted:
 
-1. **Uncached-alias fix (KEEP — `src/physical.rs`).** 6.5's vino driver polls the
+1. **Uncached-alias fix (KEEP — `iris-mem/src/physical.rs`).** 6.5's vino driver polls the
    descriptor ring through the uncached `0x4000_0000` alias of RAM. The bus
    dispatch didn't map that alias, so reads/writes to the ring missed, flooding
    `MC: CPU Error at 48621cf0` and capture never engaged. Added `alias_phys()`
@@ -580,7 +580,7 @@ regression risk and needs a 5.3-gated, carefully-tested implementation. This is
 genuine multi-session work, not a one-line fix.
 
 ### State of the working tree at stop
-- src/physical.rs: uncached-alias fix — SOLID standalone win (makes 6.5 capture
+- iris-mem/src/physical.rs: uncached-alias fix — SOLID standalone win (makes 6.5 capture
   engage + DESC fire; no 5.3 regression expected as it's a pure bus-alias fix).
   RECOMMEND COMMITTING THIS ALONE.
 - src/dev/vino.rs: register-modeling improvements (field_counter free-run;

@@ -14,11 +14,14 @@ averaged 794 bytes against 1014). The counter that shows it directly is the exit
 
 ## Cause
 
-`worker_loop` copies `Jitv2::dc_geometry` into its `Codegen` once, when the thread starts.
+Each worker's `Codegen` gets the L1-D geometry once, when the worker is spawned (in 2026-10
+`worker_loop` copied `Jitv2::dc_geometry` as the thread started; since 2026-11
+`CompileQueue::start_inner` stamps `CompileQueue::dc_geometry` into it at spawn).
 `ShadowCache::jit_dc_geometry` reports `unsupported` until both the window and the generation
 window are set. A worker that reads it before `set_tcache_gen_window` compiles every load and
-store as a call out, for the life of the thread. The workers race the publishing thread, so
-the mix differs per boot.
+store as a call out, for the life of the thread. The workers raced the publishing thread, so
+the mix differed per boot; with the stamp at spawn, a pool started too early declines every
+boot instead.
 
 `install_jit_mem_ptrs` flushes and restarts workers only if the geometry changed with
 `pages_used() > 0`. At machine build no page is used, so nothing corrects them.
@@ -44,6 +47,6 @@ each from an earlier build pair, always pinned to one NUMA node:
 Same best time, so compiled code is not slower as such, but the new order often lands near 38 s,
 sometimes within one boot and between runs of the same binary. `iris_bench` is level. The
 1 s Dhrystone clock cannot show this; use host time. Cause not found. Ruled out: memory helpers
-(off unless `IRIS_MEM_HELPERS`), and mega-flushes (none). New emits about 2% fewer inline sites
+(off unless `IRIS_JIT_MEM_HELPERS`), and mega-flushes (none). New emits about 2% fewer inline sites
 (630-640k against 645-650k), unexplained. The old order showed `declined=0` in 6 boots, so no
 boot here shows it costing speed on the Octane.

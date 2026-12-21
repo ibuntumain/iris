@@ -2,10 +2,12 @@
 
 A machine whose memory runs past 4GB (the Octane, up to `0x2_2000_0000`) asks
 for a 16GB window instead, with `PpMemSpace::over_window`. The bitmap stays one
-`u64`, so its regions are 256MB there. The text below describes the 4GB window
-every other machine has; the larger one differs only in those two numbers.
+`u64`, so its regions are 256MB there. Window sizing is machine-specific:
+multinode SN0 and IP35 systems also map node windows. The historical proposal
+below describes the original 4GB window; see `iris-mem/src/ppmem/`, `src/ip27.rs` and
+`src/node_windows.rs` for the current mapping implementation.
 
-Status: **implemented and always on** (August 2026, `src/ppmem/`, with Unix
+Status: **implemented and always on** (August 2026, `iris-mem/src/ppmem/`, with Unix
 and Windows mapping backends; the `ppmem` feature was retired in October 2026).
 RAM banks are `PpMemory`; `Memory` (`Vec<u32>`) survives only as a test/bus
 fixture. `tcache` builds on it (`docs/tcache-design.md`). The rest of this
@@ -20,7 +22,7 @@ with the verified platform findings: `clanker/build/mmap-rs-fixed-address-aliasi
 **Goals**
 
 - An alternative implementation of physical RAM that presents **exactly the
-  interface `src/dev/mem.rs`'s `Memory` presents today**, so `Physical` can hold it
+  interface `iris-mem/src/mem.rs`'s `Memory` presents today**, so `Physical` can hold it
   in place of `Memory` with no changes to callers.
 - Back the guest's 4GB physical address space with a **real host virtual
   address reservation**, so guest physical address → host address is one add,
@@ -74,7 +76,7 @@ ppmem exposes the same surface as `Memory`, so `Physical::banks: [Memory; 4]`
 can become `[PpMemory; 4]` (or a type alias switched by feature) with nothing
 else edited.
 
-**`BusDevice`** (`src/traits.rs`) — `read8/16/32/64`, `write8/16/32/64`,
+**`BusDevice`** (`iris-base/src/traits.rs`) — `read8/16/32/64`, `write8/16/32/64`,
 `mem_ptr`, `read_block`, `write_block`, `write64_masked`, and under `jitv2`,
 `gen_ptr`. Same semantics, same u64 layout, same `BUS_OK`.
 
@@ -284,8 +286,9 @@ stays correct rather than going stale.
 - `PpMemSpace` owns `gen_space` (the 8MB window) and `gen_banks` (each bank's
   gen object), and `map_bank`/`map_alias`/`clear_mappings` operate on both
   windows together.
-- Verified by `gen_window_mirrors_in_lockstep_with_data`: an 8MB bank repeated
-  4× across 32MB has one physical counter per page shared by all four mirrors,
+- Verified by `gen_window_mirrors_in_lockstep_with_data`: a 32MB bank (the
+  largest `map_granule`, Windows') repeated 4× across a 128MB slot has one
+  physical counter per page shared by all four mirrors,
   and a `BusDevice` write through the bank bumps exactly the counter the window
   exposes.
 
@@ -345,7 +348,7 @@ mmap(base+off, size, PROT_NONE,
 which another thread can be handed an address inside the range. The initial
 reservation is what makes `MAP_FIXED` *safe*: `MAP_FIXED` over an address we do
 not own would silently unmap someone else's mapping (the JIT arena in
-`src/cpu/jitv2/paged_memory.rs` reserves its own region; thread stacks and `dlopen`
+`iris-cpu/src/jitv2/paged_memory.rs` reserves its own region; thread stacks and `dlopen`
 also allocate) and produce corruption with no error at the call site.
 
 **The only macOS difference is how the fd is created.** `memfd_create` is
@@ -369,6 +372,24 @@ ftruncate(fd, size);                                /* exactly once, before any 
 Use this sequence on **both** Unix platforms so the tested path and the shipped
 macOS path are identical. (`memfd_create` may be used on Linux as an
 optimisation later, but it is not needed and diverges the code paths.)
+
+The macOS App Sandbox (the Mac App Store build) refuses this `shm_open`: a
+sandboxed app may only open POSIX shared memory under an application-group
+name, and the 31-byte name limit leaves no room for one. There, and only
+there, macOS backs the object with a Mach memory entry instead:
+
+```c
+mach_make_memory_entry_64(task, &size, 0,
+    MAP_MEM_NAMED_CREATE | VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL);
+/* each view: */
+mach_vm_map(task, &at, len, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+            entry, offset, FALSE /* shared */, prot, VM_PROT_READ | VM_PROT_WRITE,
+            VM_INHERIT_NONE);
+```
+
+It is anonymous and zero-filled, every view is the same pages, and
+`VM_FLAGS_OVERWRITE` replaces the range atomically, as `MAP_FIXED` does.
+`IRIS_MEM_PPMEM_BACKEND=mach` selects it outside the sandbox, for testing.
 
 ### 7.3 Windows — placeholders, not plain VirtualAlloc
 
@@ -478,9 +499,9 @@ Three files:
 
 | File | Contents |
 |---|---|
-| `src/ppmem/map_unix.rs` | Linux **and** macOS — `shm_open` + `mmap`. One impl. |
-| `src/ppmem/map_windows.rs` | placeholder API per §7.3 |
-| `src/ppmem/map.rs` | the types above, `#[cfg]` re-export, shared tests |
+| `iris-mem/src/ppmem/map_unix.rs` | Linux **and** macOS — `shm_open` + `mmap`. One impl. |
+| `iris-mem/src/ppmem/map_windows.rs` | placeholder API per §7.3 |
+| `iris-mem/src/ppmem/map.rs` | the types above, `#[cfg]` re-export, shared tests |
 
 The shared test suite (§10) runs against whichever backend is compiled, so the
 Windows implementation is held to exactly the same observable contract that the
@@ -576,7 +597,7 @@ Explicitly **not** part of this work, and not phase 2 either. Recorded here so
 the idea and its blockers aren't relearned.
 
 *Update, October 2026:* a fault handler now exists, but for the **decode
-table**, not for devices. `src/ppmem/devmap.rs` keeps `Physical`'s
+table**, not for devices. `iris-mem/src/ppmem/devmap.rs` keeps `Physical`'s
 address-to-device table as a sparse reservation over a 40-bit space and
 faults untouched table pages in as the bus-error device; see
 [devmap-design.md](devmap-design.md). It settles the portability question

@@ -1,3 +1,16 @@
+//! HAL2, the Indy's and Indigo2's audio ASIC, behind HPC3's PBUS: its
+//! direct and indirect registers, the three Bresenham clock generators, and
+//! the DMA engines of codec A, codec B and the AES transmitter and receiver.
+//!
+//! Each running engine is paced by a recurring `hptimer` callback
+//! (`PACE_PERIOD`) that moves the frames the machine clock says are due, with
+//! bounded catch-up. Codec A plays to the host through
+//! [`crate::host_audio`], scaled by the CS4216's mute and DAC attenuators
+//! and by the 8-bit MDAC volume registers HPC3 forwards
+//! ([`Hal2::set_volume_left`], [`Hal2::set_volume_right`]). Codec B records
+//! silence and the AES pair loops back; neither reaches the host.
+//! `docs/dev/hal2.md` and `docs/dev/cs4216.md` describe the registers.
+
 use std::sync::Arc;
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -7,7 +20,8 @@ use std::io::Write;
 use crate::traits::{BusRead8, BusRead16, BusRead32, BusRead64, BUS_OK, BUS_ERR, Device, DmaClient};
 use crate::config::{AudioConfig, AudioHost};
 use crate::hptimer::{TimerManager, TimerId, TimerReturn};
-use crate::host_audio::{HostOut as AudioOut, Resampler};
+use crate::dev::audio_dump::AudioDump;
+use crate::host_audio::{Meter, Output as AudioOut, Skip};
 
 // HAL2 Register Offsets (relative to 0x1FBD8000)
 pub const HAL2_ISR: u32 = 0x10; // Interrupt Status Register
@@ -107,22 +121,44 @@ const MODE_MONO:   usize = 1;
 const MODE_STEREO: usize = 2;
 const MODE_QUAD:   usize = 3;
 
-// Pre-buffer: accumulate this many ms of audio samples before pushing to the ring.
-// This gives the CPU time to fill its circular DMA buffer before we start draining it,
-// preventing initial underrun.
-const PREBUF_MS: u64 = 20;
-// Ring buffer capacity as a multiple of PREBUF_MS.  Must absorb OS scheduling jitter.
-// Expressed as a multiplier of PREBUF_MS stereo samples.
-const RING_BUF_MULTIPLIER: usize = 16;
+// CS4216 Codec A CTRL2 bitfields
+// IDR0 (codeca_ctrl[1]): bit 10 = MUTE
+const CODECA_CTRL2_MUTE: u16 = 0x0400;
+// IDR1 (codeca_ctrl[2]): bits 11:7 = LA (left DAC attenuation, 1.5 dB/step),
+//                        bits 6:2  = RA (right DAC attenuation, 1.5 dB/step)
+const CODECA_CTRL2_LA_SHIFT: u32 = 7;
+const CODECA_CTRL2_RA_SHIFT: u32 = 2;
+const CODECA_CTRL2_ATTEN_MASK: u16 = 0x001F;
 
-// Consecutive dry reads before giving up prebuf and opening stream anyway.
+/// CS4216 5-bit DAC attenuator lookup table in Q15 fixed-point (32768 = 0.0 dB).
+/// Each step is -1.5 dB: round(32768 * 10^(-1.5 * step / 20)).
+const CODEC_ATTEN_Q15: [i32; 32] = [
+    32768, 27571, 23198, 19519, 16423, 13818, 11627,  9783,
+     8231,  6925,  5827,  4903,  4125,  3471,  2920,  2457,
+     2068,  1740,  1464,  1232,  1036,   872,   734,   617,
+      519,   437,   368,   309,   260,   219,   184,   155,
+];
+
+fn scale_sample(sample: i16, gain_q15_mdac: i64) -> i16 {
+    const UNITY: i64 = 32768 * 255;
+    if gain_q15_mdac >= UNITY {
+        sample
+    } else if gain_q15_mdac <= 0 {
+        0
+    } else {
+        ((sample as i64 * gain_q15_mdac) / UNITY)
+            .clamp(i16::MIN as i64, i16::MAX as i64) as i16
+    }
+}
+
+
 const DRY_LIMIT: u32 = 100;
 
 /// How often a running channel wakes to move samples. A timer per sample
 /// (every 21-91 us) cannot keep real time on a host thread: every late or
 /// coalesced tick consumed guest audio more slowly than the codec rate, which
 /// played as stretched, ever more delayed sound. Instead each wake moves the
-/// number of frames the wall clock says are due.
+/// number of frames the machine clock says are due.
 ///
 /// It must be well under a millisecond. IRIX refills its 202-frame playback
 /// ring from a 1 kHz callback that reads the DMA position each time; at 2 ms
@@ -149,19 +185,23 @@ const PACE_CATCHUP_NUM: u64 = 5;
 const READ_AHEAD_MS: u64 = 1;
 const PACE_CATCHUP_DEN: u64 = 4;
 
-/// Wall-clock frame pacing for one channel: how many frames are due now.
+/// Machine-clock frame pacing for one channel: how many frames are due now.
 struct Pacer {
-    start: Instant,
+    clock: crate::clock::Clock,
+    /// The clock's reading when the channel started.
+    start: u64,
     rate: u64,
     done: u64,
+    /// Frames of stalls `due` has skipped, until the caller takes them.
+    skipped: u64,
 }
 
 impl Pacer {
-    fn new(rate: u32) -> Self {
-        Self { start: Instant::now(), rate: rate as u64, done: 0 }
+    fn new(rate: u32, clock: &crate::clock::Clock) -> Self {
+        Self { clock: clock.clone(), start: clock.now(), rate: rate as u64, done: 0, skipped: 0 }
     }
 
-    /// Frames to move now, counting them as done: what the wall clock says is
+    /// Frames to move now, counting them as done: what the machine clock says is
     /// due, but never much more than one period's worth.
     ///
     /// The DMA position must move smoothly, as on the hardware. IRIX writes
@@ -172,12 +212,17 @@ impl Pacer {
     /// 18 ms chunks. A late wake now moves at most PACE_CATCHUP times a
     /// period's frames and the backlog drains over the next wakes.
     fn due(&mut self) -> u64 {
-        let elapsed = self.start.elapsed();
+        self.due_at(Duration::from_nanos(self.clock.now().saturating_sub(self.start)))
+    }
+
+    /// [`Pacer::due`] with `elapsed` as the time since the start.
+    fn due_at(&mut self, elapsed: Duration) -> u64 {
         let target = (elapsed.as_nanos() as u64).saturating_mul(self.rate) / 1_000_000_000;
         let backlog = target.saturating_sub(self.done);
         let max_backlog = self.rate * PACE_MAX_BACKLOG.as_millis() as u64 / 1000;
         if backlog > max_backlog {
             // Skip the stall rather than replay it.
+            self.skipped += target - max_backlog - self.done;
             self.done = target - max_backlog;
         }
         let per_period = (self.rate * PACE_PERIOD.as_micros() as u64).div_ceil(1_000_000);
@@ -185,6 +230,10 @@ impl Pacer {
         let due = target.saturating_sub(self.done).min(cap);
         self.done += due;
         due
+    }
+
+    fn take_skipped(&mut self) -> u64 {
+        std::mem::take(&mut self.skipped)
     }
 
     /// Frames `due` handed out but not moved after all: still due.
@@ -196,71 +245,51 @@ impl Pacer {
 // ─── Per-channel mutable state, lives inside a Mutex ─────────────────────────
 
 struct CodecAState {
-    // AudioOut is opened once at start() and lives until stop().
-    // None only before start() or after stop().
+    // The host stream is opened once at start() and lives until stop().
+    // None only before start() or after stop(). It takes frames at the
+    // codec's own rate; prebuffering and rate conversion are its business.
     out: Option<AudioOut>,
-    // Resampler from codec rate → stream rate.  Built (or rebuilt) when
-    // codec rate first becomes known or changes.
-    resampler: Option<Resampler>,
-    // True while we're still filling the initial prebuffer before feeding the ring.
-    prebuffering: bool,
-    prebuf: Vec<i16>,
-    dry: u32,
     nonzero_seen: bool,
-    timer_id: Option<TimerId>,
-    /// The DMA channel the armed timer reads, and what it has done since
-    /// it was armed: callbacks, frames read, reads that found no data.
-    armed_ch: Option<usize>,
-    calls: u64,
-    frames: u64,
-    dry_reads: u64,
 }
 
 impl CodecAState {
     fn new() -> Self {
-        Self { out: None, resampler: None, prebuffering: true, prebuf: Vec::new(),
-               dry: 0, nonzero_seen: false, timer_id: None,
-               armed_ch: None, calls: 0, frames: 0, dry_reads: 0 }
+        Self { out: None, nonzero_seen: false }
     }
     fn reset_audio(&mut self) {
         // Keep `out` — stream stays open.  Just reset codec-side state.
-        self.resampler = None;
-        self.prebuffering = true;
-        self.prebuf.clear();
-        self.dry = 0;
         self.nonzero_seen = false;
-        self.armed_ch = None;
-        self.calls = 0;
-        self.frames = 0;
-        self.dry_reads = 0;
-        if let Some(o) = &self.out {
-            o.playing.store(false, Ordering::Relaxed);
+        // The DAC has stopped: what is queued plays out, and the silence
+        // after it is not an underrun.
+        if let Some(o) = &mut self.out {
+            o.idle();
         }
     }
-    /// Push interleaved i16 stereo pairs through the resampler into the ring buffer.
-    fn push_to_ring(&mut self, samples: &[i16]) {
-        if let Some(rs) = &mut self.resampler {
-            if let Some(o) = &mut self.out {
-                for chunk in samples.chunks_exact(2) {
-                    rs.push(chunk[0], chunk[1], &mut o.producer);
-                }
-            }
-        }
-    }
-}
-
-struct CodecBState {
-    timer_id: Option<TimerId>,
-}
-
-struct AesTxState {
-    timer_id: Option<TimerId>,
 }
 
 struct AesRxState {
     loopback: std::collections::VecDeque<u32>,
-    timer_id: Option<TimerId>,
 }
+
+// About one second of 48 kHz stereo. TX may run while RX is stopped.
+const AES_LOOPBACK_WORDS: usize = 96_000;
+
+impl AesRxState {
+    fn push_loopback(&mut self, sample: u32) {
+        if self.loopback.len() >= AES_LOOPBACK_WORDS {
+            self.loopback.pop_front();
+        }
+        self.loopback.push_back(sample);
+    }
+}
+
+/// Indexes of an engine's timer in `Hal2::timers`.
+const CODEC_A: usize = 0;
+const CODEC_B: usize = 1;
+const AES_TX: usize = 2;
+const AES_RX: usize = 3;
+const DMA_EN: [u16; 4] = [DMA_EN_CODECA, DMA_EN_CODECB, DMA_EN_AES_TX, DMA_EN_AES_RX];
+const ARM: [fn(&Hal2); 4] = [Hal2::arm_codeca, Hal2::arm_codecb, Hal2::arm_aestx, Hal2::arm_aesrx];
 
 // ─── HAL2 register state ──────────────────────────────────────────────────────
 
@@ -269,9 +298,6 @@ struct Hal2State {
     isr: u16,
     iar: u16,
     idr: [u16; 4],
-    /// The last indirect accesses (IAR, then IDR0..3 as they stood), for
-    /// `hal2 status`.
-    iar_log: std::collections::VecDeque<(u16, [u16; 4])>,
 
     // Internal Registers
     // ctrl[0] = CTRL1 (IDR0), ctrl[1] = CTRL2 IDR0, ctrl[2] = CTRL2 IDR1
@@ -289,6 +315,12 @@ struct Hal2State {
     dma_drive: u16,
     dma_endian: u16,
     dma_relay: u16,
+
+    /// External 8-bit Multiplying DAC (MDAC) volume registers at HPC3 PBUS
+    /// PIO channel 2 (`0x1fbd8800` = `VOLUME_RIGHT`, `0x1fbd8804` = `VOLUME_LEFT`).
+    /// Default to `0xFF` (unity gain) until written by PROM or the OS driver.
+    vol_left: u8,
+    vol_right: u8,
 }
 
 impl Hal2State {
@@ -305,6 +337,22 @@ impl Hal2State {
     fn codecb_cfg(&self) -> (usize, usize, usize) { decode_ctrl1(self.codecb_ctrl[0]) }
     fn aestx_cfg(&self) -> (usize, usize, usize) { decode_ctrl1(self.aestx_ctrl[0]) }
     fn aesrx_cfg(&self) -> (usize, usize, usize) { decode_ctrl1(self.aesrx_ctrl[0]) }
+    fn channels(&self) -> [usize; 4] { [self.codeca_cfg().0, self.codecb_cfg().0, self.aestx_cfg().0, self.aesrx_cfg().0] }
+
+    /// Combined output gain `(left_gain, right_gain)` in `0..=(32768 * 255)`,
+    /// combining the CS4216 Codec A `MUTE` bit (IDR0 bit 10), 5-bit DAC
+    /// attenuators `LA`/`RA` (IDR1 bits 11:7 and 6:2, -1.5 dB/step), and the
+    /// external 8-bit MDAC registers (`VOLUME_LEFT`, `VOLUME_RIGHT`).
+    fn output_gains(&self) -> (i64, i64) {
+        if (self.codeca_ctrl[1] & CODECA_CTRL2_MUTE) != 0 {
+            return (0, 0);
+        }
+        let la = ((self.codeca_ctrl[2] >> CODECA_CTRL2_LA_SHIFT) & CODECA_CTRL2_ATTEN_MASK) as usize;
+        let ra = ((self.codeca_ctrl[2] >> CODECA_CTRL2_RA_SHIFT) & CODECA_CTRL2_ATTEN_MASK) as usize;
+        let gain_l = CODEC_ATTEN_Q15[la] as i64 * self.vol_left as i64;
+        let gain_r = CODEC_ATTEN_Q15[ra] as i64 * self.vol_right as i64;
+        (gain_l, gain_r)
+    }
 }
 
 /// A clock generator's output rate. It is a Bresenham counter: every master
@@ -335,45 +383,39 @@ fn decode_ctrl1(ctrl1: u16) -> (usize, usize, usize) {
 pub struct Hal2 {
     state: Arc<Mutex<Hal2State>>,
     dma_clients: Vec<Arc<dyn DmaClient>>,
-    timer_manager: Arc<std::sync::OnceLock<Arc<TimerManager>>>,
+    running: AtomicBool,
+    tm: Arc<TimerManager>,
     // Per-channel mutable state
     ca_state: Arc<Mutex<CodecAState>>,
-    cb_state: Arc<Mutex<CodecBState>>,
-    at_state: Arc<Mutex<AesTxState>>,
     ar_state: Arc<Mutex<AesRxState>>,
-    // cpal output-callback underrun count (ring buffer empty when the host pulled samples).
-    underruns: Arc<AtomicU64>,
-    // [audio]: which host to play through, and its buffer size.
+    /// Each engine's pacing timer while armed.
+    timers: Mutex<[Option<TimerId>; 4]>,
+    // the `audio` entry: which host to play through, and its buffer size.
     audio: AudioConfig,
+    /// What codec A moved and skipped (`audio status`); codec B is not counted.
+    meter: Arc<Meter>,
+    /// IRIS_AUDIO_DUMP=<file>: the frames codec A reads, at its rate, before
+    /// its volume (see `audio_dump`).
+    dump: Option<Arc<AudioDump>>,
 }
 
-// ─── cpal helpers ─────────────────────────────────────────────────────────────
-
-fn prebuf_samples(rate: u32) -> usize {
-    (rate as usize * 2 * PREBUF_MS as usize) / 1000
-}
-
-/// The host output, through the shared `host_audio` (ring sized for HAL2's
-/// prebuffer).
-fn open_persistent_output(audio: &AudioConfig, underruns: Arc<AtomicU64>, playing: Arc<AtomicBool>) -> Option<AudioOut> {
-    crate::host_audio::open_output(audio, underruns, playing, |rate| prebuf_samples(rate) * RING_BUF_MULTIPLIER, "HAL2", "IRIS_HAL2_CAPTURE")
-}
+/// The rate codec A's stream opens at, until the guest programs one.
+const DEFAULT_RATE: u32 = 44100;
 
 // ─── impl Hal2 ────────────────────────────────────────────────────────────────
 
 impl Hal2 {
-    pub fn new(dma_clients: Vec<Arc<dyn DmaClient>>) -> Self {
-        Self::with_audio(dma_clients, AudioConfig::default())
+    pub fn new(tm: &Arc<TimerManager>, dma_clients: Vec<Arc<dyn DmaClient>>) -> Self {
+        Self::with_audio(tm, dma_clients, AudioConfig::default())
     }
 
-    /// HAL2 playing through the host and buffer `[audio]` asks for.
-    pub fn with_audio(dma_clients: Vec<Arc<dyn DmaClient>>, audio: AudioConfig) -> Self {
+    /// HAL2 playing through the host and buffer the `audio` entry asks for.
+    pub fn with_audio(tm: &Arc<TimerManager>, dma_clients: Vec<Arc<dyn DmaClient>>, audio: AudioConfig) -> Self {
         Self {
             state: Arc::new(Mutex::new(Hal2State {
                 isr: 0,
                 iar: 0,
                 idr: [0; 4],
-                iar_log: std::collections::VecDeque::new(),
                 codeca_ctrl: [0; 3],
                 codecb_ctrl: [0; 3],
                 aestx_ctrl: [0; 3],
@@ -386,24 +428,48 @@ impl Hal2 {
                 dma_drive: 0,
                 dma_endian: 0,
                 dma_relay: 0,
+                vol_left: 0xFF,
+                vol_right: 0xFF,
             })),
             dma_clients,
-            timer_manager: Arc::new(std::sync::OnceLock::new()),
+            running: AtomicBool::new(false),
+            tm: tm.clone(),
             ca_state: Arc::new(Mutex::new(CodecAState::new())),
-            cb_state: Arc::new(Mutex::new(CodecBState { timer_id: None })),
-            at_state: Arc::new(Mutex::new(AesTxState { timer_id: None })),
-            ar_state: Arc::new(Mutex::new(AesRxState { loopback: std::collections::VecDeque::new(), timer_id: None })),
-            underruns: Arc::new(AtomicU64::new(0)),
+            ar_state: Arc::new(Mutex::new(AesRxState { loopback: std::collections::VecDeque::new() })),
+            timers: Mutex::new([None; 4]),
             audio,
+            meter: Meter::new("HAL2", &["analog out"]),
+            dump: AudioDump::from_env(),
         }
     }
 
+    /// Times the host stream ran dry while codec A was playing.
     pub fn underrun_count(&self) -> u64 {
-        self.underruns.load(Ordering::Relaxed)
+        self.ca_state.lock().out.as_ref().map_or(0, |o| o.stats().underruns)
     }
 
-    pub fn set_timer_manager(&self, tm: Arc<TimerManager>) {
-        let _ = self.timer_manager.set(tm);
+    pub fn set_volume_left(&self, val: u8) {
+        let mut s = self.state.lock();
+        if s.vol_left != val {
+            dlog_dev!(LogModule::Hal2, "HAL2: VOLUME_LEFT 0x{:02x} -> 0x{:02x}", s.vol_left, val);
+            s.vol_left = val;
+        }
+    }
+
+    pub fn set_volume_right(&self, val: u8) {
+        let mut s = self.state.lock();
+        if s.vol_right != val {
+            dlog_dev!(LogModule::Hal2, "HAL2: VOLUME_RIGHT 0x{:02x} -> 0x{:02x}", s.vol_right, val);
+            s.vol_right = val;
+        }
+    }
+
+    pub fn volume_left(&self) -> u8 {
+        self.state.lock().vol_left
+    }
+
+    pub fn volume_right(&self) -> u8 {
+        self.state.lock().vol_right
     }
 
     /// Power-on reset: restore all registers and per-channel state to defaults.
@@ -426,6 +492,8 @@ impl Hal2 {
             s.dma_drive  = 0;
             s.dma_endian = 0;
             s.dma_relay  = 0;
+            s.vol_left   = 0xFF;
+            s.vol_right  = 0xFF;
         }
         // Per-channel states: timers already stopped by stop(), just clear audio state.
         self.ca_state.lock().reset_audio();
@@ -435,9 +503,6 @@ impl Hal2 {
     // ── Codec A output timer ──────────────────────────────────────────────────
 
     fn arm_codeca(&self) {
-        let Some(tm) = self.timer_manager.get() else { return; };
-        self.disarm_codeca();
-
         let (dma_ch, mode, rate, pitch_rate) = {
             let s = self.state.lock();
             let (ch, clk, mode) = s.codeca_cfg();
@@ -454,12 +519,17 @@ impl Hal2 {
         crate::pf_instant!(crate::perfetto::events::HAL2_ARM, 0 << 8 | dma_ch);
 
         let dma_client = self.dma_clients[dma_ch].clone();
+        let state = self.state.clone();
         let ca_state = self.ca_state.clone();
-        let mut pacer = Pacer::new(pitch_rate);
+        let meter = self.meter.clone();
+        let dump = self.dump.clone();
+        // The frames one wake moves, kept between wakes: for the host, and as read.
+        let mut pcm: Vec<i16> = Vec::new();
+        let mut raw: Vec<(i16, i16)> = Vec::new();
 
-        self.ca_state.lock().armed_ch = Some(dma_ch);
-        let id = tm.add_recurring(Instant::now() + PACE_PERIOD, PACE_PERIOD, (), move |_| {
+        self.pace(CODEC_A, pitch_rate, move |pacer| {
             let mut due = pacer.due();
+            meter.skipped(0, Skip::Stale, pacer.take_skipped());
             // Keep within READ_AHEAD_MS of the position the guest last polled
             // (see READ_AHEAD_MS); the rest stays due for the next wake.
             if let Some(ahead_words) = dma_client.read_ahead_of_poll() {
@@ -475,101 +545,112 @@ impl Hal2 {
                 return TimerReturn::Continue;
             }
             crate::pf_scope!(crate::perfetto::events::HAL2_PACE, due);
+            let (gain_l, gain_r) = state.lock().output_gains();
             let mut st = ca_state.lock();
-            st.calls += 1;
 
-            // No audio output — still drain DMA so the kernel doesn't hang
-            // waiting for PDMA_CTRL_ACT to clear.
-            let stream_rate = match st.out.as_ref() {
-                Some(o) => o.stream_rate,
-                None => {
-                    for _ in 0..due {
-                        let _ = read_frame_from(&dma_client, mode);
-                    }
-                    return TimerReturn::Continue;
-                }
-            };
-
-            // (Re)build resampler if codec rate changed.
-            // Use codec B rate as the declared input rate (experiment).
-            if st.resampler.as_ref().map_or(true, |r| r.in_rate != pitch_rate) {
-                st.resampler = Some(Resampler::new(pitch_rate, stream_rate));
-                dlog_dev!(LogModule::Hal2, "HAL2: Codec A resampler {}Hz (pitch={}) → {}Hz", rate, pitch_rate, stream_rate);
-            }
-
+            // Read the channel even with no host output, so the kernel's
+            // PDMA_CTRL_ACT wait clears.
+            pcm.clear();
+            raw.clear();
+            let mut got = 0;
             for _ in 0..due {
-                let frame = read_frame_from(&dma_client, mode);
-                if frame.is_some() { st.frames += 1; } else { st.dry_reads += 1; }
-                let was_prebuffering = st.prebuffering;
-
-                match frame {
-                    Some((l, r)) => {
-                        st.dry = 0;
-                        if !st.nonzero_seen && (l != 0 || r != 0) {
-                            dlog_dev!(LogModule::Hal2, "HAL2: Codec A first non-zero: l={} r={}", l, r);
-                            st.nonzero_seen = true;
-                        }
-                        if st.prebuffering {
-                            // Accumulate before feeding the ring to prevent underrun.
-                            st.prebuf.push(l);
-                            st.prebuf.push(r);
-                            if st.prebuf.len() >= prebuf_samples(rate) {
-                                let samples = std::mem::take(&mut st.prebuf);
-                                st.push_to_ring(&samples);
-                                dlog_dev!(LogModule::Hal2, "HAL2: Codec A prebuf flushed ({} frames)", samples.len() / 2);
-                                st.prebuffering = false;
-                            }
-                        } else {
-                            // Active: push directly.
-                            st.push_to_ring(&[l, r]);
-                        }
+                if let Some((l, r)) = read_frame_from(&dma_client, mode) {
+                    got += 1;
+                    if dump.is_some() {
+                        raw.push((l, r));
                     }
-                    None => {
-                        st.dry += 1;
-                        if st.prebuffering && !st.prebuf.is_empty() && st.dry >= DRY_LIMIT {
-                            // Flush whatever we buffered so far rather than waiting forever.
-                            let samples = std::mem::take(&mut st.prebuf);
-                            st.push_to_ring(&samples);
-                            dlog_dev!(LogModule::Hal2, "HAL2: Codec A prebuf flushed (dry) after {} dry reads", st.dry);
-                            st.prebuffering = false;
-                            st.dry = 0;
-                        }
+                    if st.out.is_none() { continue; }
+                    if !st.nonzero_seen && (l != 0 || r != 0) {
+                        dlog_dev!(LogModule::Hal2, "HAL2: Codec A first non-zero: l={} r={}", l, r);
+                        st.nonzero_seen = true;
+                    }
+                    pcm.push(scale_sample(l, gain_l));
+                    pcm.push(scale_sample(r, gain_r));
+                }
+            }
+            meter.add(0, got);
+            meter.skipped(0, Skip::Dry, due - got);
+            if let Some(d) = dump.as_ref() {
+                d.record(0, pitch_rate, raw.iter().copied());
+            }
+            if let Some(o) = st.out.as_mut() {
+                if o.rate() != pitch_rate {
+                    match o.set_rate(pitch_rate) {
+                        Ok(()) => dlog_dev!(LogModule::Hal2, "HAL2: Codec A plays at {}Hz (pitch={})", rate, pitch_rate),
+                        Err(e) => dlog_dev!(LogModule::Hal2, "HAL2: Codec A: {}", e),
                     }
                 }
-
-                // Prebuffering just finished — real audio is now flowing into the ring,
-                // so the cpal callback can start treating an empty ring as a genuine underrun.
-                if was_prebuffering && !st.prebuffering {
-                    if let Some(o) = &st.out {
-                        o.playing.store(true, Ordering::Relaxed);
-                    }
-                }
+                o.write(&pcm);
             }
 
             TimerReturn::Continue
         });
-
-        self.ca_state.lock().timer_id = Some(id);
     }
 
-    fn disarm_codeca(&self) {
-        let id = self.ca_state.lock().timer_id.take();
+    /// Wake `engine` every `PACE_PERIOD` with a pacer counting `rate` frames a second on the machine clock.
+    fn pace(&self, engine: usize, rate: u32, mut tick: impl FnMut(&mut Pacer) -> TimerReturn + Send + 'static) {
+        let mut timers = self.timers.lock();
+        if timers[engine].is_some() { return; }
+        let mut pacer = Pacer::new(rate, self.tm.clock());
+        timers[engine] = Some(self.tm.add_recurring(Instant::now() + PACE_PERIOD, PACE_PERIOD, move || tick(&mut pacer)));
+    }
+
+    fn stop_timer(&self, engine: usize) {
+        let id = self.timers.lock()[engine].take();
         if let Some(id) = id {
-            if let Some(tm) = self.timer_manager.get() { tm.remove(id); }
-            crate::pf_instant!(crate::perfetto::events::HAL2_DISARM, 0);
+            self.tm.remove(id);
+            crate::pf_instant!(crate::perfetto::events::HAL2_DISARM, engine);
         }
-        self.ca_state.lock().reset_audio(); // keeps `out` (stream stays open)
+    }
+
+    /// Stop `engine`'s timer and reset what it fed: codec A keeps its host
+    /// stream open, and the AES receive loopback is emptied.
+    fn disarm(&self, engine: usize) {
+        self.stop_timer(engine);
+        match engine {
+            CODEC_A => self.ca_state.lock().reset_audio(),
+            AES_RX => self.ar_state.lock().loopback.clear(),
+            _ => {}
+        }
+    }
+
+    /// Enable `engine`: a fresh start, with a timer only while its channel is active.
+    fn enable(&self, engine: usize) {
+        self.disarm(engine);
+        let ch = self.state.lock().channels()[engine];
+        if self.dma_clients.get(ch).is_some_and(|c| c.is_active()) { ARM[engine](self); }
+    }
+
+    /// Wire each channel's start and stop to its engines' timers: a stopped channel moves nothing.
+    pub fn watch_dma(self: &Arc<Self>) {
+        for (ch, dma) in self.dma_clients.iter().enumerate() {
+            let me = Arc::downgrade(self);
+            dma.on_active_change(Box::new(move |active| if let Some(h) = me.upgrade() { h.dma_edge(ch, active) }));
+        }
+    }
+
+    /// Runs under the channel's lock: it takes `state`, `timers` and the timer manager,
+    /// none of which a thread holds while waiting for a channel, and never `ca_state`.
+    fn dma_edge(&self, ch: usize, active: bool) {
+        let (en, chans) = { let s = self.state.lock(); (s.dma_enable, s.channels()) };
+        for engine in (CODEC_A..=AES_RX).filter(|&e| en & DMA_EN[e] != 0 && chans[e] == ch) {
+            if active { ARM[engine](self); } else { self.stop_timer(engine); }
+        }
     }
 
     // ── Codec B input (silence writer) timer ─────────────────────────────────
 
     fn arm_codecb(&self) {
-        let Some(tm) = self.timer_manager.get() else { return; };
-        self.disarm_codecb();
-
         let (dma_ch, mode, rate) = {
             let s = self.state.lock();
-            let (ch, clk, mode) = s.codecb_cfg();
+            let (ch, clk, raw_mode) = s.codecb_cfg();
+            let mode = if raw_mode != 0 {
+                raw_mode
+            } else if (s.isr & isr::CODEC_MODE as u16) != 0 {
+                MODE_QUAD
+            } else {
+                MODE_STEREO
+            };
             let rate = s.bres_rate(clk);
             (ch, mode, rate)
         };
@@ -578,9 +659,7 @@ impl Hal2 {
         crate::pf_instant!(crate::perfetto::events::HAL2_ARM, 1 << 8 | dma_ch);
 
         let dma_client = self.dma_clients[dma_ch].clone();
-        let mut pacer = Pacer::new(rate);
-
-        let id = tm.add_recurring(Instant::now() + PACE_PERIOD, PACE_PERIOD, (), move |_| {
+        self.pace(CODEC_B, rate, move |pacer| {
             for _ in 0..pacer.due() {
                 let _ = dma_client.write(0, false);
                 if mode == MODE_STEREO || mode == MODE_QUAD {
@@ -593,24 +672,11 @@ impl Hal2 {
             }
             TimerReturn::Continue
         });
-
-        self.cb_state.lock().timer_id = Some(id);
     }
 
-    fn disarm_codecb(&self) {
-        let id = self.cb_state.lock().timer_id.take();
-        if let Some(id) = id {
-            if let Some(tm) = self.timer_manager.get() { tm.remove(id); }
-            crate::pf_instant!(crate::perfetto::events::HAL2_DISARM, 1);
-        }
-    }
-
-    // ── AES TX drain timer (no cpal output) ──────────────────────────────────
+    // ── AES TX drain timer (no host output) ──────────────────────────────────
 
     fn arm_aestx(&self) {
-        let Some(tm) = self.timer_manager.get() else { return; };
-        self.disarm_aestx();
-
         let (dma_ch, rate) = {
             let s = self.state.lock();
             let (ch, clk, _mode) = s.aestx_cfg();
@@ -623,36 +689,21 @@ impl Hal2 {
 
         let dma_client = self.dma_clients[dma_ch].clone();
         let ar_state = self.ar_state.clone();
-        let mut pacer = Pacer::new(rate);
-
-        let id = tm.add_recurring(Instant::now() + PACE_PERIOD, PACE_PERIOD, (), move |_| {
+        self.pace(AES_TX, rate, move |pacer| {
             for _ in 0..pacer.due() {
                 if let Some((val, st)) = dma_client.read() {
                     if !st.refused() {
-                        ar_state.lock().loopback.push_back(val);
+                        ar_state.lock().push_loopback(val);
                     }
                 }
             }
             TimerReturn::Continue
         });
-
-        self.at_state.lock().timer_id = Some(id);
-    }
-
-    fn disarm_aestx(&self) {
-        let id = self.at_state.lock().timer_id.take();
-        if let Some(id) = id {
-            if let Some(tm) = self.timer_manager.get() { tm.remove(id); }
-            crate::pf_instant!(crate::perfetto::events::HAL2_DISARM, 2);
-        }
     }
 
     // ── AES RX loopback write timer ───────────────────────────────────────────
 
     fn arm_aesrx(&self) {
-        let Some(tm) = self.timer_manager.get() else { return; };
-        self.disarm_aesrx();
-
         let (dma_ch, rate) = {
             let s = self.state.lock();
             let (ch, clk, _mode) = s.aesrx_cfg();
@@ -665,26 +716,13 @@ impl Hal2 {
 
         let dma_client = self.dma_clients[dma_ch].clone();
         let ar_state = self.ar_state.clone();
-        let mut pacer = Pacer::new(rate);
-
-        let id = tm.add_recurring(Instant::now() + PACE_PERIOD, PACE_PERIOD, (), move |_| {
+        self.pace(AES_RX, rate, move |pacer| {
             for _ in 0..pacer.due() {
                 let val = ar_state.lock().loopback.pop_front().unwrap_or(0);
                 let _ = dma_client.write(val, false);
             }
             TimerReturn::Continue
         });
-
-        self.ar_state.lock().timer_id = Some(id);
-    }
-
-    fn disarm_aesrx(&self) {
-        let id = self.ar_state.lock().timer_id.take();
-        if let Some(id) = id {
-            if let Some(tm) = self.timer_manager.get() { tm.remove(id); }
-            crate::pf_instant!(crate::perfetto::events::HAL2_DISARM, 3);
-        }
-        self.ar_state.lock().loopback.clear();
     }
 
     // ── React to dma_enable changes ───────────────────────────────────────────
@@ -698,49 +736,46 @@ impl Hal2 {
         if changed(DMA_EN_CODECA) {
             if enabled(DMA_EN_CODECA) {
                 dlog_dev!(LogModule::Hal2, "HAL2: Codec A DMA enabled");
-                self.arm_codeca();
+                self.enable(CODEC_A);
             } else {
                 dlog_dev!(LogModule::Hal2, "HAL2: Codec A DMA disabled");
-                self.disarm_codeca();
+                self.disarm(CODEC_A);
             }
         }
 
         if changed(DMA_EN_CODECB) {
             if enabled(DMA_EN_CODECB) {
                 dlog_dev!(LogModule::Hal2, "HAL2: Codec B DMA enabled");
-                self.arm_codecb();
+                self.enable(CODEC_B);
             } else {
                 dlog_dev!(LogModule::Hal2, "HAL2: Codec B DMA disabled");
-                self.disarm_codecb();
+                self.disarm(CODEC_B);
             }
         }
 
         if changed(DMA_EN_AES_TX) {
             if enabled(DMA_EN_AES_TX) {
                 dlog_dev!(LogModule::Hal2, "HAL2: AES TX DMA enabled");
-                self.arm_aestx();
+                self.enable(AES_TX);
             } else {
                 dlog_dev!(LogModule::Hal2, "HAL2: AES TX DMA disabled");
-                self.disarm_aestx();
+                self.disarm(AES_TX);
             }
         }
 
         if changed(DMA_EN_AES_RX) {
             if enabled(DMA_EN_AES_RX) {
                 dlog_dev!(LogModule::Hal2, "HAL2: AES RX DMA enabled");
-                self.arm_aesrx();
+                self.enable(AES_RX);
             } else {
                 dlog_dev!(LogModule::Hal2, "HAL2: AES RX DMA disabled");
-                self.disarm_aesrx();
+                self.disarm(AES_RX);
             }
         }
     }
 
     fn disarm_all(&self) {
-        self.disarm_codeca();
-        self.disarm_codecb();
-        self.disarm_aestx();
-        self.disarm_aesrx();
+        (CODEC_A..=AES_RX).for_each(|e| self.disarm(e));
     }
 
     // ── Register access ───────────────────────────────────────────────────────
@@ -760,11 +795,6 @@ impl Hal2 {
     fn handle_iar_write(&self, val: u16) {
         let mut state = self.state.lock();
         state.iar = val;
-        let idr = state.idr;
-        if state.iar_log.len() == 32 {
-            state.iar_log.pop_front();
-        }
-        state.iar_log.push_back((val, idr));
 
         let is_read  = (val & IAR_ACCESS_READ) != 0;
         let typ      = val & IAR_TYPE_MASK;
@@ -773,6 +803,7 @@ impl Hal2 {
         let bres_idx = ((val >> 8) & 0xF) as usize;
 
         if is_read {
+            let subword = val & 1; // 0 = R0 (first 16-bit word), 1 = R1 (second 16-bit word into IDR0)
             match typ {
                 IAR_TYPE_GLOBAL_DMA => match param {
                     IAR_PARAM_0 => state.idr[0] = state.dma_relay,
@@ -784,22 +815,42 @@ impl Hal2 {
                 IAR_TYPE_DMA => match num {
                     IAR_NUM_CODECA => match param {
                         IAR_PARAM_1 => state.idr[0] = state.codeca_ctrl[0],
-                        IAR_PARAM_2 => { state.idr[0] = state.codeca_ctrl[1]; state.idr[1] = state.codeca_ctrl[2]; }
+                        IAR_PARAM_2 => if subword == 1 {
+                            state.idr[0] = state.codeca_ctrl[2];
+                        } else {
+                            state.idr[0] = state.codeca_ctrl[1];
+                            state.idr[1] = state.codeca_ctrl[2];
+                        },
                         _ => {}
                     },
                     IAR_NUM_CODECB => match param {
                         IAR_PARAM_1 => state.idr[0] = state.codecb_ctrl[0],
-                        IAR_PARAM_2 => { state.idr[0] = state.codecb_ctrl[1]; state.idr[1] = state.codecb_ctrl[2]; }
+                        IAR_PARAM_2 => if subword == 1 {
+                            state.idr[0] = state.codecb_ctrl[2];
+                        } else {
+                            state.idr[0] = state.codecb_ctrl[1];
+                            state.idr[1] = state.codecb_ctrl[2];
+                        },
                         _ => {}
                     },
                     IAR_NUM_AES_TX => match param {
                         IAR_PARAM_1 => state.idr[0] = state.aestx_ctrl[0],
-                        IAR_PARAM_2 => { state.idr[0] = state.aestx_ctrl[1]; state.idr[1] = state.aestx_ctrl[2]; }
+                        IAR_PARAM_2 => if subword == 1 {
+                            state.idr[0] = state.aestx_ctrl[2];
+                        } else {
+                            state.idr[0] = state.aestx_ctrl[1];
+                            state.idr[1] = state.aestx_ctrl[2];
+                        },
                         _ => {}
                     },
                     IAR_NUM_AES_RX => match param {
                         IAR_PARAM_1 => state.idr[0] = state.aesrx_ctrl[0],
-                        IAR_PARAM_2 => { state.idr[0] = state.aesrx_ctrl[1]; state.idr[1] = state.aesrx_ctrl[2]; }
+                        IAR_PARAM_2 => if subword == 1 {
+                            state.idr[0] = state.aesrx_ctrl[2];
+                        } else {
+                            state.idr[0] = state.aesrx_ctrl[1];
+                            state.idr[1] = state.aesrx_ctrl[2];
+                        },
                         _ => {}
                     },
                     _ => {}
@@ -808,10 +859,12 @@ impl Hal2 {
                     let idx = bres_idx - 1;
                     match param {
                         IAR_PARAM_1 => state.idr[0] = state.bres_clock_sel[idx],
-                        IAR_PARAM_2 => {
+                        IAR_PARAM_2 => if subword == 1 {
+                            state.idr[0] = state.bres_clock_modctrl[idx];
+                        } else {
                             state.idr[0] = state.bres_clock_inc[idx];
                             state.idr[1] = state.bres_clock_modctrl[idx];
-                        }
+                        },
                         _ => {}
                     }
                 }
@@ -877,10 +930,10 @@ impl Hal2 {
                     if rearm {
                         drop(state);
                         match num {
-                            IAR_NUM_CODECA => self.arm_codeca(),
-                            IAR_NUM_CODECB => self.arm_codecb(),
-                            IAR_NUM_AES_TX => self.arm_aestx(),
-                            IAR_NUM_AES_RX => self.arm_aesrx(),
+                            IAR_NUM_CODECA => self.enable(CODEC_A),
+                            IAR_NUM_CODECB => self.enable(CODEC_B),
+                            IAR_NUM_AES_TX => self.enable(AES_TX),
+                            IAR_NUM_AES_RX => self.enable(AES_RX),
                             _ => {}
                         }
                         return;
@@ -937,16 +990,16 @@ impl Hal2 {
         // Codec A re-arms when the generator it selected is reprogrammed. It
         // no longer re-arms on a codec B change: its period is its own now.
         if (dma_enable & DMA_EN_CODECA) != 0 && ca_clk == bres_idx {
-            self.arm_codeca();
+            self.enable(CODEC_A);
         }
         if (dma_enable & DMA_EN_CODECB) != 0 && cb_clk == bres_idx {
-            self.arm_codecb();
+            self.enable(CODEC_B);
         }
         if (dma_enable & DMA_EN_AES_TX) != 0 && at_clk == bres_idx {
-            self.arm_aestx();
+            self.enable(AES_TX);
         }
         if (dma_enable & DMA_EN_AES_RX) != 0 && ar_clk == bres_idx {
-            self.arm_aesrx();
+            self.enable(AES_RX);
         }
     }
 
@@ -1019,12 +1072,11 @@ impl Hal2 {
     }
 
     pub fn register_locks(self: &Arc<Self>) {
-        use crate::locks::register_lock_fn;
-        let me = self.clone(); register_lock_fn("hal2::state",    move || me.state.is_locked());
-        let me = self.clone(); register_lock_fn("hal2::ca_state", move || me.ca_state.is_locked());
-        let me = self.clone(); register_lock_fn("hal2::cb_state", move || me.cb_state.is_locked());
-        let me = self.clone(); register_lock_fn("hal2::at_state", move || me.at_state.is_locked());
-        let me = self.clone(); register_lock_fn("hal2::ar_state", move || me.ar_state.is_locked());
+        use crate::locks::register_mutex_fn;
+        register_mutex_fn("hal2::state",    self, |h| h.state.is_locked());
+        register_mutex_fn("hal2::ca_state", self, |h| h.ca_state.is_locked());
+        register_mutex_fn("hal2::ar_state", self, |h| h.ar_state.is_locked());
+        register_mutex_fn("hal2::timers",   self, |h| h.timers.is_locked());
     }
 }
 
@@ -1054,21 +1106,13 @@ fn read_frame_from(client: &Arc<dyn DmaClient>, mode: usize) -> Option<(i16, i16
 
 // ─── Device impl ──────────────────────────────────────────────────────────────
 
-impl Default for Hal2 {
-    fn default() -> Self {
-        Self::new(Vec::new())
-    }
-}
-
 impl Device for Hal2 {
     fn step(&self, _cycles: u64) {}
 
     fn start(&self) {
+        self.running.store(true, Ordering::Release);
         // Open persistent audio output once.  Codec A timer will push into it.
-        let audio = open_persistent_output(&self.audio, self.underruns.clone(), Arc::new(AtomicBool::new(false)));
-        if audio.is_none() {
-            eprintln!("HAL2: no audio output available");
-        }
+        let audio = crate::host_audio::open_output(&self.audio, "HAL2", 2, DEFAULT_RATE, &iris_env::AUDIO_CAPTURE_HAL2);
         self.ca_state.lock().out = audio;
 
         // Re-arm any channels that were already enabled (e.g. after a snapshot restore)
@@ -1077,114 +1121,36 @@ impl Device for Hal2 {
     }
 
     fn stop(&self) {
+        self.running.store(false, Ordering::Release);
         self.disarm_all();
         // Drop the audio output stream.
         self.ca_state.lock().out = None;
     }
 
     fn is_running(&self) -> bool {
-        self.timer_manager.get().is_some()
+        self.running.load(Ordering::Acquire)
     }
 
-    fn get_clock(&self) -> u64 { 0 }
-
-    fn register_commands(&self) -> Vec<(String, String)> {
-        vec![("hal2".to_string(), "HAL2 commands: hal2 status".to_string())]
+    /// `audio status`: codec A is the only output counted. Its rate is the
+    /// guest's while its timer runs.
+    fn audio_frames(&self) -> Option<u64> {
+        Some(self.meter.total())
     }
 
-    fn execute_command(&self, cmd: &str, args: &[&str], mut writer: Box<dyn Write + Send>) -> Result<(), String> {
-        if cmd != "hal2" { return Err("Command not found".to_string()); }
-
-        match args.first().map(|s| *s) {
-            Some("status") => {
-                let s = self.state.lock();
-
-                writeln!(writer, "ISR: 0x{:04x}  global_reset_n={} codec_reset_n={} codec_mode={}",
-                    s.isr,
-                    (s.isr & isr::GLOBAL_RESET_N as u16 != 0) as u8,
-                    (s.isr & isr::CODEC_RESET_N  as u16 != 0) as u8,
-                    if s.isr & isr::CODEC_MODE as u16 != 0 { "quad" } else { "indigo" },
-                ).unwrap();
-
-                writeln!(writer, "DMA enable: 0x{:02x}  codeca={} codecb={} aes_tx={} aes_rx={}",
-                    s.dma_enable,
-                    (s.dma_enable & DMA_EN_CODECA != 0) as u8,
-                    (s.dma_enable & DMA_EN_CODECB != 0) as u8,
-                    (s.dma_enable & DMA_EN_AES_TX != 0) as u8,
-                    (s.dma_enable & DMA_EN_AES_RX != 0) as u8,
-                ).unwrap();
-                // dma_drive uses physical HPC3 channel bits (bit N = PBUS channel N)
-                writeln!(writer, "DMA drive:  0x{:02x}  (physical HPC3 channel bitmask)", s.dma_drive).unwrap();
-
-                for i in 0..3 {
-                    let master = if s.bres_clock_sel[i] == 0 { 48000u32 } else { 44100 };
-                    writeln!(writer, "BRES{}: sel={} ({} Hz master)  inc={}  modctrl={}  → {}Hz",
-                        i + 1, s.bres_clock_sel[i], master,
-                        s.bres_clock_inc[i], s.bres_clock_modctrl[i],
-                        s.bres_clock_rate[i],
-                    ).unwrap();
-                }
-
-                let mode_str = |m| match m { 1 => "mono", 2 => "stereo", 3 => "quad", _ => "off" };
-                // bres=0 means CLKID 0: no generator selected.
-
-                let (ca_ch, ca_clk, ca_mode) = s.codeca_cfg();
-                writeln!(writer, "Codec A: ch={} bres={} rate={}Hz mode={}",
-                    ca_ch, ca_clk, s.bres_rate(ca_clk), mode_str(ca_mode)).unwrap();
-                writeln!(writer, "  ctrl1=0x{:04x} ctrl2=[0x{:04x} 0x{:04x}]",
-                    s.codeca_ctrl[0], s.codeca_ctrl[1], s.codeca_ctrl[2]).unwrap();
-
-                let (cb_ch, cb_clk, cb_mode) = s.codecb_cfg();
-                writeln!(writer, "Codec B: ch={} bres={} rate={}Hz mode={}",
-                    cb_ch, cb_clk, s.bres_rate(cb_clk), mode_str(cb_mode)).unwrap();
-
-                let (at_ch, at_clk, _) = s.aestx_cfg();
-                let (ar_ch, ar_clk, _) = s.aesrx_cfg();
-                writeln!(writer, "AES TX: ch={} bres={} rate={}Hz", at_ch, at_clk, s.bres_rate(at_clk)).unwrap();
-                writeln!(writer, "AES RX: ch={} bres={} rate={}Hz", ar_ch, ar_clk, s.bres_rate(ar_clk)).unwrap();
-                drop(s);
-
-                let ca = self.ca_state.lock();
-                writeln!(writer, "Codec A out: {}  pitch: {}  prebuf: {}  prebuffering: {}  timer: {}",
-                    ca.out.as_ref().map_or("none".to_string(), |o| format!("{}Hz", o.stream_rate)),
-                    ca.resampler.as_ref().map_or("none".to_string(), |r| format!("{}Hz", r.in_rate)),
-                    ca.prebuf.len() / 2,
-                    ca.prebuffering,
-                    ca.timer_id.map_or("none".to_string(), |id| format!("{:#x}", id)),
-                ).unwrap();
-                writeln!(writer, "Codec A timer: reads ch={}  calls={}  frames={}  dry reads={}",
-                    ca.armed_ch.map_or("-".to_string(), |c| c.to_string()), ca.calls, ca.frames, ca.dry_reads).unwrap();
-                drop(ca);
-                writeln!(writer, "cpal underruns (samples): {}", self.underruns.load(Ordering::Relaxed)).unwrap();
-
-                writeln!(writer, "Codec B timer: {}",
-                    self.cb_state.lock().timer_id.map_or("none".to_string(), |id| format!("{:#x}", id))).unwrap();
-                writeln!(writer, "AES TX timer: {}",
-                    self.at_state.lock().timer_id.map_or("none".to_string(), |id| format!("{:#x}", id))).unwrap();
-                let ar = self.ar_state.lock();
-                writeln!(writer, "AES RX timer: {}  loopback_len={}",
-                    ar.timer_id.map_or("none".to_string(), |id| format!("{:#x}", id)),
-                    ar.loopback.len(),
-                ).unwrap();
-                drop(ar);
-                let log: Vec<(u16, [u16; 4])> = self.state.lock().iar_log.iter().copied().collect();
-                writeln!(writer, "Recent indirect accesses (IAR: IDR0 IDR1 IDR2 IDR3), oldest first:").unwrap();
-                for (iar, idr) in log {
-                    writeln!(writer, "  {:04x}{}: {:04x} {:04x} {:04x} {:04x}", iar,
-                        if iar & IAR_ACCESS_READ != 0 { " (read)" } else { "" },
-                        idr[0], idr[1], idr[2], idr[3]).unwrap();
-                }
-            }
-            _ => return Err("Usage: hal2 status".to_string()),
-        }
-        Ok(())
+    fn audio_report(&self) -> Option<String> {
+        let ca = self.ca_state.lock();
+        let rate = self.timers.lock()[CODEC_A].is_some().then(|| {
+            let s = self.state.lock();
+            s.bres_rate(s.codeca_cfg().1)
+        }).filter(|&r| r > 0);
+        let outs: Vec<&AudioOut> = ca.out.iter().collect();
+        Some(self.meter.report(&[rate], &outs))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtrb::RingBuffer;
 
     #[test]
     fn bres_modulus_zero_runs_at_the_master_rate() {
@@ -1198,52 +1164,11 @@ mod tests {
         assert_eq!(bres_rate(48000, 0, 0u16.wrapping_sub(4).wrapping_sub(1)), 0);
     }
 
-    fn resample(in_rate: u32, out_rate: u32, n_frames: usize) -> usize {
-        let (mut prod, mut cons) = RingBuffer::<i16>::new(n_frames * 4 + 16);
-        let mut r = Resampler::new(in_rate, out_rate);
-        for i in 0..n_frames {
-            r.push(i as i16, i as i16, &mut prod);
-        }
-        drop(prod);
-        let mut count = 0;
-        while cons.pop().is_ok() { count += 1; }
-        count / 2  // stereo pairs → frames
-    }
-
-    #[test]
-    fn resampler_passthrough() {
-        // 1:1 — every input frame produces exactly one output frame
-        assert_eq!(resample(44100, 44100, 1000), 1000);
-    }
-
-    #[test]
-    fn resampler_downsample_2x() {
-        // 44100 → 22050: every 2 inputs → 1 output, so 1000 in → 500 out
-        let out = resample(44100, 22050, 1000);
-        assert_eq!(out, 500, "44100→22050: expected 500 frames, got {}", out);
-    }
-
-    #[test]
-    fn resampler_upsample_2x() {
-        // 22050 → 44100: every input → 2 outputs, so 1000 in → 2000 out
-        let out = resample(22050, 44100, 1000);
-        assert_eq!(out, 2000, "22050→44100: expected 2000 frames, got {}", out);
-    }
-
-    #[test]
-    fn resampler_upsample_44100_to_48000() {
-        // 44100 → 48000: ratio ~1.0884, so 44100 in → 48000 out (over one second of audio)
-        let out = resample(44100, 48000, 44100);
-        assert_eq!(out, 48000, "44100→48000: expected 48000 frames, got {}", out);
-    }
-
-    /// A late wake must not move a burst: after a 10 ms stall at 11025 Hz
-    /// the next call moves at most 1.25 periods' worth, and the backlog is
-    /// still delivered over the following calls.
     #[test]
     fn pacer_spreads_catch_up_after_a_late_wake() {
-        let mut p = Pacer::new(11025);
-        p.start -= Duration::from_millis(10);
+        let clock = crate::clock::Clock::stepped();
+        let mut p = Pacer::new(11025, &clock);
+        clock.step(10_000_000);
         let per_period = (11025 * PACE_PERIOD.as_micros() as u64).div_ceil(1_000_000);
         let first = p.due();
         assert!(first <= (per_period * 5).div_ceil(4).max(per_period + 1), "moved {} at once", first);
@@ -1252,43 +1177,233 @@ mod tests {
         assert!(total >= 110, "backlog not delivered: {}", total);
     }
 
-    /// A 1 kHz tone at 11025 Hz, resampled to 48 kHz, against the ideal
-    /// sine at the best-fitting delay. Repeating samples (the old resampler)
-    /// misses by about a fifth of the amplitude; interpolation must be close.
+    /// A stopped machine clock owes no frames.
     #[test]
-    fn resampler_11025_to_48000_follows_the_waveform() {
-        let (inr, outr, f, amp) = (11025u32, 48000u32, 1000.0f64, 16000.0f64);
-        let n = 11025;
-        let (mut prod, mut cons) = RingBuffer::<i16>::new(n * 12);
-        let mut r = Resampler::new(inr, outr);
-        for k in 0..n {
-            let v = (amp * (2.0 * std::f64::consts::PI * f * k as f64 / inr as f64).sin()) as i16;
-            r.push(v, v, &mut prod);
-        }
-        drop(prod);
-        let mut out = Vec::new();
-        while let Ok(v) = cons.pop() { out.push(v as f64); }
-        let left: Vec<f64> = out.iter().step_by(2).copied().collect();
-        let body = &left[1000..left.len() - 1000];
-        let mut best = f64::MAX;
-        for step in 0..400 {
-            let delay = step as f64 * 0.01; // input samples
-            let mut err = 0.0;
-            for (j, v) in body.iter().enumerate() {
-                let t = (j + 1000) as f64 / outr as f64 - delay / inr as f64;
-                let want = amp * (2.0 * std::f64::consts::PI * f * t).sin();
-                err += (v - want) * (v - want);
-            }
-            best = best.min((err / body.len() as f64).sqrt() / amp);
-        }
-        assert!(best < 0.03, "RMS error {:.3} of the amplitude", best);
+    fn pacer_waits_while_the_machine_clock_is_stopped() {
+        let clock = crate::clock::Clock::new();
+        let mut p = Pacer::new(44100, &clock);
+        clock.stop();
+        p.due();
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(p.due(), 0);
     }
 
+    /// A stall past PACE_MAX_BACKLOG is dropped and counted.
     #[test]
-    fn resampler_downsample_48000_to_44100() {
-        // 48000 → 44100: ratio ~0.919, so 48000 in → 44100 out
-        let out = resample(48000, 44100, 48000);
-        assert_eq!(out, 44100, "48000→44100: expected 44100 frames, got {}", out);
+    fn pacer_counts_the_stall_it_skips() {
+        let mut p = Pacer::new(11025, &crate::clock::Clock::stepped());
+        p.due_at(Duration::from_secs(5));
+        assert_eq!(p.take_skipped(), 11025 * 5 - 11025 * PACE_MAX_BACKLOG.as_millis() as u64 / 1000);
+    }
+}
+
+/// The host end of codec A, as the Indy runs it.
+#[cfg(test)]
+mod host_tests {
+    use super::*;
+    use crate::host_audio::test_signal::*;
+    use crate::traits::{DmaClient, DmaStatus};
+
+    /// An HPC3 channel whose descriptor chain loops one buffer of 16-bit
+    /// samples, each in the low half of its word, as the guest leaves it.
+    /// While `late` is set, the guest has fallen behind: from the next
+    /// whole frame on, the channel has nothing to give.
+    struct Looping {
+        words: Vec<u32>,
+        at: std::sync::atomic::AtomicUsize,
+        /// Every read, whether it gave a word or not.
+        polled: AtomicU64,
+        late: AtomicBool,
+    }
+
+    impl DmaClient for Looping {
+        fn read(&self) -> Option<(u32, DmaStatus)> {
+            self.polled.fetch_add(1, Ordering::Relaxed);
+            if self.late.load(Ordering::Relaxed) && self.at.load(Ordering::Relaxed) % 2 == 0 {
+                return None;
+            }
+            let i = self.at.fetch_add(1, Ordering::Relaxed);
+            Some((self.words[i % self.words.len()], DmaStatus::ok()))
+        }
+        fn write(&self, _val: u32, _eop: bool) -> DmaStatus {
+            DmaStatus::ok()
+        }
+    }
+
+    /// A channel the guest arms and stops by hand, telling its listener as HPC3 does.
+    #[derive(Default)]
+    struct Switch {
+        active: AtomicBool,
+        listener: Mutex<Option<Box<dyn Fn(bool) + Send + Sync>>>,
+    }
+
+    impl Switch {
+        fn set(&self, on: bool) {
+            let l = self.listener.lock();
+            self.active.store(on, Ordering::Relaxed);
+            if let Some(f) = l.as_ref() { f(on); }
+        }
+    }
+
+    impl DmaClient for Switch {
+        fn read(&self) -> Option<(u32, DmaStatus)> { None }
+        fn write(&self, _val: u32, _eop: bool) -> DmaStatus { DmaStatus::ok() }
+        fn is_active(&self) -> bool { self.active.load(Ordering::Relaxed) }
+        fn on_active_change(&self, f: Box<dyn Fn(bool) + Send + Sync>) { *self.listener.lock() = Some(f); }
+    }
+
+    /// An engine paces only while it is enabled and its channel is active, as on
+    /// an idle Indy where IRIX leaves the engines on over stopped channels.
+    #[test]
+    fn an_engine_paces_only_while_enabled_and_its_channel_is_active() {
+        let chans: Vec<Arc<Switch>> = (0..3).map(|_| Arc::default()).collect();
+        let h = Arc::new(Hal2::new(&Arc::new(TimerManager::new()), chans.iter().map(|c| c.clone() as Arc<dyn DmaClient>).collect()));
+        h.watch_dma();
+        {
+            let mut s = h.state.lock();
+            s.bres_clock_rate[0] = 48000;
+            let ctrl = |ch: u16| ch | 1 << CTRL1_CLOCK_SHIFT | (MODE_STEREO as u16) << CTRL1_MODE_SHIFT;
+            (s.codeca_ctrl[0], s.codecb_ctrl[0], s.aestx_ctrl[0]) = (ctrl(0), ctrl(1), ctrl(2));
+            s.dma_enable = DMA_EN_CODECA | DMA_EN_CODECB | DMA_EN_AES_TX;
+        }
+        let timers = || h.timers.lock().map(|t| t.is_some());
+        h.apply_dma_enable(0, DMA_EN_CODECA | DMA_EN_CODECB | DMA_EN_AES_TX);
+        h.reclock_active(1);
+        assert_eq!(timers()[..3], [false; 3], "an engine paces over a stopped channel");
+
+        h.state.lock().dma_enable &= !DMA_EN_AES_TX;
+        h.apply_dma_enable(DMA_EN_AES_TX, 0);
+        chans.iter().for_each(|c| c.set(true));
+        assert_eq!(timers()[..3], [true, true, false], "arming a channel starts only its enabled engine");
+
+        chans[0].set(false);
+        assert_eq!(timers()[..3], [false, true, false], "stopping a channel stops its engine");
+        Device::stop(&*h);
+    }
+
+    /// Codec A's timer hands the recorder the frames it read, as read, at
+    /// the codec's rate. The wake is the host's, so the test waits for frames.
+    #[test]
+    fn codec_a_records_what_it_reads_at_its_rate() {
+        let words: Vec<u32> = (1..=8).collect();
+        let dma = Arc::new(Looping { words: words.clone(), at: Default::default(), polled: Default::default(), late: AtomicBool::new(false) });
+        let (dump, bytes) = crate::dev::audio_dump::tests::dump();
+        let mut h = Hal2::new(&Arc::new(TimerManager::new()), vec![dma]);
+        h.dump = Some(dump);
+        {
+            let mut s = h.state.lock();
+            s.bres_clock_rate[0] = 48000;
+            s.codeca_ctrl[0] = (1 << CTRL1_CLOCK_SHIFT | (MODE_STEREO as u16) << CTRL1_MODE_SHIFT) as u16;
+            s.dma_enable = DMA_EN_CODECA;
+        }
+        h.apply_dma_enable(0, DMA_EN_CODECA);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while bytes.records().iter().map(|(_, f)| f.len()).sum::<usize>() < 64 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Device::stop(&h);
+        let recs = bytes.records();
+        assert!(recs.iter().all(|(rate, _)| *rate == 48000));
+        let played: Vec<i16> = recs.iter().flat_map(|(_, f)| f.iter().flat_map(|&(l, r)| [l, r])).collect();
+        let want: Vec<i16> = words.iter().map(|&w| w as i16).cycle().take(played.len()).collect();
+        assert!(played.len() >= 128 && played == want, "{} samples", played.len());
+    }
+
+    /// Codec A at 48 kHz stereo on a stepped machine clock, into a detached
+    /// host stream. The pace timer still wakes on the timer thread, so `run`
+    /// steps the clock and waits for the frames that step made due to land.
+    struct Played {
+        h: Hal2,
+        dma: Arc<Looping>,
+        host: TestHost,
+        clock: crate::clock::Clock,
+        _tm: Arc<TimerManager>,
+        pcm: Vec<i16>,
+        polls: u64,
+        written: u64,
+    }
+
+    impl Played {
+        fn new(tone: &[i16]) -> Self {
+            let clock = crate::clock::Clock::stepped();
+            let tm = Arc::new(TimerManager::with_clock(clock.clone()));
+            let dma = Arc::new(Looping { words: tone.iter().map(|&v| u32::from(v as u16)).collect(), at: Default::default(), polled: Default::default(), late: AtomicBool::new(false) });
+            let h = Hal2::new(&tm, vec![dma.clone()]);
+            let (out, host) = detached(48000, 2);
+            h.ca_state.lock().out = Some(out);
+            {
+                let mut s = h.state.lock();
+                s.bres_clock_rate[0] = 48000;
+                // DMA channel 0, CLKID 1, stereo.
+                s.codeca_ctrl[0] = (1 << CTRL1_CLOCK_SHIFT | (MODE_STEREO as u16) << CTRL1_MODE_SHIFT) as u16;
+                s.dma_enable = DMA_EN_CODECA;
+            }
+            h.apply_dma_enable(0, DMA_EN_CODECA);
+            Self { h, dma, host, clock, _tm: tm, pcm: Vec::new(), polls: 0, written: 0 }
+        }
+
+        /// 2 ms of machine time at a time, 96 frames each, which the host takes as it is due.
+        fn run(&mut self, ms: u64) {
+            for _ in 0..ms / 2 {
+                self.clock.step(2_000_000);
+                // A late channel reads once a frame and gets nothing; otherwise two words.
+                let late = self.dma.late.load(Ordering::Relaxed);
+                self.polls += if late { 96 } else { 192 };
+                self.written += if late { 0 } else { 96 };
+                let caught_up = || self.dma.polled.load(Ordering::Relaxed) >= self.polls
+                    && self.h.ca_state.lock().out.as_ref().is_some_and(|o| o.stats().written >= self.written);
+                assert!(crate::test_board::until(caught_up), "the pace timer never made the frames due");
+                self.pcm.extend(self.host.render(96));
+            }
+        }
+
+        fn frames(&self) -> f64 {
+            self.dma.at.load(Ordering::Relaxed) as f64 / 2.0
+        }
+    }
+
+    /// The whole way from the DMA channel to the host: codec A on BRES1 at
+    /// 48 kHz, its recurring timer pacing the channel by the machine clock.
+    /// The host hears the buffer's two tones, each on its own side at full
+    /// level, for as long as the channel moved.
+    #[test]
+    fn a_tone_in_guest_memory_reaches_the_host_on_a_stepped_clock() {
+        // Five and ten cycles fill the 512-frame buffer exactly.
+        let (left, right) = (5.0 * 48000.0 / 512.0, 10.0 * 48000.0 / 512.0);
+        let mut p = Played::new(&tones(512, 48000, left, right, 16000.0));
+        p.run(800);
+        let moved = p.frames() as u64;
+        assert_eq!(moved, 48000 * 800 / 1000, "the clock ran");
+        let heard = sounding(&p.pcm, 2);
+        // The tone's silent frames, two a lap, are not sounding.
+        let n = (heard.len() / 2) as u64;
+        assert!(n <= moved && n + 400 >= moved, "{n} of {moved} frames heard");
+        assert_tones(&heard, 2, 48000, left, right, 15000);
+    }
+
+    /// Codec A playing a 440 Hz tone on the left and 880 Hz on the right,
+    /// the guest falling behind for 0.3 s so the host stream runs dry, then
+    /// catching up. Both sides of the gap must be the tone with each
+    /// channel on its own side, as long as the channel moved, and the gap
+    /// must count as an underrun. The stream's own underrun handling is tested in `host_audio`.
+    #[test]
+    fn a_tone_survives_an_underrun_on_a_stepped_clock() {
+        // 11 and 22 cycles fill the 1200-frame buffer exactly.
+        let mut p = Played::new(&tones(1200, 48000, 440.0, 880.0, 16000.0));
+        p.run(600);
+        p.dma.late.store(true, Ordering::Relaxed);
+        let (first, before) = (p.frames(), p.h.underrun_count());
+        p.run(300);
+        let (paused, underran) = (p.frames(), p.h.underrun_count() - before);
+        p.dma.late.store(false, Ordering::Relaxed);
+        p.run(600);
+        p.dma.late.store(true, Ordering::Relaxed);
+        let second = p.frames() - paused;
+        // What the host still holds plays out.
+        p.run(300);
+        let heard = Heard { rate: 48000, channels: 2, pcm: std::mem::take(&mut p.pcm) };
+        assert_a_tone_either_side_of_a_pause(&heard, 440.0, 880.0, 8000, [first / 48000.0, second / 48000.0]);
+        assert!(underran > 0, "the host stream ran dry while the guest was late");
     }
 }
 
@@ -1340,5 +1455,88 @@ mod clkid_tests {
         let (_, clk, _) = s.codecb_cfg();
         assert_eq!(clk, 2);
         assert_eq!(s.bres_rate(clk), 44100, "CLKID 2 is BRES2, not BRES3");
+    }
+
+    #[test]
+    fn ctrl2_r0_and_r1_read_back_both_words_via_idr0() {
+        let hal2 = Hal2::new(&Arc::new(TimerManager::new()), Vec::new());
+        // Write Codec A CTRL2 (0x1408): IDR0 = 0x03ab, IDR1 = 0x05cd
+        hal2.write(HAL2_IDR0, 0x03ab);
+        hal2.write(HAL2_IDR1, 0x05cd);
+        hal2.write(HAL2_IAR, 0x1408);
+
+        // Clear IDRs, then read R0 (0x1488) and R1 (0x1489) via IDR0
+        hal2.write(HAL2_IDR0, 0);
+        hal2.write(HAL2_IDR1, 0);
+        hal2.write(HAL2_IAR, 0x1488);
+        assert_eq!(hal2.read(HAL2_IDR0).data, 0x03ab);
+
+        hal2.write(HAL2_IDR0, 0);
+        hal2.write(HAL2_IAR, 0x1489);
+        assert_eq!(hal2.read(HAL2_IDR0).data, 0x05cd);
+
+        // Same for BRES1 CTRL2 (0x2108 -> 0x2188 / 0x2189): 32 kHz (inc=2, denom=3, modctrl=0xfffe)
+        hal2.write(HAL2_IDR0, 0);
+        hal2.write(HAL2_IAR, 0x2104); // 48 kHz master
+        hal2.write(HAL2_IDR0, 2);
+        hal2.write(HAL2_IDR1, 0xfffe);
+        hal2.write(HAL2_IAR, 0x2108);
+        assert_eq!(hal2.state.lock().bres_rate(1), 32000);
+
+        hal2.write(HAL2_IDR0, 0);
+        hal2.write(HAL2_IAR, 0x2188);
+        assert_eq!(hal2.read(HAL2_IDR0).data, 2);
+        hal2.write(HAL2_IAR, 0x2189);
+        assert_eq!(hal2.read(HAL2_IDR0).data, 0xfffe);
+    }
+
+    #[test]
+    fn mdac_volume_and_cs4216_dac_attenuation_scale_samples() {
+        let hal2 = Hal2::new(&Arc::new(TimerManager::new()), Vec::new());
+        // Default: unmuted, 0 dB attenuation, MDAC = 0xFF -> exact passthrough
+        let (gl, gr) = hal2.state.lock().output_gains();
+        assert_eq!(scale_sample(16000, gl), 16000);
+        assert_eq!(scale_sample(-16000, gr), -16000);
+
+        // MDAC volume scaling (IRIX a2_dd.o / PROM / NetBSD haltwo)
+        hal2.set_volume_left(0);
+        hal2.set_volume_right(64);
+        let (gl, gr) = hal2.state.lock().output_gains();
+        assert_eq!(scale_sample(16000, gl), 0);
+        assert_eq!(scale_sample(25500, gr), 6400);
+
+        // Restore MDAC to 255 and test CS4216 5-bit DAC attenuator (4 steps = -6.0 dB, ~0.501x)
+        hal2.set_volume_left(255);
+        hal2.set_volume_right(255);
+        hal2.write(HAL2_IDR0, 0);
+        hal2.write(HAL2_IDR1, (4 << CODECA_CTRL2_LA_SHIFT) | (15 << CODECA_CTRL2_RA_SHIFT));
+        hal2.write(HAL2_IAR, 0x1408);
+        let (gl, gr) = hal2.state.lock().output_gains();
+        assert_eq!(scale_sample(32767, gl), 16422);
+        assert_eq!(scale_sample(32767, gr), 2456);
+
+        // CS4216 MUTE bit (IDR0 bit 10 = 0x0400) silences both channels
+        hal2.write(HAL2_IDR0, CODECA_CTRL2_MUTE);
+        hal2.write(HAL2_IDR1, 0);
+        hal2.write(HAL2_IAR, 0x1408);
+        let (gl, gr) = hal2.state.lock().output_gains();
+        assert_eq!((gl, gr), (0, 0));
+        assert_eq!(scale_sample(32767, gl), 0);
+    }
+}
+
+#[cfg(test)]
+mod loopback_tests {
+    use super::*;
+
+    #[test]
+    fn idle_receiver_drops_oldest_samples_instead_of_growing_forever() {
+        let mut state = AesRxState { loopback: std::collections::VecDeque::new() };
+        for sample in 0..AES_LOOPBACK_WORDS + 10 {
+            state.push_loopback(sample as u32);
+        }
+        assert_eq!(state.loopback.len(), AES_LOOPBACK_WORDS);
+        assert_eq!(state.loopback.pop_front(), Some(10));
+        assert_eq!(state.loopback.back().copied(), Some((AES_LOOPBACK_WORDS + 9) as u32));
     }
 }

@@ -8,7 +8,7 @@
 //! `scsi dayna`, the changer subcommands (`eject`, `add`, `list`, `del`,
 //! `next`), the whole of `cow`, and the [`crate::workstation::DiscChanger`]
 //! operations the window, the CI socket and iris-gui use. What is one chip's
-//! alone (`scsi regs`, the WD's `wdt`, `defer` and `debug`) stays with the
+//! alone (`scsi regs`, the WD's `defer` and `debug`) stays with the
 //! chip, which tries [`scsi_subcommand`] first and handles the rest itself.
 
 use std::io::Write;
@@ -196,8 +196,8 @@ pub fn cow_command(ctl: &impl ScsiTargets, args: &[&str], w: &mut dyn Write) -> 
         Some("status") => ctl.with_targets(|targets| {
             targets.iter().enumerate()
                 .filter_map(|(id, d)| d.as_ref().map(|d| (id, d)))
-                .map(|(id, d)| if let Some(dirty) = d.cow_dirty() {
-                    format!("SCSI {}: COW overlay, {} dirty sectors", id, dirty)
+                .map(|(id, d)| if let Some(summary) = d.cow_summary() {
+                    format!("SCSI {}: COW overlay, {}", id, summary)
                 } else {
                     format!("SCSI {}: direct (no overlay)", id)
                 })

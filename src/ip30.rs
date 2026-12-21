@@ -3,7 +3,7 @@
 //! bank descriptors put it. `ip30_machine` builds and drives it.
 //!
 //! The map, from OpenBSD's `ip30.h` and Linux's `ip30-xtalk.c` (also
-//! `docs/Octane/ip30-address-map.md`):
+//! `docs/octane-ip30-address-map.md`):
 //!
 //! | Range | What |
 //! |---|---|
@@ -11,6 +11,7 @@
 //! | `0x0ff0_0000` | HEART's processor-interface registers |
 //! | `0x1000_0000 + (w << 24)` | widget `w`'s 16 MiB small window |
 //! | `0x2000_0000` up | SDRAM through HEART's bank descriptors (`heart_mem::HeartRam`); its first 16 KiB bus-error here |
+//! | `0x8_0000_0000 + w × 2 GiB` | widget `w`'s 2 GiB window (the Bridge's only) |
 //! | `w << 36` | widget `w`'s 64 GiB large window (8 to 15) |
 //!
 //! Widget 0 is the Crossbow, 8 HEART, 15 the onboard Bridge (whose window
@@ -22,34 +23,33 @@
 //! of 4 KiB slots over the R10000's 40-bit physical space, each pointing at
 //! the device that answers it.
 //!
-//! Set IRIS_IP30_TRACE=1 to log unmapped accesses as they happen.
+//! `log heart on` logs unmapped accesses as they happen.
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use parking_lot::Mutex;
 
 use crate::dev::heart_mem::HeartRam;
-use crate::pci::BarRun;
 use crate::physical::Physical;
 use crate::ppmem::devmap::{entry_eq, SLOT_SHIFT};
 use crate::traits::{BusDevice, BusRead16, BusRead32, BusRead64, BusRead8, BUS_ERR, BUS_OK};
 
 /// Widget numbers on the Octane's Crossbow.
 pub const WIDGET_XBOW: u8 = 0x0;
-pub const WIDGET_HEART: u8 = 0x8;
+pub use iris_base::widget::WIDGET_HEART;
 pub const WIDGET_BRIDGE: u8 = 0xf;
+/// The ports the Crossbow switches, 9 to 15.
+pub const SWITCHED_WIDGETS: Range<u8> = 9..16;
 
-/// Widget `w`'s small window: 16 MiB at `0x1000_0000 + (w << 24)`.
-pub const fn widget_small_base(w: u8) -> u64 {
-    0x1000_0000 | (w as u64) << 24
-}
-pub const WIDGET_SMALL_SIZE: u64 = 0x0100_0000;
-/// Widget `w`'s large window (widgets 8 to 15): 64 GiB at `w << 36`.
-pub const fn widget_large_base(w: u8) -> u64 {
-    (w as u64) << 36
-}
-pub const WIDGET_LARGE_SIZE: u64 = 1 << 36;
+/// HEART as the widgets address it: widget 8, taking an interrupt packet at
+/// offset 0x80 that names one of its 64 interrupt bits.
+pub const HEART_HOST: crate::xtalk::XtalkHost =
+    crate::xtalk::XtalkHost { widget: WIDGET_HEART, int_packet: 0x80, int_packet_mask: !0, vectors: 64 };
+
+// The widget windows, which the boards on the widgets also need.
+pub use iris_base::widget::{widget_large_base, widget_long_base, widget_small_base, WIDGET_LARGE_SIZE, WIDGET_LONG_SIZE, WIDGET_SMALL_SIZE};
 /// Where SDRAM space ends: the first large window.
 pub const SDRAM_SPACE_END: u64 = crate::dev::heart_mem::SDRAM_END;
 const _: () = assert!(SDRAM_SPACE_END == widget_large_base(8));
@@ -72,9 +72,7 @@ pub fn memory_map(banks_mb: &[u32]) -> crate::memory_map::MemoryMap {
     ])
 }
 
-/// Where the CPU was at the end of its last batch, for the unmapped log.
-/// The machine's batch hook stores it.
-pub static LAST_PC: [AtomicU64; crate::cpu::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::cpu::smp::MAX_CPUS];
+pub use iris_base::smp::LAST_PC;
 
 /// What answers an address nothing claims: a bus error, noted with the PC
 /// for the monitor's `ip30 unmapped`.
@@ -96,9 +94,7 @@ impl Unmapped {
         let pc = LAST_PC[crate::cpu::smp::current_cpu()].load(Ordering::Relaxed);
         let mut u = self.misses.lock();
         if !u.iter().any(|&(a, w, _)| a == addr && w == write) {
-            if std::env::var_os("IRIS_IP30_TRACE").is_some() {
-                eprintln!("ip30: unmapped {} at {addr:#x} (pc {pc:#x})", if write { "write" } else { "read" });
-            }
+            crate::dlog!(crate::devlog::LogModule::Heart, "ip30: unmapped {} at {addr:#x} (pc {pc:#x})", if write { "write" } else { "read" });
             u.push((addr, write, pc));
             if u.len() == 64 {
                 self.full.store(true, Ordering::Relaxed);
@@ -136,10 +132,17 @@ pub struct Ip30Bus {
     /// The widgets on the Crossbow's ports 9 to 15, and whether each also
     /// takes its large window.
     widgets: Mutex<[Option<(Arc<dyn BusDevice>, bool)>; 16]>,
-    /// Per port, the runs of its small window that a PCI BAR decodes whole
-    /// (the Bridge's [`crate::pci::BarRun`]s, offsets in the window), mapped
-    /// over the widget while its link is up.
-    runs: Mutex<[Vec<BarRun>; 16]>,
+    /// Per port, what answers its 2 GiB window, if anything does.
+    long: Mutex<[Option<Arc<dyn BusDevice>>; 16]>,
+    /// Per port, what answers its 64 GiB window when that is a view of the
+    /// widget's XIO space of its own (a Bridge's), not the widget itself.
+    huge: Mutex<[Option<Arc<dyn BusDevice>>; 16]>,
+    /// Per port, the runs that a PCI BAR decodes whole (the Bridge's runs),
+    /// mapped over the widget while its link is up. A run starting below
+    /// 16 MiB is in the small window, one in the first 2 GiB in the 2 GiB
+    /// window and the 64 GiB window, any other in the 64 GiB window alone;
+    /// all are offsets in XIO space.
+    runs: Mutex<[Vec<(Range<u64>, Arc<dyn BusDevice>)>; 16]>,
 }
 
 impl Ip30Bus {
@@ -151,7 +154,15 @@ impl Ip30Bus {
         let unmapped = Arc::new(Unmapped::default());
         phys.set_default(unmapped.clone(), "unmapped (bus error)");
         ram.rebuild();
-        Self { phys, ram, unmapped, widgets: Mutex::new(Default::default()), runs: Mutex::new(Default::default()) }
+        Self {
+            phys,
+            ram,
+            unmapped,
+            widgets: Mutex::new(Default::default()),
+            long: Mutex::new(Default::default()),
+            huge: Mutex::new(Default::default()),
+            runs: Mutex::new(Default::default()),
+        }
     }
 
     /// Put `dev` at physical `start..end` (`end` exclusive, rounded up to a
@@ -166,14 +177,29 @@ impl Ip30Bus {
     /// with `large`, its large window. Routed only while the link is alive;
     /// until `set_widget_link(w, true)` both windows bus-error.
     pub fn attach_widget(&self, w: u8, dev: Arc<dyn BusDevice>, large: bool) {
-        assert!((9..16).contains(&w), "ip30: widget {w} is not a port the Crossbow switches");
+        assert!(SWITCHED_WIDGETS.contains(&w), "ip30: widget {w} is not a port the Crossbow switches");
         self.widgets.lock()[w as usize] = Some((dev, large));
+    }
+
+    /// Put `dev` behind port `w`'s 2 GiB window, gated by the link as the
+    /// small window is. Call before [`Self::init`].
+    pub fn attach_long_window(&self, w: u8, dev: Arc<dyn BusDevice>) {
+        assert!(SWITCHED_WIDGETS.contains(&w), "ip30: widget {w} is not a port the Crossbow switches");
+        self.long.lock()[w as usize] = Some(dev);
+    }
+
+    /// Put `dev` behind port `w`'s 64 GiB window, gated by the link as the
+    /// small window is. Call before [`Self::init`]; a widget attached with
+    /// its large window takes that window itself.
+    pub fn attach_huge_window(&self, w: u8, dev: Arc<dyn BusDevice>) {
+        assert!(SWITCHED_WIDGETS.contains(&w), "ip30: widget {w} is not a port the Crossbow switches");
+        self.huge.lock()[w as usize] = Some(dev);
     }
 
     /// Fill the widget windows as each link stands (dead). Call once, after
     /// the devices are registered and before the CPU runs.
     pub fn init(&self) {
-        for w in 9..16 {
+        for w in SWITCHED_WIDGETS {
             self.set_widget_link(w, false);
         }
     }
@@ -190,7 +216,7 @@ impl Ip30Bus {
     /// callback lands here, outside the Crossbow's own lock. Ports other
     /// than 9 to 15 have no windows to switch.
     pub fn set_widget_link(&self, w: u8, alive: bool) {
-        if !(9..16).contains(&w) {
+        if !SWITCHED_WIDGETS.contains(&w) {
             return;
         }
         let widgets = self.widgets.lock();
@@ -198,13 +224,19 @@ impl Ip30Bus {
             self.unmap(widget_small_base(w), WIDGET_SMALL_SIZE);
             return;
         };
-        let mut windows = vec![(widget_small_base(w), WIDGET_SMALL_SIZE)];
+        let mut windows = vec![(widget_small_base(w), WIDGET_SMALL_SIZE, dev.clone())];
         if *large {
-            windows.push((widget_large_base(w), WIDGET_LARGE_SIZE));
+            windows.push((widget_large_base(w), WIDGET_LARGE_SIZE, dev.clone()));
         }
-        for (base, size) in windows {
+        if let Some(long) = &self.long.lock()[w as usize] {
+            windows.push((widget_long_base(w), WIDGET_LONG_SIZE, long.clone()));
+        }
+        if let Some(huge) = &self.huge.lock()[w as usize] {
+            windows.push((widget_large_base(w), WIDGET_LARGE_SIZE, huge.clone()));
+        }
+        for (base, size, dev) in windows {
             if alive {
-                self.phys.map(base, base + size, dev.clone(), &format!("widget {w:#x}"));
+                self.phys.map(base, base + size, dev, &format!("widget {w:#x}"));
             } else {
                 self.unmap(base, size);
             }
@@ -215,32 +247,65 @@ impl Ip30Bus {
     }
 
     /// Widget `w` says which runs of its small window a PCI BAR decodes
-    /// whole (the Bridge's `on_bar_runs`): map them over the widget while
+    /// whole (the Bridge's BAR runs): map them over the widget while
     /// its link is up, giving the runs it named before back to the widget.
-    pub fn set_widget_runs(&self, w: u8, new: Vec<BarRun>) {
-        if !(9..16).contains(&w) {
+    pub fn set_widget_runs(&self, w: u8, new: Vec<(Range<u64>, Arc<dyn BusDevice>)>) {
+        if !SWITCHED_WIDGETS.contains(&w) {
             return;
         }
         let widgets = self.widgets.lock();
         let mut runs = self.runs.lock();
         let old = std::mem::replace(&mut runs[w as usize], new);
         let Some((dev, _)) = &widgets[w as usize] else { return };
-        let base = widget_small_base(w);
         // The window's first page is the widget's own registers, never a
         // run: it answers as the widget exactly while the link is up.
-        if !entry_eq(self.phys.entry_at(base), Arc::as_ptr(dev)) {
+        if !entry_eq(self.phys.entry_at(widget_small_base(w)), Arc::as_ptr(dev)) {
             return; // link down: `set_widget_link` maps them when it comes up
         }
-        for r in &old {
-            self.phys.map(base + r.start, base + r.end, dev.clone(), &format!("widget {w:#x}"));
+        let views = self.views(w);
+        for (r, _) in &old {
+            for (base, under) in Self::run_windows(w, r, dev, &views) {
+                self.phys.map(base + r.start, base + r.end, under, &format!("widget {w:#x}"));
+            }
         }
         self.map_runs(w, &runs[w as usize]);
     }
 
-    fn map_runs(&self, w: u8, runs: &[BarRun]) {
-        let base = widget_small_base(w);
-        for r in runs {
-            self.phys.map(base + r.start, base + r.end, r.dev.clone(), &format!("widget {w:#x} pci bar"));
+    /// Port `w`'s 2 GiB and 64 GiB windows, where it has them.
+    fn views(&self, w: u8) -> [Option<Arc<dyn BusDevice>>; 2] {
+        [self.long.lock()[w as usize].clone(), self.huge.lock()[w as usize].clone()]
+    }
+
+    /// Where run `r` of widget `w` lies and what answers there without it: a
+    /// run below 16 MiB is in the small window (the widget), one in the first
+    /// 2 GiB in the 2 GiB window (`long`) and the 64 GiB window (`huge`), and
+    /// any other in the 64 GiB window alone. A window the widget does not
+    /// have is left out.
+    fn run_windows(
+        w: u8,
+        r: &Range<u64>,
+        dev: &Arc<dyn BusDevice>,
+        [long, huge]: &[Option<Arc<dyn BusDevice>>; 2],
+    ) -> Vec<(u64, Arc<dyn BusDevice>)> {
+        if r.start < WIDGET_SMALL_SIZE {
+            return vec![(widget_small_base(w), dev.clone())];
+        }
+        let mut at = Vec::new();
+        if r.end <= WIDGET_LONG_SIZE {
+            at.extend(long.iter().map(|l| (widget_long_base(w), l.clone())));
+        }
+        if r.end <= WIDGET_LARGE_SIZE {
+            at.extend(huge.iter().map(|h| (widget_large_base(w), h.clone())));
+        }
+        at
+    }
+
+    fn map_runs(&self, w: u8, runs: &[(Range<u64>, Arc<dyn BusDevice>)]) {
+        let views = self.views(w);
+        for (r, dev) in runs {
+            for (base, _) in Self::run_windows(w, r, dev, &views) {
+                self.phys.map(base + r.start, base + r.end, dev.clone(), &format!("widget {w:#x} pci bar"));
+            }
         }
     }
 
@@ -453,6 +518,11 @@ impl BusDevice for CachedFlashLines {
     #[cfg(feature = "jitv2")]
     fn gen_ptr(&self, addr: u64) -> *const AtomicU64 {
         self.bus.gen_ptr(addr)
+    }
+
+    #[cfg(feature = "jitv2")]
+    fn code_page(&self, addr: u64) -> Option<crate::traits::CodePage> {
+        self.bus.code_page(addr)
     }
 }
 

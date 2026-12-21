@@ -1,4 +1,10 @@
-# IRIS Interrupt Map — SGI Indy (IP24 / Guinness) & Indigo2 (IP22 / Fullhouse)
+# IRIS interrupt map
+
+How each machine's interrupt sources reach the processor's Cause bits. The
+Indy (IP24) and Indigo2 (IP22) come first; the [Octane](#octane-ip30) and the
+[O2](#o2-ip32) follow.
+
+## Indy and Indigo2
 
 All information derived from: IRIX `kern/sys/IP22.h`, `kern/ml/IP22.c`, `kern/sys/hpc3.h`,
 IOC2 datasheet, MAME `ioc2.cpp`/`ioc2.h`, Linux `arch/mips/include/asm/sgi/ip22.h`, and live
@@ -128,8 +134,10 @@ fan-out mechanism and, notably, why fullhouse's Newport driver doesn't use GIO_I
 the GFIFO handler at `VECTOR_GIO0` → L0 bit 0.
 
 On IP22 fullhouse all three GIO interrupt lines are shared between GFX slot and expansion
-slots; the EXTIO register disambiguates which slot fired. On IP24 Indy, GFX slot gets the
-three dedicated pins and expansion slots route through MAP instead.
+slots, as a wired OR; the EXTIO register disambiguates which slot fired. On IP24 Indy, GFX
+slot gets the three dedicated pins and expansion slots route through MAP instead. A second
+Newport on an Indy puts its retrace and FIFO interrupts, ORed, on its slot's single pin
+(`GIO_EXP0`); whether real hardware routes them that way is not yet confirmed.
 
 ---
 
@@ -225,11 +233,8 @@ Everything above this section is written for IP24/Indy. Fullhouse (Indigo2) expo
 *second*, more compact interrupt register block — **INT2** at HPC3 PBUS PIO channel 4
 (`HPC3_INT2_ADDR = 0x1FBD9000`), distinct from Indy's INT3 registers at PIO channel 6
 (`HPC3_INT3_ADDR = 0x1FBD9880` = `IOC_BASE + 0x80`). Real IRIX picks between them **at
-boot, per-machine, based on detected chip revision** — not by board type alone:
-
-```c
-#define HPC3_INT_ADDR (is_ioc1() ? HPC3_INT3_ADDR : HPC3_INT2_ADDR)
-```
+boot, per-machine, based on detected chip revision** — not by board type alone.
+`HPC3_INT_ADDR` names INT3 when `is_ioc1()` is true and INT2 otherwise.
 
 `is_ioc1()` is computed from `HPC3_SYS_ID`'s (`0x1FBD9858`) chip-revision field
 (`CHIP_REV_MASK = 0xE0`, `CHIP_IOC1 = 0x20`): it's `0` ("pre-006 fullhouse") whenever the
@@ -277,8 +282,8 @@ PIO6 has `MAP_POL` at the same relative offset instead (a genuinely different re
 
 Real IRIX (this kernel tree) never references `PCON_CLR_*`/`PCON_*_RESET_N` from any driver
 — these are defined but unused by the version of IRIX in this tree, so their effect (IRIS
-clears the shared `L1_STAT` `VERTICAL_RETRACE` bit when a clear strobe is asserted) is
-speculative, not confirmed by a live call site.
+clears that slot's EXT_IO retrace bit, and `L1_STAT` `VERTICAL_RETRACE` once no slot's retrace
+is pending) is speculative, not confirmed by a live call site.
 
 ### EXT_IO / `HPC3_EXT_IO_ADDR` (fullhouse only, `0x1FBD9900`)
 
@@ -334,8 +339,11 @@ whether that slot's bit for this vector is clear; if so it calls
 `andi v0, s1, 0x1000` / `→EXP0 dispatch`) — matches this table's bit layout exactly.
 
 IRIS implements this fan-out for real: `IocInterrupt::Gio{Sg,S0,S1}{Fifo,Graphics,Retrace}`
-(`ioc.rs`) each set the one shared L0/L1 bit *and* clear/set their own EXT_IO bit; `GIO_SLOT_MAP`
-picks which variant a given `GioSlot` uses per profile.
+(`ioc.rs`) each drive their own EXT_IO bit (slot 1 has none) and the one shared L0/L1 bit;
+`GIO_SLOT_MAP` picks which variant a given `GioSlot` uses per profile. The IOC keeps every
+source's level, and a shared bit is the OR of the sources on it: the three slots' variants
+and the direct `FifoFull`/`Graphics`/`VerticalRetrace` sources. One slot letting go leaves
+the bit set while another still asserts; its EXT_IO bit tells IRIX which one.
 
 ### Why Newport retrace is delivered through GIO_INTERRUPT_1, not GIO_INTERRUPT_2
 
@@ -379,3 +387,94 @@ Note: `graphics_cb`/`gfx_drain_cb` (an earlier, incorrect model treating "graphi
 "fifo-drain" as distinct real Newport signals) were removed from `Rex3` — Newport only has
 2 real interrupt pins, `FIFO_INT_N` and `VV_INT_N` (REX3 datasheet); everything above uses
 only those two, routed through whichever `IocInterrupt`/EXT_IO variant is appropriate.
+
+---
+
+## Octane (IP30)
+
+Sources: `src/ip30.rs` (the Bridge's PCI routing), `src/dev/heart.rs`,
+`src/dev/bridge.rs`, `src/ip30_machine.rs`, and the register tables in
+[octane-ip30-address-map.md](octane-ip30-address-map.md).
+
+**Path:** device → Bridge interrupt pin → interrupt packet to HEART → ISR bit
+→ the five HEART levels → Cause bits 10 to 14.
+
+### Bridge pins
+
+The Bridge has eight interrupt pins. Each PCI device's pins reach them by
+the rule in `bridge::PIN_WIRING`: INTA and INTC of device n go to pin n, INTB and
+INTD to pin n ^ 4. No board document gives the rule; it is taken from how
+the system's software numbers the pins.
+
+| Pin | Source in iris |
+|---|---|
+| 0 | ISP1040 0 (slot 0, INTA) |
+| 1 | ISP1040 1 (slot 1, INTA) |
+| 2 | IOC3 Ethernet (slot 2, INTA) |
+| 3 | RAD1 audio (slot 3, INTA; the RAD1 raises none); a virtio device's INTB when it is at device 7 (the first it takes) |
+| 4 | IOC3 SuperIO: serial, keyboard and mouse (board IRQ 4); also a virtio device's INTA when it is placed at device 4, which loses one of the two in a guest that routes both |
+| 5 | password jumper on the hardware; not driven; a virtio device's INTA when it is at device 5 (the second it takes) |
+| 6 | power switch on the hardware; not driven; a virtio device's INTA when it is placed at device 6 |
+| 7 | AC fail on the hardware; not driven; a virtio device placed at device 7 raises INTB instead |
+
+OpenBSD's `ioc` driver does not take the SuperIO interrupt from pin 4 by
+number: it uses the pin of the first empty Bridge slot, which is 4 on a real
+Octane. With a virtio device in slot 4 it picks another pin and the serial
+console stops once the kernel's own polled output ends, so slot 4 stays empty
+by default (virtio-serial in 7, virtio-9p in 5).
+
+When a pin that the Bridge's INT_ENABLE has rises, the Bridge sends an
+interrupt packet. Its vector is the pin's Interrupt(x) Host register, and it
+goes to the widget and address in INT_DEST (HEART, widget 8, offset 0x80). The vector numbers are the guest's
+choice: PROM 4.17 and IRIX put the IOC3's serial on 16 and its Ethernet
+on 17.
+
+### HEART
+
+ISR is 64 bits. A level is up for a processor when any of its ISR bits is set
+in that processor's IMR (HEART MODE bit 13 enables interrupts at all).
+
+| Level | ISR bits | Cause bit | Sources |
+|---|---|---|---|
+| 0 | 0 – 15 | 10 | 0 generic, 1 and 2 graphics flow control, 3 – 15 widget packets |
+| 1 | 16 – 31 | 11 | widget packets (the IOC3's serial and Ethernet under IRIX) |
+| 2 | 32 – 49 | 12 | 32 – 39 widget packets, 41 power switch, 42 – 45 debugger, 46 – 49 inter-processor, one per processor |
+| 3 | 50 | 13 | HEART's timer on the hardware; iris never raises it (the compare register is stored, not compared) |
+| 4 | 51 – 63 | 14 | errors on the hardware; iris raises none of them (see [octane-ip30.md](octane-ip30.md)) |
+
+Cause bit 15 is the R10000's own Count and Compare, which is how IRIX keeps
+time. A processor sets another's inter-processor bit with a set-ISR write.
+
+---
+
+## O2 (IP32)
+
+Sources: `iris-crime/src/lib.rs`, `src/dev/mace_isa.rs`, `src/dev/mace.rs`,
+`src/ip32.rs` (MACE's PCI routing), and the CRIME specification (rev 1.5,
+table 5-5) and MACE specification (table 90).
+
+**Path:** device → CRIME INTSTAT bit → CRIME's one output → Cause bit 10
+(IP2). iris drives every CRIME interrupt to IP2.
+
+| CRIME bit | Source | Driven by iris |
+|---|---|---|
+| 0, 1 | video input channels 1 and 2 | no |
+| 2 | video output channel | no |
+| 3 | MACE Ethernet (MEC) | yes |
+| 4 | MACE peripheral: serial and parallel (the ISA cascade) | yes |
+| 5 | MACE peripheral: keyboard, mouse, RTC, UST timers | yes |
+| 6 | MACE peripheral: audio | yes |
+| 7 | MACE PCI error conditions | no |
+| 8 | PCI input 0: internal SCSI (device 1, INTA) | yes |
+| 9 | PCI input 1: external SCSI (device 2, INTA) | yes |
+| 10 | PCI input 2: the option slot's INTA (device 3) | yes |
+| 11 | PCI input 3 (device 4, INTA): no O2 board populates it; routed and kept spare for virtio-serial, which the O2 does not fit yet | nothing on it |
+| 12 | PCI input 4 | no device |
+| 13 – 15 | PCI inputs 5 – 7: the option slot's INTB to INTD, shared | yes |
+| 16 – 19 | GBE timing interrupts, edge-latched until cleared in HARDINT | yes |
+| 20 | CPU interface error | no |
+| 21 | memory error | no |
+| 22 – 27 | rendering engine FIFO and idle | no |
+| 28, 29 | software interrupts 0 and 1 (SOFTINT) | by the guest's writes |
+| 30 | CPU SysCorErr | no |
+| 31 | VICE | no |

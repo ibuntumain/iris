@@ -21,7 +21,7 @@
 
     <!-- Host-camera capture for the emulated IndyCam (VINO video-in source).
          User-facing: Video-In tab → "Test Camera" (live preview), and
-         [vino] source = "camera" once IRIX is booted. Requires the matching
+         a `camera` device at the video input once IRIX is booted. Requires the matching
          NSCameraUsageDescription in Info.plist. See
          docs/appstore-review-response.md. -->
     <key>com.apple.security.device.camera</key>
@@ -33,7 +33,7 @@
 
     <!-- Persist access to user-selected disk images / PROMs / ISOs across
          launches via app-scoped security-scoped bookmarks (see
-         iris-gui/src/macos_sandbox.rs). Required for the bookmark create/resolve
+         iris-gui/core/src/model/macos_sandbox.rs). Required for the bookmark create/resolve
          to succeed under the sandbox; without it they fail silently. -->
     <key>com.apple.security.files.bookmarks.app-scope</key>
     <true/>

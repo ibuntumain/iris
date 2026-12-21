@@ -73,6 +73,21 @@ Two bugs, both fixed:
    Errata-style E/G gave the "position dependent" stubs: a 45-degree stroke
    evaluated half a pixel behind its start lands in the neighbouring row.
 
+4. (2026-12-17) A LENGTH32 chunk that is cut short has no last pixel. A
+   software-Z line longer than 32 pixels (OpenGL with the depth test on does
+   the same as IRIS GL) is one SETUP, then one ZPATTERN GO per 32 pixels, each
+   mask MSB-aligned to its chunk. draw_line_bresenham treated the 32nd pixel
+   of a truncated chunk as the line's last: no step after it (and SKIPLAST /
+   no pattern advance). The next GO then started on that pixel again, so the
+   line ended one pixel short per full chunk and every mask after the first
+   sat one more pixel early. Seen as GL line boxes with gaps at the far
+   corners (a 300-pixel line drew 291, a 150-row one 146; depth test off was
+   right, the depth value made no difference). Now `is_last` is false on a
+   truncated chunk in both engines (JIT: `truncated_v` in emit_draw_iline).
+   Test: test_soft_z_line_continues_past_each_length32_chunk. Not checked on
+   a real Indy; the guest's own mask layout (remaining bits in the last GO)
+   only fits a 32-pixel advance.
+
 Tests: test_zpattern_write_restarts_pattern_for_soft_z_lines (fsn's stroke
 sequence), test_bresround_decides_the_d_zero_step (both settings, both
 engines), test_fline_fractional_both_ends_matches_geometry (2000 random
@@ -81,8 +96,8 @@ lines, both engines), test_fline_fsn_label_stroke.
 MAME is no reference here: its line code ignores ZPATTERN and steps x/y in
 1/16-pixel units, which hides any wrong first step.
 
-Also found with fsn.rec (REX3_REPLAY_ENGINE=interp vs jit, bisected with
-REX3_REPLAY_LIMIT, diffed with REX3_REPLAY_STATE): the Cranelift shader ended
+Also found with fsn.rec (IRIS_REX_REPLAY_ENGINE=interp vs jit, bisected with
+IRIS_REX_REPLAY_LIMIT, diffed with IRIS_REX_REPLAY_STATE): the Cranelift shader ended
 a SPAN like a BLOCK row (x back to XSAVE, y + 1); a span leaves XSTART one
 past XEND and YSTART alone (spec §3.5.3, draw_span, MAME). And at a row end
 it left a disabled pattern's bit position stale where the interpreter

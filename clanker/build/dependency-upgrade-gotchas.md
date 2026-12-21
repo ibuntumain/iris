@@ -7,7 +7,7 @@ windows-sys 0.52 / libchdman-rs 0.288` and iris-gui off `dirs 5 / if-addrs 0.13
 
 ## windows-sys: `Win32_Foundation` was arriving by accident
 
-`src/thread_affinity.rs` calls `SetThreadAffinityMask`/`GetCurrentThread`, and
+`iris-base/src/thread_affinity.rs` calls `SetThreadAffinityMask`/`GetCurrentThread`, and
 both signatures name `Foundation::HANDLE`. windows-sys gates that module behind
 the **`Win32_Foundation`** feature, which `Win32_System_Threading` does *not*
 imply — in 0.52 the generated binding even carried a
@@ -31,6 +31,10 @@ least made Cargo *validate the feature names* on every host; it is now gated to
 even the feature names are checked.
 
 ## cpal 0.18 API churn (`src/dev/hal2.rs`)
+
+History (2026-11-13): iris no longer depends on cpal; every sound device
+plays through the `iris-audio` crate (`devices/host-audio-is-iris-audio.md`).
+Kept for anyone reading old code.
 
 Four unrelated breaks in the audio-output path:
 
@@ -118,9 +122,9 @@ that referenced an arch-gated struct, so the latent breakage only surfaced then.
 
 Fix: the dependency now lives in
 `[target.'cfg(target_os = "windows")'.dependencies]`. Both consumers were
-already gated — `src/thread_affinity.rs` behind `#[cfg(windows)]`, and
-`src/ppmem/map_windows.rs` reached only via `#[cfg_attr(windows, path = ...)]`
-in `src/ppmem/map.rs` — so nothing off-Windows ever referenced the crate.
+already gated — `iris-base/src/thread_affinity.rs` behind `#[cfg(windows)]`, and
+`iris-mem/src/ppmem/map_windows.rs` reached only via `#[cfg_attr(windows, path = ...)]`
+in `iris-mem/src/ppmem/map.rs` — so nothing off-Windows ever referenced the crate.
 
 **Before adding another `Win32_*` feature**, confirm the crate stays out of the
 non-Windows graphs:
@@ -130,6 +134,19 @@ cargo tree -e normal --target riscv64gc-unknown-linux-gnu -i windows-sys
 # must print "nothing to print"
 ```
 
-Related: `Cargo.lock` is gitignored, so CI re-resolves the graph on every run.
-A build can go red with no commit touching the code that broke — check the
-resolved crate versions in the log before hunting through the diff.
+## Cargo.lock is tracked (since 2026-12-17)
+
+Until then `Cargo.lock` was gitignored and CI re-resolved the graph on every
+run. On 2026-12-17 every PR went red at once: `sgi-disk` 0.1.1, a patch
+release, moved its `part-tables` dependency from 0.2 to 0.3, while
+`iris-gui-core` still asked for `part-tables` 0.2 itself. Two
+`SgiPartitionType`s then failed to match in `disk_browser.rs`. Local builds
+stayed green on their old lockfiles.
+
+The root `Cargo.lock` is now committed, so CI builds what the lock says.
+Update dependencies on purpose: `cargo update -p <crate>` (or a whole
+`cargo update`), build and test, and commit the lock with the change. When a
+crate that iris uses directly also arrives through another crate's API (as
+`part-tables` does through `sgi-disk`), raise both requirements together.
+`iris-audio/Cargo.lock` stays ignored: it is only for building that crate on
+its own.

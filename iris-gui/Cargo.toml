@@ -2,14 +2,14 @@
 name = "iris-gui"
 version = "0.1.0"
 edition = "2021"
-description = "SGI Indy and Indigo2 emulator"
+description = "SGI workstation and server emulator"
 license = "BSD-3-Clause"
 
 [package.metadata.deb]
 maintainer = "Dani Sarfati <dani@funkervogt.com>"
 copyright = "2025 Dani Sarfati"
 license-file = "../LICENSE"
-extended-description = "IRIS emulates SGI Indy and Indigo2 workstations with runtime-selectable MIPS R4400, R5000, or R10000 CPUs and boots IRIX 6.5 and 5.3 to a usable system with shell, networking, and X11."
+extended-description = "IRIS emulates SGI Indy, Indigo2, O2, Octane, Origin, Onyx, Fuel and Tezro systems with runtime-selectable MIPS processors. It runs IRIX 6.5 and 5.3 with networking and graphical or serial consoles, depending on the machine."
 # `$auto` runs dpkg-shlibdeps, which resolves the pcap variant's libpcap link to
 # the correctly-versioned package name for the build's distro — including the
 # Ubuntu 24.04 `t64` rename (libpcap0.8 -> libpcap0.8t64). That's why we DON'T
@@ -54,11 +54,7 @@ assets = [
 [features]
 # Distributed build. Hides source-checkout tools such as premiere preparation.
 # Machine TOML storage is shared by source, Release, and App Store builds.
-bundled = []
-# Mac App Store distribution build. Implies `bundled`, and additionally hides
-# the CI/Automation config tab (the iris-ci socket is a developer automation
-# feature unusable in the sandbox). Set by .github/workflows/appstore.yml.
-appstore = ["bundled"]
+bundled = ["iris-gui-core/bundled"]
 # PCAP bridged networking. Off by default because it adds a hard build-time
 # dependency on a pcap library (libpcap headers on Unix, a WinPcap-compatible
 # `wpcap` SDK on Windows). When enabled, the Network tab can enumerate host
@@ -82,17 +78,19 @@ hostgl = ["hostcall", "iris/hostgl"]
 # gains Start/Stop for a .pftrace to open at ui.perfetto.dev.
 # Build with: cargo build -p iris-gui --features perfetto
 perfetto = ["iris/perfetto"]
+# Experimental GPU-authoritative raster backends in the embedded core.
+wgpu = ["iris/wgpu", "iris-gui-core/wgpu"]
 
 [dependencies]
 # The GUI always enables the graphics JITs (`gpujit`: REX3 draw shaders and
-# IMPACT raster pipelines); the `appstore` build turns both off at run time
-# with IRIS_NO_JIT. CHD, camera, DaynaPort, and Ultra64 device support are
+# IMPACT raster pipelines). CHD, camera, DaynaPort, and Ultra64 device support are
 # unconditional in the core and selected at runtime; Ultra64 requires an
 # external gopher64 bridge peer.
 iris = { path = "..", features = ["gpujit"] }
+# The toolkit-free model and controllers every shell shares.
+iris-gui-core = { path = "core" }
 eframe = { version = "0.36", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
 egui = "0.36"
-crossbeam-channel = "0.5"
 parking_lot = "0.12"
 # Match iris's winit version — Ps2Controller::push_kb takes
 # winit::keyboard::KeyCode.
@@ -107,23 +105,9 @@ toml = "1"
 dirs = "6"
 log = "0.4"
 env_logger = "0.11"
-# Read the host's own interface addresses (Networking tab: first-free subnet
-# presets + overlap warnings). Reads addresses via getifaddrs — no entitlement,
-# and it does not trigger the macOS 15 Local Network prompt (that's for talking
-# *to* LAN peers, not enumerating your own NICs).
-if-addrs = "0.15"
-# GUI text catalogs (locales/<language>/*.ftl, see src/i18n.rs). Fluent handles
-# plurals and argument formatting per language; sys-locale picks the system
-# language when the user hasn't chosen one.
-fluent-bundle = "0.16"
-fluent-syntax = "0.12"
-unic-langid = "0.9"
-sys-locale = "0.3"
 
-# macOS App Sandbox: NSURL security-scoped bookmarks let the App Store build
-# reopen user-selected disk images / PROMs / ISOs across launches. These crates
-# are already in the build graph (eframe/winit/rfd pull them in); we enable a
-# few extra type features and use them only under `feature = "appstore"`.
+# macOS: these crates are already in the build graph (eframe/winit/rfd pull
+# them in); a few extra type features for the host helpers (host.rs).
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
 objc2-foundation = { version = "0.3", features = [

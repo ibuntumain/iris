@@ -4,11 +4,14 @@ The Octane is SGI's 1997 workstation: one or two R10000s on HEART (the memory
 controller and interrupt hub), a Crossbow switch joining the widgets, the
 onboard Bridge (XIO to PCI) carrying two QLogic ISP1040 SCSI controllers, the
 IOC3 I/O chip (serial ports, keyboard and mouse, the clock, Ethernet) and RAD
-audio, and a graphics board on one of the XIO ports. IRIS emulates a
-single-processor Octane with a 195 MHz R10000.
+audio, and a graphics board on one of the XIO ports. IRIS emulates an
+Octane with one or two processors ([two processors](octane-ip30-multiprocessor.md)):
+a 195 MHz R10000 by default, or a 360 MHz R12000 or a 600 MHz R14000. The
+Bridge's PCI bus, its wiring and reset are described in [pci.md](pci.md).
 
-With the stock IP30 PROM (the 879,312-byte image, SHA-256 `ee4722ca6f9b821f…`)
-and an installed IRIX 6.5.30 disk, the machine boots to a serial login.
+With the built-in IP30 PROM (version 4.17, the 879,312-byte image, SHA-256
+`ee4722ca6f9b821f…`) and an installed IRIX 6.5.30 disk, the machine boots to a
+serial login.
 `hinv` reports the processor, HEART revision D, 128 MB, Crossbow 1.3, both
 QL1040B controllers with the disk at unit 1 on controller 0, both IOC3 serial
 ports, the parallel port, `ef0` and the RAD audio processor. With the Solid
@@ -20,66 +23,75 @@ example `playaiff`) comes out of the host's audio device; `no_audio` turns it
 off. `reboot` comes back to the login prompt. jitv2 builds run it too.
 
 iris-gui runs the Octane as well: choose "SGI Octane (IP30)" as the platform.
-The editor fixes the CPU at the R10000, offers the three IMPACT boards or no
-graphics board, limits banks to 64 to 512 MB filled from bank 0, and asks for the IP30
-PROM image and an optional flash file. The Indy and Indigo2 NVRAM seeding and
-Ethernet-address row do not apply and are skipped.
+The editor offers the Octane's three processors, its IMPACT and VPro boards or
+no graphics board, and the bank sizes HEART takes. The PROM is the built-in one
+unless you pick an image, and the flash file is optional. The Indy and Indigo2
+NVRAM seeding and Ethernet-address row do not apply and are skipped.
 
 ## Configure the machine
 
-An Octane is set up with the shared keys; `[octane]` holds what only an
-Octane has.
+An Octane is set up with the shared keys; `[machine] flash` is the one key
+only it has. (`[machine] flash` is the older spelling, still read.)
 
 ```toml
-prom  = "IP30prom.bin"        # the stock IP30 PROM (not built in)
+# prom = "IP30prom.bin"      # optional: overrides the built-in 4.17 PROM
 nvram = "nvram.bin"           # the DS1685 clock's NVRAM: the PROM's settings
 banks = [128]                 # MB in each HEART bank
-headless = true               # no window; console=d in the NVRAM for a serial console
+headless = true               # no window, no keyboard
 serial_log = "serial.log"
 nat_subnet = "192.0.2.0/24"
 
 [machine]
 profile = "octane_ip30"
 cpu = "r10000"
-
-[octane]
 flash = "flash-ip30.bin"      # keep the PROM's flash records between runs
 
-[graphics]
-# board = "maximpact"         # "solidimpact" (default), "highimpact", "maximpact", "v6", "v8", "v10", "v12" or "none"
+# The graphics board is a device entry: type = "impact" (default model "solid"; "high", "max"),
+# type = "vpro" (model "v6", "v8", "v10" or "v12"), or type = "none" at = "graphics".
+[[devices]]                   # headless: no board
+type = "none"
+at   = "graphics"
 
 [[port_forward]]
 proto = "tcp"
 host_port = 2323
 guest_port = 23
 
-[scsi.1]
+[[devices]]
+type = "hdd"
+at   = "scsi0/t1"
 path = "irix6530.raw"
 overlay = true
 ```
 
 Paths are relative to the directory iris runs in. Every key is listed in
-[FEATURES.md](../FEATURES.md). `machine.cpu` must be `r10000`. `[clock]
-fixed_mhz` sets CP0 Count; unset it is 97.5 MHz, half of the R10000's
-195 MHz pipeline clock.
+[FEATURES.md](../FEATURES.md). `machine.cpu` is `r10000` (revision 2.7),
+`r12000` (revision 3.5, 2 MB secondary cache) or `r14000` (revision 2.4, 2 MB).
+`[clock] fixed_mhz` sets CP0 Count, half the pipeline clock. Unset it is
+97.5 MHz for the 195 MHz R10000, 180 MHz for a 360 MHz R12000 and 300 MHz for a
+600 MHz R14000.
 
 ## PROM and flash
 
-The PROM image is not built in and is not shipped with iris: `prom` must name
-the stock IP30 PROM, at most 1 MiB. It is loaded into the boot flash, a 1 MiB
-part with the Intel/Sharp command set on the Bridge's first chip select,
-where the PROM also keeps its persistent records. `[octane] flash` names a
-file holding the whole flash, so those records survive from run to run; it
-is created from `prom` when missing or empty, and an existing file of
-exactly 1 MiB is used as it stands (delete it after changing `prom`). A
-file of any other size is refused with an error and left untouched. Without it the flash starts from
-`prom` every run.
+iris carries the IP30 PROM 4.17 from the IRIX 6.5.30 media and runs it
+when `prom` is left at its default, unless `prom.bin` or `IP30prom.bin` (the
+name IRIX ships it under in `/usr/cpu/firmware`) is in the directory iris runs
+in. `prom = "(embedded)"` selects the built-in PROM whatever files are there,
+and a file `prom` names must load (at most 1 MiB) or iris stops with an error.
+
+The PROM is loaded into the boot flash, a 1 MiB part with the Intel/Sharp
+command set on the Bridge's first chip select, where the PROM also keeps its
+persistent records. `[machine] flash` names a file holding the whole flash, so
+those records survive from run to run; it is created from the PROM when missing
+or empty, and an existing file of exactly 1 MiB is used as it stands (delete it
+after changing `prom`). A file of any other size is refused with an error and
+left untouched. Without it the flash starts from the PROM every run.
 
 ## Memory
 
 `banks` lists the megabytes in each of HEART's four banks (each a matched
-pair of DIMMs). Valid sizes are 64, 128, 256 and 512; fill the banks from the
-first with no gap, 2 GB at most. The shared default `[128, 128]` is 256 MB.
+pair of DIMMs). Valid sizes are 64, 128, 256, 512, 1024 and 2048; fill the
+banks from the first with no gap, 8 GB at most. The shared default `[128, 128]` is 256 MB.
 The PROM sizes the banks itself; IRIX has been booted with 128 MB.
 
 ## NVRAM
@@ -92,27 +104,66 @@ console.
 
 ## Disks
 
-The `[scsi.N]` tables list the devices on the two ISP1040s: `N` 1-15 is the
-id on the internal bus (controller 0), `N` = 16 + id that id on the external
-bus (controller 1), or use `controller = 1`. IRIX expects its system disk at
-id 1 on controller 0. Raw images and `overlay = true` work as on the other
+The `[[devices]]` entries list the devices on the two ISP1040s: `scsi0/t1` to `scsi0/t15` are the
+ids on the internal bus (controller 0), `scsi1/t1` to `scsi1/t15` those on the external
+bus (controller 1). IRIX expects its system disk at
+`scsi0/t1`. Raw images and `overlay = true` work as on the other
 machines ([STORAGE.md](../STORAGE.md)). The controller's own firmware is
 stored and never run; SCSI commands go to iris's shared target model. The
 monitor's `scsi` and `cow` commands reach controller 0 (`scsi1`, `cow1` the
 external bus).
 
+The PROM loads a file from a disk's volume header
+(`boot -f dksc(0,1,8)vmlinux`) one ELF segment per SCSI read, and its
+ISP1040 driver cannot issue a read of more than about 720 KB: a larger one
+times out, and one over about 1.1 MB also corrupts the PROM's adapter state
+and panics it. This is the PROM's own limit, not the emulator's. IRIX's
+volume-header files are small enough; an 11 MB Linux `vmlinux` is not.
+`mkvh build` splits each larger segment of an ELF executable into 512 KB
+segments, which the PROM loads one after another, so a Linux kernel put in
+the volume header with `mkvh` boots from disk (`--no-split` copies a file
+unchanged). Loading over the network (`bootp()vmlinux`) has no such limit.
+
+More storage goes on an option board in a spare XIO slot (a `pci_shoehorn` or
+`pci_cage` device, the PCI module; see [pci.md](pci.md#option-boards-in-xio-slots)):
+an [NVMe controller](nvme.md) (`type = "nvme"`), or a
+[Fibre Channel adapter](fibre-channel.md) with a loop of disks (`type = "qla2200"`).
+
+## Shared directory and virtio-serial
+
+The onboard Bridge has four free PCI devices (4 to 7). iris uses 5 to 7 for virtio devices
+that need a guest driver (IRIX has none of its own); device 4's INTA is the IOC3's SuperIO
+interrupt pin, so nothing takes it. A virtio entry with no `at` takes them in the order
+7, 5, 6; `at = "xio15/pci0/N"` picks one:
+
+- A `virtio_9p` device puts a host directory on the Bridge, which a
+  guest with a 9P2000.L driver mounts by its `tag`. `owners = "passthrough"`
+  with `uid_map` and `gid_map` shows the host's owners instead of one
+  configured `uid` and `gid`. It needs a Unix host. See
+  [virtio-9p.md](dev/virtio-9p.md). A snapshot is refused while one is present.
+- A `virtio_serial` device puts a multiport console on the Bridge,
+  its ports served on host TCP ports or Unix sockets. See
+  [virtio-serial.md](dev/virtio-serial.md). A snapshot keeps it. Bytes the
+  host had not yet delivered are not saved.
+
 ## Console, keyboard and mouse
 
-The console is IOC3's first serial port on TCP 127.0.0.1 (`serial_port_a`,
-8880 unless set), and `serial_log` copies what it sends to a file; the second
-port is `serial_port_b`. The PROM's `console` variable picks between the
-serial and graphics consoles; `headless` only removes the window.
+The console is IOC3's first serial port, `serial1`, on TCP 127.0.0.1 (8880
+unless a `serial` device says otherwise), and `serial_log` copies what it sends to a file, adding to
+an existing log unless `serial_log_overwrite` is set; the second port is
+`serial2`. The PROM's `console` variable picks between the
+serial and graphics consoles; `headless` removes the window and unplugs the
+keyboard. With no keyboard the Octane PROM sends its console to serial itself.
+A power-on with blank NVRAM stops at "Diagnostics failed. [Press any key to
+continue.]" until one key arrives on `serial1`. Whether real hardware stops there
+too is unknown.
 
-A PS/2 keyboard and mouse are always plugged into IOC3's two PS/2 ports;
+A PS/2 keyboard and mouse are plugged into IOC3's two PS/2 ports (the keyboard
+is left out under `headless`);
 the iris window (or iris-gui) and the monitor's `ps2` commands type and
 move them. The PROM and IRIX run the keyboard in scan code set 3. How the
 controller works and what each driver does with it is in
-[Octane/ioc3-ps2.md](Octane/ioc3-ps2.md).
+[ioc3-ps2.md](dev/ioc3-ps2.md).
 
 The front lightbar is two IOC3 general-purpose pins: pin 0 the white power
 LED, pin 1 the red fault LED. The GUI's front LED shows them, green for white
@@ -120,29 +171,60 @@ and red for red.
 
 ## Graphics
 
-The graphics board sits on widget 11: the same raster chips as the Indigo2
-IP28's IMPACT boards behind the Octane's XIO host interface (the HQ4), with
-interrupts and DMA through HEART. `[graphics] board` (or `--graphics`) picks
+An IMPACT board sits on widget 12, slot A, where real Octanes report it
+(OCTANE Dual Head Installation Guide, 007-3531-002); a VPro sits on widget 11,
+`slot_ab`. The IMPACT is the same raster chips as the Indigo2 IP28's IMPACT
+boards behind the Octane's XIO host interface (the HQ4), with interrupts and
+DMA through HEART. A device entry (`--device impact,model=max`) picks
 the board, as on the other machines:
 
 | Value | The PROM's name | GEs / REs | Texture |
 |---|---|---|---|
-| `solidimpact` (default) | SI | 1 / 1 | none |
-| `highimpact` | SI with texture option | 1 / 1 | 4 TRAMs |
-| `maximpact` | MXI | 2 / 2 | 4 TRAMs per RE |
-| `v6` (also `vpro:v6`) | V6 | (VPro, BUZZ A) | in its 32 MB board memory |
-| `v8` (also `vpro:v8`) | V8 | (VPro, BUZZ A) | in its 128 MB board memory |
-| `v10` (also `vpro:v10`) | V10 | (VPro, BUZZ B) | in its 32 MB board memory |
-| `v12` (also `vpro:v12`) | V12 | (VPro, BUZZ B) | in its 128 MB board memory |
+| `type`, `model` | The PROM's name | GEs / REs | Texture |
+|---|---|---|---|
+| `impact`, `solid` (default) | SI | 1 / 1 | none |
+| `impact`, `high` | SI with texture option | 1 / 1 | 4 TRAMs |
+| `impact`, `max` | MXI | 2 / 2 | 4 TRAMs per RE |
+| `vpro`, `v6` | V6 | (VPro, BUZZ A) | in its 32 MB board memory |
+| `vpro`, `v8` | V8 | (VPro, BUZZ A) | in its 128 MB board memory |
+| `vpro`, `v10` | V10 | (VPro, BUZZ B) | in its 32 MB board memory |
+| `vpro`, `v12` | V12 | (VPro, BUZZ B) | in its 128 MB board memory |
 
 The two textured boards are new and less tested than the SI. Its screen is the iris window
 and what iris-ci screenshots show; the keyboard and mouse are IOC3's PS/2
-ports. `board = "none"` leaves the port empty, and the machine
+ports. `type = "none"` at `graphics` leaves the port empty, and the machine
 then runs on its serial console with no window.
+
+An Octane takes graphics boards in any XIO slot, one device to a slot. SGI's
+Dual Head module (Octane2 Dual Head Installation Guide, 007-4493-001) is the
+real case: the first board sits in `slot_ab` (`xio11`) and a
+`vpro` entry at `slot_cd` (`xio10`) adds the second. The guide gives no port numbers: 11 for
+`slot_ab` is from a measured Octane2, and 10 for `slot_cd` is inferred from it. iris does not enforce what
+SGI limits for power, cooling or fit (the module's lack of room for another XIO
+board, two processors, an IRIX release, no VPro beside an IMPACT), so the pair
+takes one processor or two and any board may sit beside any other. The board in
+`slot_ab` is head 0 and the one in `slot_cd` head 1 (the higher port first is a guess; iris-ci `screenshot head=1`,
+a second window, the GUI's side-by-side view). With two boards the monitor takes
+a slot first, `vpro slot_cd status`, and a bare `vpro` means the first.
+
+A second IMPACT goes the same way: an `impact` entry at `slot_b`, `slot_c` or
+`slot_d` adds a board to the default one, or to the one another entry names, and
+is head 1. SGI's guides allow only a Solid IMPACT as the secondary, in slot B,
+or in slot C when B holds a flex-cabled option board, and never in slot D, which
+an SSI or MXI primary covers (007-3531-002, 007-3613-001); iris does not enforce
+this, so any IMPACT may go in any slot. The monitor addresses the boards by
+slot, `mgras slot_b status`, a bare `mgras` meaning the first.
+
+```toml
+[[devices]]
+type  = "impact"
+model = "solid"
+at    = "slot_b"
+```
 
 `v6`, `v8`, `v10` and `v12` are the four Octane VPro boards on the same
 port: a port of the VPro (Odyssey) model in jamesbraid/qemu-sgi-origami
-(`src/dev/odyssey`), with the X server and OpenGL drawn by the model's
+(`iris-odyssey/src`), with the X server and OpenGL drawn by the model's
 scalar rasteriser on the board's own thread. Each answers its board's
 widget revision, memory size and banks and the identity record on its
 NIC (`ODY32`, `ODY128`, `ODY32VERSIONB`, `ODY128VERSIONB`). The PROM draws
@@ -153,21 +235,22 @@ for PROM 4.0 and IRIX 6.5.10 for the V6 and V8, and PROM 4.5, IRIX 6.5.10
 and Crossbow 1.4 for the V10 and V12. The V10 and V12 shipped only in the
 Octane2, so choosing one makes the machine an Octane2: it presents the
 Octane2's Crossbow (revision code 5, 1.4 in hinv) and Bridge (revision 4).
-iris warns at start-up when the PROM image is older than the board needs.
+iris warns at start-up when the PROM image is older than the board needs;
+the built-in 4.17 is new enough for all four.
 
 ## Networking
 
 The IOC3 Ethernet (an ICS1890 PHY at MII address 1) is on iris's NAT
 gateway, with the usual settings: `nat_subnet`, `[nfs]`, `[[port_forward]]`,
-`[network] mac` and `tftp_dir`. The gateway answers on host .1 of
+`tftp_dir`, and the `mac` of the `net` device at `ethernet`. The gateway answers on host .1 of
 `nat_subnet`, or, until the first packet routes, on whatever address in its
 /24 the guest asks for: an IRIX disk configured as 192.0.2.2 with a default
 route of 192.0.2.3 works with `nat_subnet = "192.0.2.0/24"` unchanged. When
-`[network] mac` is unset the station address is 08:00:69:12:34:56; set your
-own if more than one Octane shares a network. `[network] mode = "off"`
-unplugs the Ethernet; `pcap` bridges it onto a host interface instead, with
-no NAT services. `mode = "stream"` with `stream = "tcp:IP:PORT"` or
-`"unix:PATH"` puts it on a private segment served by another program. Both
+the `mac` is unset the station address is 08:00:69:12:34:56; set your
+own if more than one Octane shares a network. A `none` device at `ethernet`
+unplugs the Ethernet; `backend = "pcap"` bridges it onto a host interface instead, with
+no NAT services. `backend = "stream:tcp:IP:PORT"` or
+`"stream:unix:PATH"` puts it on a private segment served by another program. Both
 are described in [NETWORKING.md](../NETWORKING.md).
 
 ## Inspecting the machine
@@ -182,8 +265,8 @@ The monitor (`monitor_port`) has, besides the usual CPU and device commands:
   `heart unsupported`: HEART registers a guest touched that are not modelled.
 - `scsi notes`: what the ISP1040 driver did that the model noted.
 
-`IRIS_IP30_TRACE=1` prints failed accesses, unsupported HEART registers and
-HEART's bank mapping as they happen.
+`log heart on` logs failed accesses and unsupported HEART registers as
+they happen.
 
 ## Threads
 
@@ -194,13 +277,14 @@ interrupt, the NVRAM flush) as `hptimer` one-shots, so they fire without the
 guest touching the chip. RAD audio is paced by `hptimer` too and
 has no thread of its own. Each ISP1040 runs a request-ring thread, started
 with the machine and joined when it stops. The Ethernet has a receive pump
-and the network backend (`ip30-eth-rx`, `ip30-eth-net`). A power-off from the
+and the network backend (`ioc3-eth-rx`, `ioc3-eth-net`). A power-off from the
 guest (the DS1685 clock powering the machine down) reaches the machine
 through its event channel. `HACKING.md` lists the thread names.
 
 ## What is approximated or not modelled
 
-- One processor only.
+- Two processors at most, with the limits in
+  [octane-ip30-multiprocessor.md](octane-ip30-multiprocessor.md).
 - HEART: the answer to the PROM's bank-size probe is an approximation; ECC
   error injection is not modelled (a mode write that asks for it is
   recorded); the 16 KiB at physical 0 are the first 16 KiB of SDRAM,
@@ -208,6 +292,22 @@ through its event channel. `HACKING.md` lists the thread names.
   0x2000_0000..+16 KiB is a bus error, as the stock IDE memory diagnostics
   expect; cached accesses are the next item). Whether bus masters reach
   that range is not known; the DMA view does.
+- HEART's timer: the compare register is stored but not compared, so ISR
+  bit 50 is never raised. IRIX takes its clock from the processor's own
+  Count and Compare.
+- HEART's error interrupts, ISR bits 51 to 63 (widget errors, the Crossbow,
+  processor bus errors and HEART's own), are never raised, and the bus and
+  memory error address registers read zero. Which event sets which bit of
+  HEART's cause register (0x10040), and what the error registers capture, is
+  not documented, so nothing here raises them. A DMA write that
+  reaches no memory is the case that would: the Bridge posts it and records
+  nothing, and HEART does not record it either; `ip30 bridge` counts it.
+- PCI Interrupt Disable (command register bit 10, from PCI 2.3) is not
+  modelled. The onboard functions (the ISP1040Bs, the IOC3, RAD1) predate it.
+  The NVMe card is a later function that has it: iris stores the bit and
+  keeps driving the pin, so a guest that masks INTx this way still sees the
+  interrupt. The Bridge itself has no such bit; its interrupt enable
+  register masks its pins.
 - A cached access to 0x2000_0000..+16 KiB reaches the bytes. On an Octane2
   (HEART rev F) cached and uncached reads there both take a data bus
   error; here only uncached accesses do, because the processor's cache
@@ -228,11 +328,18 @@ through its event channel. `HACKING.md` lists the thread names.
 - RAD audio input records silence; only the analog output reaches the host.
 - Board identity records carry made-up barcodes and serial numbers.
 - Snapshots (the monitor's `save` and `load`, iris-ci's `save`, `restore` and
-  `rollback`) cover a one-processor Octane without a graphics board; a
-  two-processor Octane and an IMPACT or VPro board are refused with the
-  reason.
+  `rollback`) cover the Octane with one or two processors, including IMPACT
+  or VPro V6/V8/V10/V12 graphics. A snapshot loads only with the processor
+  count it was taken with. virtio-serial is refused with the reason.
   Restoring also rewrites the configured flash and NVRAM files, and the
   guest's clocks resume from the time they showed at the save.
+
+## Chips
+
+- [The IOC3 and its children](dev/ioc3.md)
+- [IOC3 Ethernet](dev/ioc3-ethernet.md)
+- [IOC3 PS/2 keyboard and mouse](dev/ioc3-ps2.md)
+- [QLogic ISP1040 SCSI controllers](dev/isp1040.md)
 
 ## Sources
 
@@ -241,5 +348,5 @@ The device models are ported from the author's QEMU models in
 [sgi-origami branch](https://github.com/jamesbraid/qemu-sgi-origami)). The boot flash (`src/dev/sflash.rs`)
 derives from MAME's
 [intelfsh](https://github.com/mamedev/mame/blob/master/src/devices/machine/intelfsh.cpp).
-The physical map is in [Octane/ip30-address-map.md](Octane/ip30-address-map.md);
-the Bridge, Xbridge and Crossbow specifications are in [Octane/](Octane/).
+The physical map is in [octane-ip30-address-map.md](octane-ip30-address-map.md);
+the Bridge, Xbridge and Crossbow specifications are in [datasheets/octane](datasheets/octane/).

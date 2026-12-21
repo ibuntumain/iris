@@ -1,17 +1,16 @@
 # JIT inline loads and stores
 
-Status: **working and on by default** (§10). Inline loads and stores run for L1D
-lines already in cache and fall back to the Rust callouts otherwise; the R5000
-cache model got the same path in September 2026. `j2 inline_mem [on|off]`
-switches it at runtime, and lockstep forces it off
-(`clanker/jitv2/lockstep-must-disable-inline-memory.md`). §7–§9 record the two
-failed attempts, whose real cause was a Cranelift verifier error (§10), not the
-emit strategy.
+Status: **working and on by default**. `j2 inline_mem [on|off]` switches the
+path at runtime; lockstep forces it off. With `machine.cache = "auto"`, a
+jitv2 build selects shadow caches and uses the translated memory window
+without L1 tag/dirty probes. R4400/R5000 with `cache = "full"` use the
+transparent-cache path and its L1 hit checks. Aligned 8/16/32/64-bit accesses
+can be inlined; unaligned instructions use interpreter memory helpers.
 
-Since 2026-10-01, `jitv2` always uses `tcache`; the old non-tcache inline
-path below has been removed. R10000 uses the transparent memory window
-without L1 tag/dirty probes. Aligned 8/16/32/64-bit accesses are inlined;
-unaligned instructions still use interpreter memory helpers.
+The measurements and emission history below describe the earlier full-cache
+implementation. Since 2026-10-01 `jitv2` implies `tcache`, so its old
+non-transparent path is no longer available. §7–§9 retain two failed attempts
+whose cause was a Cranelift verifier error (§10), not the emission strategy.
 
 Original motivation: before inline memory, every guest access cost a C-ABI call
 through `core.read{8,16,32,64}_fn` plus a `jit_mem_exc` check. No JIT reaches
@@ -190,7 +189,7 @@ R4400 vs R5000), not hardcode R4400's.
 
 Implemented exactly as §2 describes — per-access guard chain, fast block, slow
 block, join with a block param — and measured on `iris-bench run`, one binary,
-`IRIS_NO_INLINE_MEM` selecting the path at emit time:
+`IRIS_JIT_INLINE_MEM=0` selecting the path at emit time:
 
 | | MIPS | DMIPS | accuracy |
 |---|---|---|---|
@@ -327,7 +326,7 @@ check the caller already emits covers both.
    that regions can call them (a counter, as in attempt 1 — `emitted=0` was
    what caught that the geometry never reached the worker).
 2. Loads only, 32-bit, `!IS_R5K`, non-tcache. Measure against the
-   `IRIS_NO_INLINE_MEM` baseline on the same binary.
+   `IRIS_JIT_INLINE_MEM=0` baseline on the same binary.
 3. **Only if it wins**, extend to the other sizes, then stores, then tcache.
 
 If step 2 does not clearly beat 312 MIPS, stop and go to direction 4 rather

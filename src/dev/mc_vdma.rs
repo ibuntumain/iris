@@ -43,19 +43,19 @@
 //!
 //! ## Dispatch
 //!
-//! [`MemoryController::dma_dispatch`] picks one of four bodies from the latched
+//! `MemoryController::dma_dispatch` picks one of four bodies from the latched
 //! [`VdmaJob`]. The generic byte engine is the reference implementation and
 //! handles every case; the three specialised paths are byte-identical
 //! shortcuts for the shapes that dominate real workloads, and are gated by
-//! [`VdmaJob::flat_run`] — a pure *shape* test — so that anything unusual falls
+//! `VdmaJob::flat_run` — a pure *shape* test — so that anything unusual falls
 //! through to the generic engine rather than growing a corner case here.
 //!
 //! | path | shape |
 //! |---|---|
-//! | [`dma_fill_phys`](MemoryController::dma_fill_phys) | untranslated word fill — the PROM clearing memory |
-//! | [`dma_mem_to_gio_64`](MemoryController::dma_mem_to_gio_64) | 64-bit memory → GIO/REX3 image upload, translated or not |
-//! | [`dma_gio_to_mem_64`](MemoryController::dma_gio_to_mem_64) | 64-bit GIO/REX3 → memory image readback, translated or not |
-//! | [`dma_generic_bytes`](MemoryController::dma_generic_bytes) | everything else: unaligned, descending, zoom/stride blocks |
+//! | `dma_fill_phys` | untranslated word fill — the PROM clearing memory |
+//! | `dma_mem_to_gio_64` | 64-bit memory → GIO/REX3 image upload, translated or not |
+//! | `dma_gio_to_mem_64` | 64-bit GIO/REX3 → memory image readback, translated or not |
+//! | `dma_generic_bytes` | everything else: unaligned, descending, zoom/stride blocks |
 //!
 //! The 64-bit paths translate once per qword; the generic engine still
 //! translates once per *byte* (a µTLB walk, a state-lock acquisition and a PTE
@@ -67,7 +67,7 @@ use std::sync::atomic::Ordering;
 use parking_lot::{Mutex, Condvar};
 use std::io::Write as IoWrite;
 
-use crate::devlog::LogModule;
+use crate::devlog::{devlog_is_active, LogModule};
 use crate::traits::BUS_BUSY;
 use crate::dev::mc::MemoryController;
 
@@ -203,7 +203,7 @@ pub struct VdmaJob {
     pub word_aligned: bool,
     /// Target GIO slot is 32 bits wide (its `GIO64_ARB` *_SIZE_64 bit is
     /// clear), e.g. GR2. Set by the worker after latching; routes the whole
-    /// transfer to [`dma_gio32`](MemoryController::dma_gio32).
+    /// transfer to `dma_gio32`.
     pub gio32: bool,
     /// Port address for 32-bit transfers (4-byte granular).
     pub gio_addr32: u32,
@@ -364,15 +364,15 @@ impl VdmaJob {
 /// Why a DMA translation failed (the DMA_CAUSE bit it raises in brackets).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DmaXlateFault {
-    /// No µTLB entry's VPNhi matches [TLB_MISS].
+    /// No µTLB entry's VPNhi matches (`TLB_MISS`).
     TlbMiss,
-    /// The matching µTLB entry is not valid [TLB_MISS].
+    /// The matching µTLB entry is not valid (`TLB_MISS`).
     TlbInvalid,
-    /// The page table word could not be read (no memory there) [none].
+    /// The page table word could not be read (no memory there) (`none`).
     PteRead,
-    /// PTE not valid [FAULT].
+    /// PTE not valid (`FAULT`).
     Page,
-    /// Write to a PTE without the dirty/writable bit [CLEAN].
+    /// Write to a PTE without the dirty/writable bit (`CLEAN`).
     Clean,
 }
 
@@ -433,8 +433,11 @@ impl MemoryController {
         let pte_shift = if pte_8byte { 3 } else { 2 };
         w.page_16k = page_16k;
         w.pte_8byte = pte_8byte;
-        // VPNhi: top 10 bits [31:22] match µTLB tag
-        let Some(i) = (0..4).find(|&i| (vaddr & 0xffc0_0000) == (tlb_hi[i] & 0xffc0_0000)) else {
+        // Each µTLB entry points at one page of PTEs: 4 KB of 4-byte PTEs
+        // maps 4 MB (tag vaddr[31:22]), of 8-byte PTEs 2 MB (tag [31:21]).
+        // IRIX 4.0.5 uses 8-byte PTEs and fills the entries 2 MB apart.
+        let seg_mask: u32 = if pte_8byte { 0xffe0_0000 } else { 0xffc0_0000 };
+        let Some(i) = (0..4).find(|&i| (vaddr & seg_mask) == (tlb_hi[i] & seg_mask)) else {
             w.result = Err(DmaXlateFault::TlbMiss);
             return w;
         };
@@ -446,21 +449,18 @@ impl MemoryController {
         }
         // PTEBase is bits [25:6] of TLBLO (mask 0x03ffffc0), shifted left 6 → phys addr
         let pte_base = (tlb_lo[i] & 0x03ff_ffc0) << 6;
-        // VPNlo: bits [21:page_shift], index into page table
-        let vpn_lo = (vaddr & 0x003f_ffff) >> page_shift;
+        // VPNlo: the bits below the tag, down to page_shift, index the page table
+        let vpn_lo = (vaddr & !seg_mask) >> page_shift;
         let pte_addr = pte_base + (vpn_lo << pte_shift);
         w.pte_base = pte_base;
         w.vpn_lo = vpn_lo;
         w.pte_addr = pte_addr;
-        // Read PTE — 4 or 8 bytes. For 8-byte PTEs, read64 and take the low word.
+        // Read the PTE. An 8-byte entry holds the hardware PTE in its first
+        // word (IRIX 4.0.5: the kernel's own kvtophys reads that word; the
+        // second is software state), so both sizes read 32 bits at pte_addr.
         let pte = self.phys().and_then(|phys| {
-            if pte_8byte {
-                let r = phys.read64(pte_addr as u64);
-                r.is_ok().then_some(r.data as u32)
-            } else {
-                let r = phys.read32(pte_addr as u64);
-                r.is_ok().then_some(r.data)
-            }
+            let r = phys.read32(pte_addr as u64);
+            r.is_ok().then_some(r.data)
         });
         let Some(pte) = pte else {
             w.result = Err(DmaXlateFault::PteRead);
@@ -523,34 +523,30 @@ impl MemoryController {
         };
         let phys = phys.as_ref();
 
-        // Record the chosen path in vdma.log too — `mc vdma on` is the only
-        // diagnostic available in a lightning build (dlog_dev/developer is
-        // mutually exclusive with it), and "which engine ran this transfer" is
-        // the first thing worth knowing about a corrupted readback.
-        if self.vdma_debug_enabled() {
-            if let Some(f) = self.vdma_log().lock().as_mut() {
-                let path = if job.gio32 {
-                    "GIO32 word"
-                } else if job.word_aligned && job.fill && job.to_host && !job.xlate {
-                    "FILL"
-                } else if job.qword_flat() && !job.fill && !job.to_host {
-                    "MEM->GIO qword"
-                } else if job.qword_flat() && !job.fill && job.to_host {
-                    "GIO->MEM qword"
-                } else if job.line_bulk_ok() {
-                    "PER-LINE bulk"
-                } else if job.word_aligned && !job.xlate {
-                    "generic WORD"
-                } else {
-                    "generic BYTE"
-                };
-                let _ = writeln!(f,
-                    "  path={path} qword_flat={} flat_len={} (mem&7={} gio&7={} zoom={}/{} stride={} lw={} lc={} bc={})",
-                    job.qword_flat(), job.flat_len(),
-                    job.mem_vaddr & 7, job.gio_addr & 7,
-                    job.zoom_count, job.line_zoom, job.stride,
-                    job.line_width, job.line_count, job.byte_count);
-            }
+        // Which engine ran a transfer is the first thing to know about a
+        // corrupted readback.
+        if devlog_is_active(LogModule::Mc) {
+            let path = if job.gio32 {
+                "GIO32 word"
+            } else if job.word_aligned && job.fill && job.to_host && !job.xlate {
+                "FILL"
+            } else if job.qword_flat() && !job.fill && !job.to_host {
+                "MEM->GIO qword"
+            } else if job.qword_flat() && !job.fill && job.to_host {
+                "GIO->MEM qword"
+            } else if job.line_bulk_ok() {
+                "PER-LINE bulk"
+            } else if job.word_aligned && !job.xlate {
+                "generic WORD"
+            } else {
+                "generic BYTE"
+            };
+            dlog!(LogModule::Mc,
+                "  path={path} qword_flat={} flat_len={} (mem&7={} gio&7={} zoom={}/{} stride={} lw={} lc={} bc={})",
+                job.qword_flat(), job.flat_len(),
+                job.mem_vaddr & 7, job.gio_addr & 7,
+                job.zoom_count, job.line_zoom, job.stride,
+                job.line_width, job.line_count, job.byte_count);
         }
 
         if job.gio32 {
@@ -683,13 +679,9 @@ impl MemoryController {
                 mem_vaddr = mem_vaddr.wrapping_add(8);
             }
 
-            if self.vdma_debug_enabled() {
-                if let Some(f) = self.vdma_log().lock().as_mut() {
-                    let _ = writeln!(f,
-                        "  write chunk: {} qwords first={:016x} last={:016x}",
-                        chunk, stage[0], stage[chunk - 1]);
-                }
-            }
+            dlog!(LogModule::Mc,
+                "  write chunk: {} qwords first={:016x} last={:016x}",
+                chunk, stage[0], stage[chunk - 1]);
 
             // Hand off the whole chunk. BUS_ERR means the device declined to
             // batch this address, so fall back to the scalar loop for it rather
@@ -766,13 +758,9 @@ impl MemoryController {
                 }
             }
 
-            if self.vdma_debug_enabled() {
-                if let Some(f) = self.vdma_log().lock().as_mut() {
-                    let _ = writeln!(f,
-                        "  read chunk: {} qwords st={:#x} first={:016x} last={:016x}",
-                        chunk, st, stage[0], stage[chunk - 1]);
-                }
-            }
+            dlog!(LogModule::Mc,
+                "  read chunk: {} qwords st={:#x} first={:016x} last={:016x}",
+                chunk, st, stage[0], stage[chunk - 1]);
 
             // Drain: translate + write out.
             for &data in stage[..chunk].iter() {
@@ -905,14 +893,10 @@ impl MemoryController {
                     self.bulk_write_chunk(phys, job, &stage[..n]);
                 }
 
-                if self.vdma_debug_enabled() {
-                    if let Some(f) = self.vdma_log().lock().as_mut() {
-                        let _ = writeln!(f,
-                            "  line chunk: {} lines x {} qwords = {} qwords ({})",
-                            pending, qpl, n,
-                            if job.to_host { "gio->mem" } else { "mem->gio" });
-                    }
-                }
+                dlog!(LogModule::Mc,
+                    "  line chunk: {} lines x {} qwords = {} qwords ({})",
+                    pending, qpl, n,
+                    if job.to_host { "gio->mem" } else { "mem->gio" });
                 pending = 0;
                 chunk_mem = mem_vaddr;
                 chunk_reps = reps_left;
@@ -1119,10 +1103,34 @@ impl MemoryController {
     /// issued as a single register access at the port address. Bytes are
     /// packed MSB-first, as on the big-endian bus; a short tail (<4 bytes)
     /// goes out left-justified in the word.
+    ///
+    /// The memory side is translated once per page, not per byte: a byte-wise
+    /// walk took the DMA lock (which the CPU's DMA_RUN polls contend for) and
+    /// read a PTE four times a word, so a 130 KB pixel DMA ran for tens of
+    /// milliseconds and, slowed further by tracing, outlasted IRIX's VDMA
+    /// timeout (issue 844). A fault is still raised on the first byte of the
+    /// page that faults.
     fn dma_gio32(&self, phys: &dyn crate::traits::BusDevice, job: &VdmaJob) -> VdmaResult {
         let mut mem_vaddr = job.mem_vaddr;
         let mut exc = false;
         let step = |v: u32| if job.dir_up { v.wrapping_add(1) } else { v.wrapping_sub(1) };
+        let page_mask: u32 = if job.ctl & 0x2 != 0 { 0x3fff } else { 0xfff };
+        // (virtual page, physical page) of the last translation.
+        let mut page: Option<(u32, u32)> = None;
+        let mut mem_addr = |vaddr: u32, writing: bool| -> Option<u32> {
+            if !job.xlate {
+                return Some(vaddr);
+            }
+            let vpage = vaddr & !page_mask;
+            if let Some((v, p)) = page {
+                if v == vpage {
+                    return Some(p | (vaddr & page_mask));
+                }
+            }
+            let pa = self.translate_addr(vaddr, writing)?;
+            page = Some((vpage, pa & !page_mask));
+            Some(pa)
+        };
         let mut zoom_count = job.zoom_count;
         let mut byte_count = job.byte_count;
 
@@ -1139,14 +1147,14 @@ impl MemoryController {
                             std::hint::spin_loop();
                         };
                         for k in 0..length {
-                            let Some(pa) = self.dma_mem_addr(job, mem_vaddr, true) else { exc = true; break 'dma; };
+                            let Some(pa) = mem_addr(mem_vaddr, true) else { exc = true; break 'dma; };
                             phys.write8(pa as u64, (data >> (24 - 8 * k)) as u8);
                             mem_vaddr = step(mem_vaddr);
                         }
                     } else {
                         let mut data = 0u32;
                         for k in 0..length {
-                            let Some(pa) = self.dma_mem_addr(job, mem_vaddr, false) else { exc = true; break 'dma; };
+                            let Some(pa) = mem_addr(mem_vaddr, false) else { exc = true; break 'dma; };
                             let b = phys.read8(pa as u64);
                             data |= (if b.is_ok() { b.data as u32 } else { 0 }) << (24 - 8 * k);
                             mem_vaddr = step(mem_vaddr);
@@ -1167,12 +1175,6 @@ impl MemoryController {
             mem_vaddr = (mem_vaddr as i32).wrapping_add(job.stride) as u32;
         }
         VdmaResult { mem_vaddr, exc }
-    }
-
-    /// Memory-side address for one byte: translated or identity.
-    #[inline]
-    fn dma_mem_addr(&self, job: &VdmaJob, vaddr: u32, writing: bool) -> Option<u32> {
-        if job.xlate { self.translate_addr(vaddr, writing) } else { Some(vaddr) }
     }
 
     /// True when the GIO slot holding `addr` is programmed 32 bits wide in
@@ -1220,10 +1222,10 @@ impl MemoryController {
                 job.mem_vaddr, job.gio_addr, state.size, job.mode,
                 job.to_host, job.fill, job.dir_up, job.xlate, job.word_aligned);
 
-            // Snapshot the µTLB while state is still locked, for the vdma_log page-table
+            // Snapshot the µTLB while state is still locked, for the page-table
             // dump below — translate_addr() re-reads this per-page during the transfer,
             // but the log only needs the entries valid at transfer start.
-            let tlb_snapshot = if self.vdma_debug_enabled() {
+            let tlb_snapshot = if devlog_is_active(LogModule::Mc) {
                 Some((state.tlb_hi, state.tlb_lo))
             } else {
                 None
@@ -1255,12 +1257,8 @@ impl MemoryController {
             let elapsed_us = (elapsed as f64 / freq as f64) * 1_000_000.0;
             dlog_dev!(LogModule::Mc, "MC: DMA Finished in {:.3} us ({} ticks)", elapsed_us, elapsed);
 
-            if self.vdma_debug_enabled() {
-                if let Some(f) = self.vdma_log().lock().as_mut() {
-                    let _ = writeln!(f, "VDMA end: mem={:08x} fault={} {:.3}us",
-                        result.mem_vaddr, result.exc, elapsed_us);
-                }
-            }
+            dlog!(LogModule::Mc, "VDMA end: mem={:08x} fault={} {:.3}us",
+                result.mem_vaddr, result.exc, elapsed_us);
 
             state = lock.lock();
             state.memadr = result.mem_vaddr;
@@ -1282,14 +1280,11 @@ impl MemoryController {
         }
     }
 
-    /// `mc vdma on` transfer header: mode, block shape and the µTLB as latched.
+    /// `log mc` transfer header: mode, block shape and the µTLB as latched.
     fn log_vdma_start(&self, job: &VdmaJob, tlb_hi: [u32; 4], tlb_lo: [u32; 4]) {
-        let mut guard = self.vdma_log().lock();
-        let Some(f) = guard.as_mut() else { return; };
-
         let page_16k  = (job.ctl & 0x2) != 0;
         let pte_8byte = (job.ctl & 0x1) != 0;
-        let _ = writeln!(f,
+        dlog!(LogModule::Mc,
             "VDMA start: dir={} mode={}{} mem={:08x} gio={:08x} xlate={} page={} pte={}B",
             if job.to_host { "gio->mem" } else { "mem->gio" },
             if job.fill { "fill" } else { "copy" },
@@ -1297,17 +1292,17 @@ impl MemoryController {
             job.mem_vaddr, job.gio_addr, job.xlate,
             if page_16k { "16K" } else { "4K" },
             if pte_8byte { 8 } else { 4 });
-        let _ = writeln!(f,
+        dlog!(LogModule::Mc,
             "  block: line_count={} line_width={:#x} line_zoom={} zoom_count={} byte_count={:#x} stride={}",
             job.line_count, job.line_width, job.line_zoom, job.zoom_count, job.byte_count, job.stride);
         if job.xlate {
-            let _ = writeln!(f, "  uTLB:");
+            dlog!(LogModule::Mc, "  uTLB:");
             for i in 0..4 {
                 let hi = tlb_hi[i];
                 let lo = tlb_lo[i];
                 let valid = (lo & 2) != 0;
                 let pte_base = (lo & 0x03ffffc0) << 6;
-                let _ = writeln!(f, "    [{i}] vpnhi={:08x} valid={valid} pte_base={pte_base:08x}",
+                dlog!(LogModule::Mc, "    [{i}] vpnhi={:08x} valid={valid} pte_base={pte_base:08x}",
                     hi & 0xffc00000);
             }
         }
@@ -1464,6 +1459,41 @@ mod tests {
         // And the untranslated identity still holds when xlate is off.
         let j_off = job(|j| j.mem_vaddr = VBASE);
         assert_eq!(mc.dma_xlate_qword(&j_off, VBASE, false), Some(VBASE));
+    }
+
+    /// 8-byte PTEs (DMA_CTL bit 0, IRIX 4.0.5): the hardware PTE is the
+    /// entry's first word, and one page of entries maps 2 MB, so the kernel
+    /// fills the µTLB 2 MB apart and the tag is vaddr[31:21]. Page table as
+    /// 4.0.5 leaves it: software state in the second word of each entry.
+    #[test]
+    fn eight_byte_ptes_use_the_first_word_and_2mb_entries() {
+        use crate::dev::eeprom_93c56::Eeprom93c56;
+        use std::sync::Arc;
+        use parking_lot::Mutex as PlMutex;
+
+        let mem: Arc<dyn BusDevice> = Arc::new(Memory::new(8));
+        let mc = MemoryController::new(Arc::new(PlMutex::new(Eeprom93c56::new())), true, [8, 0, 0, 0]);
+        mc.set_phys(mem.clone());
+
+        const PT0: u32 = 0x0001_0000; // PTEs for 0xc0000000..0xc0200000
+        const PT1: u32 = 0x0001_1000; // PTEs for 0xc0200000..0xc0400000
+        let pte = |pa: u32| ((pa >> 6) & 0x03ff_ffc0) | 0x2 | 0x4 | 0x1;
+        // Page 0x135 of the first 2 MB -> 0x00300000, page 1 of the second -> 0x00340000.
+        mem.write32((PT0 + 0x135 * 8) as u64, pte(0x0030_0000));
+        mem.write32((PT0 + 0x135 * 8 + 4) as u64, 0x1be0);
+        mem.write32((PT1 + 8) as u64, pte(0x0034_0000));
+        mem.write32((PT1 + 8 + 4) as u64, 0x1be0);
+        let lo = |pt: u32| ((pt >> 6) & 0x03ff_ffc0) | 0x2;
+        let tlb_hi = [0xc000_0000, 0xc020_0000, 0, 0];
+        let tlb_lo = [lo(PT0), lo(PT1), 0, 0];
+        let ctl = DMA_CTL_XLATE | 0x1;
+
+        let w = mc.dma_xlate_walk(ctl, tlb_hi, tlb_lo, 0xc013_5010, true);
+        assert_eq!(w.entry, Some(0));
+        assert_eq!(w.result.ok(), Some(0x0030_0010));
+        let w = mc.dma_xlate_walk(ctl, tlb_hi, tlb_lo, 0xc020_1008, false);
+        assert_eq!(w.entry, Some(1), "0xc0200000 is the second entry's 2 MB");
+        assert_eq!(w.result.ok(), Some(0x0034_0008));
     }
 
     #[test]
@@ -1699,7 +1729,7 @@ mod rex3_e2e_tests {
         std::thread::Builder::new()
             .stack_size(64 * 1024 * 1024)
             .spawn(|| {
-                let rex = Box::leak(Box::new(Rex3::new(crate::disp::StatusSource::detached())));
+                let rex = Box::leak(Box::new(Rex3::new(crate::status::MachineStatus::detached())));
                 unsafe {
                     (*rex.fb_rgb.get()).fill(0);
                     (*rex.fb_aux.get()).fill(0);
@@ -1829,7 +1859,7 @@ mod rex3_e2e_tests {
                     let i = y as usize * w as usize + x as usize;
                     let want = counter_byte(i) as u32;
                     let got = unsafe {
-                        (*rex.fb_rgb.get())[y as usize * 2048 + x as usize] & 0xFF
+                        (&*rex.fb_rgb.get())[y as usize * 2048 + x as usize] & 0xFF
                     };
                     assert_eq!(got, want,
                         "{w}x{h} at ({x},{y}) pixel {i}: got {got:#04x} want {want:#04x} \
@@ -1939,7 +1969,7 @@ mod line_bulk_tests_support {
     }
 
     /// Shapes the flat path rejects but the per-line path must handle. The
-    /// 164x239 entry is the real Start-menu blit from vdma.log.
+    /// 164x239 entry is the real Start-menu blit from a VDMA trace.
     fn shapes() -> Vec<(&'static str, VdmaJob)> {
         vec![
             ("start-menu 164x239 stride=0", VdmaJob {
@@ -2458,6 +2488,40 @@ mod gio32_tests {
             stopper.join().unwrap();
         });
         assert!(!mc.dma_running());
+    }
+
+    /// Translated GIO32 transfers look up each page once and reuse it; the
+    /// cache must still follow the page table across a page boundary. Two
+    /// virtual pages map to physical pages in reverse order, and the transfer
+    /// starts unaligned 6 bytes before the boundary, so one word straddles it.
+    #[test]
+    fn translated_gio32_follows_the_page_table_across_pages() {
+        let (bus, mc) = setup();
+        const PT: u32 = 0x1_0000;
+        const VBASE: u32 = 0x0040_0000;
+        let (p0, p1) = (0x3_0000u32, 0x2_0000u32);
+        let pte = |pa: u32| ((pa >> 6) & 0x03ff_ffc0) | 0x2 | 0x4;
+        bus.mem.write32(PT as u64, pte(p0));
+        bus.mem.write32(PT as u64 + 4, pte(p1));
+        {
+            let mut st = mc.giodma().state.lock();
+            st.ctl = DMA_CTL_XLATE; // 4K pages, 4-byte PTEs
+            st.tlb_hi[0] = VBASE & 0xffc0_0000;
+            st.tlb_lo[0] = ((PT >> 6) & 0x03ff_ffc0) | 0x2;
+        }
+        // Last 6 bytes of virtual page 0, first 6 of virtual page 1.
+        for i in 0..6u32 {
+            bus.mem.write8((p0 + 0xffa + i) as u64, 0x10 + i as u8);
+            bus.mem.write8((p1 + i) as u64, 0x20 + i as u8);
+        }
+        let mut j = job(12, false);
+        j.xlate = true;
+        j.ctl = DMA_CTL_XLATE;
+        j.mem_vaddr = VBASE + 0xffa;
+        let r = mc.dma_dispatch(&j);
+        assert!(!r.exc);
+        assert_eq!(*bus.writes.lock(), vec![0x1011_1213, 0x1415_2021, 0x2223_2425]);
+        assert_eq!(r.mem_vaddr, VBASE + 0x1006);
     }
 
     #[test]

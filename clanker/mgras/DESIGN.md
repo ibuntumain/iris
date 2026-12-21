@@ -10,15 +10,20 @@ dcb-device-numbers.md). Hardware findings go back into the headers.
 Same shape as GR2 (clanker/gr2/DESIGN.md): CPU thread, a frontend thread, a
 backend thread and a display thread, with two FIFOs.
 
-blocks (src/dev/mgras):
+blocks (iris-mgras/src):
   mod.rs        Mgras: bus decode, shared state, threads, sync rules
   hq3.rs        HQ3 frontend: CFIFO parser, HLE tokens, host DMA,
                 formatting and context switch/ERAM storage
   ge11.rs       GE11 diagnostic port and microcode storage (no microcode execution)
-  gl.rs         GE11 OpenGL HLE; shared math/vertex/lighting in src/dev/gl
+  gl.rs         GE11 OpenGL HLE; shared math/vertex/lighting in iris-base/src/gl
   rss.rs        RSS backend: RE4 registers, 2D primitives, triangles and PP1 ops
   rss_jit/      raster JIT (`gr4-jit`): pipeline key, context, Cranelift
                 emitters; equivalence sweep in rss_jit_tests.rs
+  wgpu/         the raster engine on the host GPU (`wgpu`, `[graphics]
+                raster = "wgpu"`): records from Rss's drawing entry
+                points, tile kernels, parity tests (clanker/plans/
+                wgpu-raster.md, IMPACT section)
+  test_gen.rs   random register configurations both equivalence sweeps use
   te1.rs        Texture downloads, sampling, filtering and texture environment
   pixmem.rs     Tiled 36-bit and overlay pixel storage, DRB/XMAP buffer pointers
   dcb.rs        Display bus; VC3/XMAP/colormap/DAC register state
@@ -73,13 +78,23 @@ each with its own 12MB; scanline y belongs to RE4 y % 2 (ignore/gr4/PP1.h
     both heads and both busy flags), and read raster state through engine 0.
     Engine 0 alone traces and counts.
   - IRIS_MGRAS_ENGINES=1 runs a Maximum Impact on one RSS thread (same
-    memory layout). MGRAS_TEST_BOARD=max runs mgras_tests on two engines;
-    MGRAS_REPLAY_BOARD=max replays goldens on them (desktop2: 35/35, same
-    hashes), MGRAS_REPLAY_NOCHECK=1 times a mid-session recording. A 2-engine
+    memory layout). IRIS_MGRAS_TEST_BOARD=max runs mgras_tests on two engines;
+    IRIS_MGRAS_REPLAY_BOARD=max replays goldens on them (desktop2: 35/35, same
+    hashes), IRIS_MGRAS_REPLAY_NOCHECK=1 times a mid-session recording. A 2-engine
     replay of a gltest fill/triangle session: same final state, 1.75x faster.
-  - not modelled: the GE count (both GE11s' work is one HLE in the HQ3
-    thread; ERAM slot 1 is unused), per-RE4 register access (config DestRE),
-    the DMA line-count mask.
+  - Solid and High expose one fitted GE11 diagnostic port; Maximum exposes
+    two. An absent port no longer aliases GE0. Geometry work still converges
+    on one HLE in the HQ thread rather than executing independent GE11
+    microcode, and ERAM slot 1 remains unused.
+  - CONFIG.DestRE, bits 2:0, routes ordinary raster-register writes and
+    execution to RE0 (0), RE1 (1), or all (bit 2, 4). The PROM writes 0x4
+    and IRIX keeps 0xCAC: both broadcast. (Reading it from bits 11:10 left
+    every other row of the PROM screen unpainted, issue 777.) TE1/TRAM state and DMA lines
+    deliberately remain broadcast because this model has one shared texture
+    subsystem; targeting either copy would deadlock or leave the shared state
+    inconsistent. Reset routing is broadcast so setup traffic sent before the
+    guest first programs CONFIG reaches every fitted RSS. Fully independent
+    per-RSS texture subsystems and the DMA line-count mask are not modelled.
 
 locks: Mgras' locks are crate::locks::SpinLock (an atomic flag with backoff
 that records its holder's thread and call site) and are registered with the
@@ -125,7 +140,7 @@ state: RSS, HQ3 and DCB state are plain data (no Box/Vec/HashMap), built
 in place with Arc::new_zeroed, C-style structs in case of a JIT later.
 
 regression: tools/mgras-capture.py records a session from power-on
-(IRIS_MGRAS_REC) with hash checkpoints (scripted marks plus one every 250k
+(`--startup "mgras rec FILE"`) with hash checkpoints (scripted marks plus one every 250k
 records); record.rs replays it through the bus interface and checks every
 checkpoint. Goldens live in ignore/mgras-golden (too big for git):
 desktop.rec and dense.rec were recorded by the single-threaded model.
@@ -135,7 +150,7 @@ Deliberate behaviour changes (2D fixes) make old goldens fail from the
 first checkpoint after the changed drawing: check the replayed screen
 against the capture's PNGs (diff the changed pixels), then re-capture.
 Every refactor step must replay them bit-exact:
-  MGRAS_REPLAY=ignore/mgras-golden/dense.rec cargo test --release mgras_replay_file -- --nocapture
+  IRIS_MGRAS_REPLAY=ignore/mgras-golden/dense.rec cargo test --release -p iris-mgras mgras_replay_file -- --nocapture
 
 phases:
   - goldens from the single-threaded model
@@ -144,7 +159,7 @@ phases:
   - flatten state to plain data, goldens pass
   - monitor commands and annotated trace (gr2 parity): `mgras help`,
     `mgras stats` (command/primitive counters), `mgras trace <file>
-    [hq,rss,cpu|all]` (IRIS_MGRAS_TRACE from power-on), `rss regs|pix`
+    [hq,rss,cpu|all]` (`--startup` from power-on), `rss regs|pix`
   - trace-replay test architecture:
       rss.rs tests            RSS semantics on a bare `Rss` (no threads)
       mgras_tests.rs          the live board through the bus: FIFO/direct
@@ -157,9 +172,16 @@ phases:
                               record::tests::replay_recs, no checkpoints
                               (they start mid-session), then asserted
       ignore/mgras-golden     power-on goldens, every checkpoint checked
-    Not yet: snapshots (save_state is empty). With a non-COW disk a restore
-    would leave the filesystem behind RAM, and the framebuffer belongs in
-    the machine's chunk manifest like REX3's; do both together.
+  - snapshots (schema 8): named content-addressed parts preserve Front/DCB/GE
+    state, partial HQ3 parsers and contexts, every RSS, tiled pixel and
+    clip-ID memory, TE1 tables/TRAM, and the Octane HQ4 protocol, GE uploads,
+    interrupt routing and MicroLAN transaction. Indigo2 disk snapshots,
+    CI/live in-memory checkpoints, and Octane disk snapshots use the same
+    parts. All parts and board/raster-engine identity are validated before
+    application; runtime JIT/GPU objects stay attached, their caches are
+    invalidated, and a wgpu unit is reseeded from the restored CPU mirrors.
+    Round-trip tests cover Solid, High and Maximum, a partial CFIFO packet,
+    invalid-state rollback, post-restore drawing and the Octane wrapper.
   - 2D: tools/xwd-compare.py checks XGetImage (xwd -root, fetched over the
     built-in NFS share) against `mgras fbdump`; 8-bit dumps match exactly,
     and xwud (XPutImage) redisplays them exactly apart from the cursor
@@ -171,7 +193,7 @@ phases:
     built in place (Arc/Box::new_zeroed), never by value: never derive
     Clone/Default on Rss/Frame or build them as struct literals.
   - OpenGL (2026-10-04): GE11 HLE in the HQ thread (gl.rs) on the shared
-    GL core (src/dev/gl: matrices/stacks, clipping, viewport, lighting,
+    GL core (iris-base/src/gl: matrices/stacks, clipping, viewport, lighting,
     fog; copied from gr2, gr2 moves onto it next). It sets up triangles
     through the RE4 area registers like SGI's diag _mg0_FillTriangle;
     rss.rs rasterizes them (GL half-open rule, colour planes rebuilt from
@@ -236,5 +258,10 @@ scanout to the XMAP DIB pointers ([9:0] main, [31:20] overlay; PROM value
 until written); DRBsize gives tiles per row (PROM 1280x1024 layout until
 written). state_bytes rebuilds the old 1280x1024 fb/overlay views through
 the scanout pointers plus a hash of any other set bit, so desktop2.rec
-still replays 35/35. Not yet: the raw RDRAM window (device space is still a
-register map). Two raster engines: see above.
+still replays 35/35. Not yet: the raw RDRAM diagnostic window (device space
+is still a register map). Public diagnostics establish addresses of the form
+`(pp << 28) | (rdram << 24) | offset` and the raw memory range
+`0x04000000..0x061ffffe`, but the physical pixel/RDRAM swizzle needed to map
+those addresses onto PixMem is not available in the checked sources. Do not
+invent a linear mapping; this remains blocked on a diagnostic or hardware
+oracle. Two raster engines: see above.

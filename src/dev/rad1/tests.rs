@@ -3,21 +3,32 @@
 //! Ported from tests/qtest/octane-test.c in jamesbraid/qemu-sgi-origami.
 
 use super::*;
+use crate::dev::host_pcm::test_time::{stepped, Stepped};
+use crate::host_audio::test_signal::{detached, TestHost};
 use crate::hptimer::TimerManager;
+use crate::pci::PciDma;
 use crate::traits::Device;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 const BAR: u64 = 0x1300_0000;
 
 /// A card with BAR0 assigned and memory decoding on, as firmware leaves it.
 fn card() -> Rad1 {
-    let r = Rad1::new();
-    r.config().write(4, BAR as u32);
-    r.config().write(1, PCI_COMMAND_MEMORY_ON);
-    r.fake_ns.store(0, Ordering::Relaxed);
+    card_on(stepped())
+}
+
+fn card_on(tm: Arc<TimerManager>) -> Rad1 {
+    let r = Rad1::new(&tm);
+    r.state().config().write(4, BAR as u32);
+    r.state().config().write(1, PCI_COMMAND_MEMORY_ON);
     r
 }
 const PCI_COMMAND_MEMORY_ON: u32 = 2;
+
+fn mediaio_on(tm: Arc<TimerManager>) -> Rad1 {
+    Rad1 { inner: Arc::new_cyclic(|me| Inner::new(me.clone(), &tm, RAD1_REVISION_MEDIAIO)) }
+}
 
 fn wr(r: &Rad1, off: u32, v: u32) {
     r.bar_write(0, off, v, 4);
@@ -38,8 +49,8 @@ const STARTUP: [(u32, u32); 28] = [
 
 #[test]
 fn pci_identity() {
-    let r = Rad1::new();
-    let c = r.config();
+    let r = Rad1::new(&stepped());
+    let c = r.state().config();
     assert_eq!(c.read(0), 0x0005_10a9);
     assert_eq!(c.read(2) & 0xff, 0xc0);
     assert_eq!(c.read(2), 0xc0);
@@ -54,16 +65,15 @@ fn pci_identity() {
 
 #[test]
 fn bar_sizing_and_assignment() {
-    let r = Rad1::new();
-    let c = r.config();
+    let r = Rad1::new(&stepped());
+    let c = r.state().config();
     c.write(4, 0xffff_ffff);
     assert_eq!(c.read(4), 0xffff_e000);
     c.write(4, BAR as u32);
     c.write(1, 2);
     assert_eq!(c.read(4), BAR as u32);
     assert_eq!(c.read(1) & 0xffff, 2);
-    assert_eq!(c.decode(crate::pci::Space::Mem, BAR as u32 + 0x30), Some((0, 0x30)));
-    assert_eq!(c.decode(crate::pci::Space::Mem, BAR as u32 + 0x2000), None);
+    assert_eq!(c.bar_regions(), vec![(crate::pci::Space::Mem, 0, BAR as u32, BAR0_SIZE)]);
 }
 
 #[test]
@@ -163,7 +173,7 @@ fn descriptor_bank_storage() {
 #[test]
 fn ust_counter_and_control() {
     let r = card();
-    let at = |ns: i64| r.fake_ns.store(ns, Ordering::Relaxed);
+    let at = |ns: i64| r.set_ns(ns);
     assert_eq!(rd(&r, 0x30), 0);
     at(100_000);
     assert_eq!(rd(&r, 0x30), 0, "stopped at reset");
@@ -196,7 +206,7 @@ fn ust_wraps_to_32_bits() {
     r.state.lock().ust_count = u32::MAX - 1;
     wr(&r, 0x40, 0x0e);
     wr(&r, 0x40, 0x0a);
-    r.fake_ns.store(960 * 3, Ordering::Relaxed);
+    r.set_ns(960 * 3);
     assert_eq!(rd(&r, 0x30), 1);
 }
 
@@ -308,39 +318,17 @@ fn unrecognised_accesses_read_zero_and_store_nothing() {
 
 use crate::pci::PciDmaStatus;
 
-/// Bus memory that is `data` from bus address 0, little-endian as the card
-/// sees it.
-struct Ram(Mutex<Vec<u8>>);
-
-impl PciDma for Ram {
-    fn dma_read(&self, addr: u64, buf: &mut [u8]) -> PciDmaStatus {
-        let m = self.0.lock().unwrap();
-        let a = addr as usize;
-        match m.get(a..a + buf.len()) {
-            Some(src) => {
-                buf.copy_from_slice(src);
-                PciDmaStatus::Ok
-            }
-            None => PciDmaStatus::MasterAbort,
-        }
-    }
-    fn dma_write(&self, addr: u64, data: &[u8]) -> PciDmaStatus {
-        let mut m = self.0.lock().unwrap();
-        let a = addr as usize;
-        match m.get_mut(a..a + data.len()) {
-            Some(dst) => {
-                dst.copy_from_slice(data);
-                PciDmaStatus::Ok
-            }
-            None => PciDmaStatus::MasterAbort,
-        }
-    }
-}
+use crate::pci::testing::FlatMem as Ram;
+use crate::test_board::until;
 
 fn dma_card() -> (Rad1, Arc<Ram>) {
-    let r = card();
+    dma_card_on(stepped())
+}
+
+fn dma_card_on(tm: Arc<TimerManager>) -> (Rad1, Arc<Ram>) {
+    let r = card_on(tm);
     let ram = Arc::new(Ram(Mutex::new(vec![0xaa; 0x40_0000])));
-    r.connect_dma(ram.clone());
+    r.state().connect_dma(ram.clone());
     (r, ram)
 }
 
@@ -350,7 +338,7 @@ fn word(ram: &Ram, addr: u64) -> u32 {
 }
 
 fn at(r: &Rad1, ns: i64) {
-    r.fake_ns.store(ns, Ordering::Relaxed);
+    r.set_ns(ns);
 }
 
 fn start_ust(r: &Rad1) {
@@ -538,21 +526,6 @@ fn reset_returns_the_generators_to_the_default_rate() {
 }
 
 #[test]
-fn the_wav_capture_stays_at_44100_whatever_the_card_rate() {
-    let dir = std::env::temp_dir().join(format!("rad1-wav-rate-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("o.wav");
-    let mut sink = Sink { host: None, host_failed_at: None, wav: Wav::create(path.as_os_str()), tap: None };
-    sink.play(&[0i16; 2 * 2205], 22050, false);
-    sink.play(&[0i16; 2 * 4410], 44100, false);
-    let b = std::fs::read(&path).unwrap();
-    assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 44100);
-    let frames = u32::from_le_bytes(b[40..44].try_into().unwrap()) / 4;
-    assert!((8818..=8822).contains(&frames), "{frames} frames for 200 ms");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
 fn aes_subcode_runs_at_250_hz_without_a_position_latch() {
     let (r, ram) = dma_card();
     program(&r, &RING_AES_SUB, 0x12_0000, 0xffff_f030);
@@ -659,21 +632,23 @@ fn rings_at_the_top_of_the_bus_fail_rather_than_wrap() {
     assert_eq!(r.status_tick(gen), None, "the schedule stops on the failed slot");
 }
 
-/// While the machine is stopped the card's clock stands still: a ring
+/// While the machine is stopped its clock stands still: a ring
 /// does not jump on by the length of the stop.
 #[test]
 fn the_clock_stands_still_while_paused() {
-    let (r, _ram) = dma_card();
-    r.fake_ns.store(i64::MIN, Ordering::Relaxed);
+    let (r, _ram) = dma_card_on(Arc::new(TimerManager::new()));
     start_ust(&r);
+    let clock = r.test_clock();
     r.pause();
+    clock.stop();
     let before = std::time::Instant::now();
     let ust = rd(&r, 0x30);
     std::thread::sleep(Duration::from_millis(20));
     assert_eq!(rd(&r, 0x30), ust, "no UST ticks while paused");
+    clock.start();
     r.resume();
     let mut ticks = 0;
-    assert!(eventually(|| {
+    assert!(until(|| {
         ticks = rd(&r, 0x30).wrapping_sub(ust);
         ticks > 0
     }), "the clock runs again after the resume");
@@ -688,10 +663,11 @@ fn the_clock_stands_still_while_paused() {
 /// A card on the real clock with the machine's timers, started, and a
 /// status ring programmed; the schedule is not started yet.
 fn timed_card() -> (Rad1, Arc<Ram>, Arc<TimerManager>) {
-    let (r, ram) = dma_card();
-    r.fake_ns.store(i64::MIN, Ordering::Relaxed);
-    let tm = Arc::new(TimerManager::new());
-    r.set_timer_manager(tm.clone());
+    timed_card_on(Arc::new(TimerManager::new()))
+}
+
+fn timed_card_on(tm: Arc<TimerManager>) -> (Rad1, Arc<Ram>, Arc<TimerManager>) {
+    let (r, ram) = dma_card_on(tm.clone());
     Device::start(&r);
     wr(&r, 0x500, 0x30_0000);
     wr(&r, 0x504, 0xffff_c078);
@@ -700,24 +676,9 @@ fn timed_card() -> (Rad1, Arc<Ram>, Arc<TimerManager>) {
     (r, ram, tm)
 }
 
-/// Poll `done` until it holds, giving up after a minute. Timer callbacks run
-/// on another thread and the suite runs many cards at once, so a wait counted
-/// in sleeps or milliseconds gives up on a busy host before the callback has
-/// had a core; the deadline only has to catch a callback that never comes.
-fn eventually(mut done: impl FnMut() -> bool) -> bool {
-    let end = std::time::Instant::now() + Duration::from_secs(60);
-    while !done() {
-        if std::time::Instant::now() >= end {
-            return false;
-        }
-        std::thread::sleep(Duration::from_millis(1));
-    }
-    true
-}
-
 /// Poll the schedule's own counter, which no guest register read touches.
 fn wait_done(r: &Rad1, n: u64) -> bool {
-    eventually(|| r.state.lock().status_done >= n)
+    until(|| r.state.lock().status_done >= n)
 }
 
 /// A started status schedule delivers completions from the timer with no
@@ -727,7 +688,6 @@ fn a_status_completion_fires_from_the_timer_with_no_guest_access() {
     let (r, ram, _tm) = timed_card();
     // 3300 units of the 33 MHz status clock: 100 us.
     wr(&r, 0x5c, 0x40003 | (3300 << 2));
-    assert!(r.state.lock().status_timer.is_some());
     assert!(wait_done(&r, 2), "completions arrive unprompted");
     assert_eq!(word(&ram, 0x30_0000 + SLOT_STRIDE + SLOT_DONE_OFFSET), SLOT_DONE_WORD);
     Device::stop(&r);
@@ -742,7 +702,6 @@ fn stopping_ends_the_status_timer_and_starting_resumes_it() {
     assert!(wait_done(&r, 1));
     Device::stop(&r);
     assert!(!r.is_running());
-    assert!(r.state.lock().status_timer.is_none());
     let done = r.state.lock().status_done;
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(r.state.lock().status_done, done, "nothing completes while stopped");
@@ -754,11 +713,12 @@ fn stopping_ends_the_status_timer_and_starting_resumes_it() {
 /// Stopping the status engine removes its timer.
 #[test]
 fn stopping_the_status_engine_removes_its_timer() {
-    let (r, _ram, _tm) = timed_card();
+    // Stepped clock: a real timer clears `is_armed` while its callback runs.
+    let (r, _ram, _tm) = timed_card_on(stepped());
     wr(&r, 0x5c, 0x40003 | (3300 << 2));
-    assert!(r.state.lock().status_timer.is_some());
+    assert!(r.status.is_armed());
     wr(&r, 0x5c, STATUS_STOP);
-    assert!(r.state.lock().status_timer.is_none());
+    assert!(!r.status.is_armed());
     Device::stop(&r);
 }
 
@@ -769,19 +729,36 @@ fn the_output_pump_runs_only_while_the_channel_does() {
     let (r, _ram, _tm) = timed_card();
     program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
     wr(&r, 0x58, 0x2000_0001);
-    assert!(r.state.lock().audio_timer.is_none(), "no host audio, no pump");
+    assert!(!r.state.lock().pumping, "no host audio, no pump");
     wr(&r, 0x58, 0x2000_0000);
     r.enable_output(crate::config::AudioConfig::default());
     wr(&r, 0x58, 0x2000_0001);
-    assert!(r.state.lock().audio_timer.is_some());
+    assert!(r.state.lock().pumping);
     // The pump moves frames the guest never asked about.
-    assert!(eventually(|| r.state.lock().chan[CH_OUT].frames > 0), "the pump never ran");
+    assert!(until(|| r.state.lock().chan[CH_OUT].frames > 0), "the pump never ran");
     Device::stop(&r);
-    assert!(r.state.lock().audio_timer.is_none(), "stop removes it");
+    assert!(!r.state.lock().pumping, "stop removes it");
     Device::start(&r);
-    assert!(r.state.lock().audio_timer.is_some(), "start re-arms it");
+    assert!(r.state.lock().pumping, "start re-arms it");
     wr(&r, 0x58, 0x2000_0000);
-    assert!(r.state.lock().audio_timer.is_none());
+    assert!(!r.state.lock().pumping);
+    Device::stop(&r);
+}
+
+/// The pump is a deadline on the machine clock: it does not run until the clock reaches it.
+#[test]
+fn the_output_pump_waits_for_the_machine_clock() {
+    let board = crate::test_board::Stepped::new();
+    let (r, _ram) = dma_card_on(board.tm.clone());
+    Device::start(&r);
+    program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
+    r.enable_output(crate::config::AudioConfig::default());
+    wr(&r, 0x58, 0x2000_0001);
+    assert!(r.state.lock().pumping);
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(r.state.lock().chan[CH_OUT].frames, 0, "nothing is pumped before the clock moves");
+    board.step(PUMP_NS * 5);
+    assert!(r.state.lock().chan[CH_OUT].frames > 0, "the pump runs once the clock does");
     Device::stop(&r);
 }
 
@@ -806,7 +783,7 @@ fn a_long_catch_up_skips_whole_revolutions() {
     let r = card();
     let ram = Arc::new(Ram(Mutex::new(vec![0xaa; 0x40_0000])));
     let dma = Arc::new(Counting(ram.clone(), std::sync::atomic::AtomicUsize::new(0)));
-    r.connect_dma(dma.clone());
+    r.state().connect_dma(dma.clone());
     program(&r, &RING_INPUT, 0x11_0000, 0xffff_f000);
     wr(&r, 0x4c, 1);
     // 1000 s of 44.1 kHz: 44.1 million frames of 8 bytes into a 4 KiB ring.
@@ -818,6 +795,8 @@ fn a_long_catch_up_skips_whole_revolutions() {
     assert_eq!(c.offset, (due * 8) % c.len);
     assert!(dma.1.load(Ordering::Relaxed) < 16, "{} transfers", dma.1.load(Ordering::Relaxed));
     assert_eq!(word(&ram, 0x11_0000 + 0x800), 0, "the whole ring is silence");
+    let moved = r.meter.get(CH_IN);
+    assert!(moved < 2 * 512 && r.audio_report().unwrap().contains(&format!("stale {},", due - moved)));
 }
 
 // PCM conversion and host output.
@@ -875,7 +854,8 @@ fn host_frames_encode_into_ring_frames() {
 fn output_ring_reaches_the_sink() {
     let (r, ram) = dma_card();
     let tap = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    *r.sink.lock() = Some(Sink { host: None, host_failed_at: None, wav: None, tap: Some(tap.clone()) });
+    let (dump, recorded) = crate::dev::audio_dump::tests::dump();
+    *r.sink.lock() = Some(Sink { host: None, dump: Some(dump), tap: Some(tap.clone()) });
     // A 512-frame ring (4 KiB), each frame left = n, right = -n.
     {
         let mut m = ram.0.lock().unwrap();
@@ -907,35 +887,23 @@ fn output_ring_reaches_the_sink() {
     assert_eq!(t[511 * 2], 511);
     assert_eq!(t[512 * 2], 0, "frame 512 is ring frame 0");
     assert_eq!(t[513 * 2], 1);
+    // The recorder holds those frames and no others, at the card's rate.
+    let recs = recorded.records();
+    assert!(recs.iter().all(|(rate, _)| *rate == 44100));
+    let dumped: Vec<i16> = recs.iter().flat_map(|(_, f)| f.iter().flat_map(|&(l, r)| [l, r])).collect();
+    assert_eq!(dumped, *t);
 }
 
 #[test]
 fn input_ring_is_not_played() {
     let (r, _ram) = dma_card();
     let tap = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    *r.sink.lock() = Some(Sink { host: None, host_failed_at: None, wav: None, tap: Some(tap.clone()) });
+    *r.sink.lock() = Some(Sink { host: None, dump: None, tap: Some(tap.clone()) });
     program(&r, &RING_INPUT, 0x11_0000, 0xffff_f000);
     wr(&r, 0x4c, 1);
     at(&r, 1_000_000);
     rd(&r, 0x14);
     assert!(tap.lock().is_empty());
-}
-
-#[test]
-fn wav_file_has_a_valid_header_and_data() {
-    let dir = std::env::temp_dir().join(format!("rad1-wav-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("o.wav");
-    let mut w = Wav::create(path.as_os_str()).unwrap();
-    w.append(&[1, -1, 2, -2]);
-    let b = std::fs::read(&path).unwrap();
-    assert_eq!(&b[..4], b"RIFF");
-    assert_eq!(u32::from_le_bytes(b[4..8].try_into().unwrap()), 36 + 8);
-    assert_eq!(u32::from_le_bytes(b[24..28].try_into().unwrap()), 44100);
-    assert_eq!(u32::from_le_bytes(b[40..44].try_into().unwrap()), 8);
-    assert_eq!(i16::from_le_bytes(b[46..48].try_into().unwrap()), -1);
-    assert_eq!(b.len(), 52);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 // Cases from the QEMU PCM conversion unit test: two frames with opposite-sign
@@ -1016,21 +984,11 @@ fn a_recorded_adat_frame_plays_back_unchanged() {
     assert_eq!(back, pcm);
 }
 
-#[test]
-fn a_failed_host_open_is_retried_after_a_wait() {
-    let now = Instant::now();
-    let mut sink = Sink { host: None, host_failed_at: None, wav: None, tap: None };
-    assert!(sink.host_retry_due(now), "never tried");
-    sink.host_failed_at = Some(now);
-    assert!(!sink.host_retry_due(now), "just failed");
-    assert!(sink.host_retry_due(now + HOST_RETRY), "due again later");
-}
-
 const SEC: i64 = 1_000_000_000;
 
 fn tapped(r: &Rad1) -> Arc<parking_lot::Mutex<Vec<i16>>> {
     let tap = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    *r.sink.lock() = Some(Sink { host: None, host_failed_at: None, wav: None, tap: Some(tap.clone()) });
+    *r.sink.lock() = Some(Sink { host: None, dump: None, tap: Some(tap.clone()) });
     tap
 }
 
@@ -1126,6 +1084,10 @@ fn a_link_to_an_unprogrammed_descriptor_plays_one_lap_and_stops() {
     assert_eq!(tap.lock().len(), TUNE_FRAMES * 2, "the first lap only");
     assert_eq!(rd(&r, 0x58) & 1, 1, "nothing is reported as finished");
     assert!(r.state.lock().chan[CH_OUT].stalled);
+    // What the clock made due after the lap ended is dropped, once.
+    assert_eq!(r.meter.get(CH_OUT), TUNE_FRAMES as u64);
+    let dry = r.state.lock().chan[CH_OUT].frames - TUNE_FRAMES as u64;
+    assert!(r.audio_report().unwrap().contains(&format!("dry {dry},")));
 }
 
 #[test]
@@ -1147,72 +1109,76 @@ fn a_link_loads_the_descriptor_ram_entry_it_names() {
 
 #[test]
 fn the_relay_and_dac_mute_words_silence_the_output_but_not_the_transfer() {
-    let path = std::env::temp_dir().join(format!("rad1-mute-{}.wav", std::process::id()));
     // The relay (0x88) and the DAC (0x8c): the word that mutes, the word that releases.
     for (reg, mute, release) in [(0x88, 2, 3), (0x8c, 3, 2)] {
         let (r, ram, tap) = tune_card();
         ram.0.lock().unwrap()[0x10_0000..0x10_1000].fill(0x55);
-        r.sink.lock().as_mut().unwrap().wav = Wav::create(path.as_os_str());
+        let (dump, recorded) = crate::dev::audio_dump::tests::dump();
+        r.sink.lock().as_mut().unwrap().dump = Some(dump);
         program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
         wr(&r, 0x58, 0x2000_0001);
-        let wav_at = |ms: i64| {
+        let dumped_at = |ms: i64| {
             at(&r, ms * SEC / 1000);
             rd(&r, 0x58);
-            std::fs::read(&path).unwrap()
+            recorded.records().iter().flat_map(|(_, f)| f.iter().flat_map(|&(l, r)| [l, r])).collect::<Vec<i16>>()
         };
-        let a = wav_at(10);
-        assert!(a[44..].iter().any(|&b| b != 0), "not muted at power-on");
+        let a = dumped_at(10);
+        assert!(a.iter().any(|&v| v != 0), "not muted at power-on");
         wr(&r, reg, mute);
-        let b = wav_at(20);
+        let b = dumped_at(20);
         assert!(b.len() > a.len() && b[a.len()..].iter().all(|&x| x == 0), "{reg:#x} silences");
         wr(&r, reg, release);
-        let c = wav_at(30);
+        let c = dumped_at(30);
         assert!(c[b.len()..].iter().any(|&x| x != 0), "{reg:#x} releases");
         assert!(r.state.lock().chan[CH_OUT].running && tap.lock().len() > 2 * 441 * 2);
     }
-    let _ = std::fs::remove_file(&path);
 }
 
 thread_local! {
-    /// The consumer end of the ring `slow_host` opened: the test plays it.
-    static HOST_RING: std::cell::RefCell<Option<rtrb::Consumer<i16>>> = const { std::cell::RefCell::new(None) };
+    /// The host end of the stream `slow_host` opened: the test plays it.
+    static HOST_END: std::cell::RefCell<Option<TestHost>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A host stream that takes 300 ms to open, as a first launch on macOS can:
 /// the card's clock runs on meanwhile. 32 kHz, so the tune passes through
-/// unresampled, with the card's 200 ms ring.
-fn slow_host(card: &Inner, _: &crate::config::AudioConfig) -> Option<HostOut> {
-    card.fake_ns.fetch_add(300 * SEC / 1000, Ordering::Relaxed);
-    let (p, c) = rtrb::RingBuffer::new(32_000 * 2 / 5);
-    HOST_RING.with(|h| *h.borrow_mut() = Some(c));
-    Some(HostOut::detached(32_000, p))
+/// unresampled.
+fn slow_host(card: &Inner, _: &crate::config::AudioConfig) -> Option<Output> {
+    card.add_ns(300 * SEC / 1000);
+    let (out, host) = detached(32_000, 2);
+    HOST_END.with(|h| *h.borrow_mut() = Some(host));
+    Some(out)
+}
+
+/// What the card's host stream was given since the last look.
+fn host_heard(r: &Rad1, host: &mut TestHost) -> Vec<i16> {
+    host.drain(r.sink.lock().as_ref().unwrap().host.as_ref().unwrap())
 }
 
 /// A slow host open is over when the machine starts, before the guest
 /// plays: the PROM's boot tune reaches the host whole. Opened at the tune's
-/// start instead, the frames due by the first look overflow the 200 ms ring
-/// and the tune loses 200 ms near its start.
+/// start instead, the frames due by the first look arrive in one burst,
+/// more than the host stream queues, and the tune loses its start.
 #[test]
 fn a_host_slow_to_open_does_not_cost_the_boot_tune_its_start() {
-    let r = Rad1 { inner: Arc::new_cyclic(|me| Inner { open_host: slow_host, ..Inner::new(me.clone()) }) };
-    r.config().write(4, BAR as u32);
-    r.config().write(1, PCI_COMMAND_MEMORY_ON);
-    r.fake_ns.store(0, Ordering::Relaxed);
+    let r = Rad1 { inner: Arc::new_cyclic(|me| Inner { open_host: slow_host, ..Inner::new(me.clone(), &stepped(), RAD1_REVISION) }) };
+    r.state().config().write(4, BAR as u32);
+    r.state().config().write(1, PCI_COMMAND_MEMORY_ON);
+    r.set_ns(0);
     let ram = Arc::new(Ram(Mutex::new(vec![0; 0x40_0000])));
     // A recognisable tune: every frame's samples count up from 1.
     for (f, w) in ram.0.lock().unwrap()[TUNE_BUF as usize..][..TUNE_FRAMES * 8].chunks_exact_mut(4).enumerate() {
         w.copy_from_slice(&sample_to_word((f / 2 % 30_000 + 1) as i16).to_le_bytes());
     }
-    r.connect_dma(ram);
+    r.state().connect_dma(ram);
     r.enable_output(crate::config::AudioConfig::default());
     Device::start(&r);
     prom_tune(&r, TUNE_CTRL);
-    let start = r.fake_ns.load(Ordering::Relaxed);
+    let start = r.test_clock().now() as i64;
     let mut played = Vec::new();
     for step in 1..=25 {
         at(&r, start + step * 100 * SEC / 1000);
         rd(&r, 0x58);
-        HOST_RING.with(|h| played.extend(std::iter::from_fn(|| h.borrow_mut().as_mut().unwrap().pop().ok())));
+        HOST_END.with(|h| played.extend(host_heard(&r, h.borrow_mut().as_mut().unwrap())));
     }
     assert_eq!(rd(&r, 0x58) & 1, 0, "the tune is over");
     assert_eq!(played.len(), TUNE_FRAMES * 2, "every frame reached the host");
@@ -1278,11 +1244,67 @@ fn the_clock_never_reads_behind_a_time_it_handed_out() {
         r.now();
         r.status_tick(gen);
         let seen = r.seen_ns.load(Ordering::SeqCst);
-        assert!(r.clock_locked(&None) >= seen, "completion {k}: clock behind {seen}");
+        assert!(r.clock_ns() >= seen, "completion {k}: clock behind {seen}");
     }
     let seen = r.seen_ns.load(Ordering::SeqCst);
     let v = r.save_state();
-    assert_eq!(crate::snapshot::field_u64(&v, "clock_ns").unwrap() as i64, seen.max(r.now()));
+    assert_eq!(crate::snapshot::field_u64(&v, "clock_at_ns").unwrap() as i64, seen.max(r.now()));
+}
+
+/// A card that is running has timers a load would leave pointing at the old schedule.
+#[test]
+fn a_started_card_refuses_a_load() {
+    let r = card();
+    let v = r.save_state();
+    Device::start(&r);
+    assert!(r.load_state(&v).is_err());
+    Device::stop(&r);
+    r.load_state(&v).expect("a stopped card loads");
+}
+
+/// The clock key changed meaning, so a save under the old name is refused.
+#[test]
+fn a_save_under_the_old_clock_key_is_refused() {
+    let mut v = card().save_state();
+    let t = v.as_table_mut().unwrap();
+    let at = t.remove("clock_at_ns").unwrap();
+    t.insert("clock_ns".into(), at);
+    assert!(card().load_state(&v).is_err());
+}
+
+/// A register read in a hold-up must not carry the output through it, or the
+/// late completion has nothing left to hold.
+#[test]
+fn a_register_read_in_a_hold_up_leaves_the_late_completion_free_to_hold() {
+    let (r, _ram) = dma_card();
+    let gen = running_with_status(&r);
+    at(&r, irix_due(1) + 5_000_000);
+    rd(&r, 0x18);
+    assert!(r.state.lock().chan[CH_OUT].frames <= 12, "moved over the hold-up");
+    assert_eq!(r.status_tick(gen), Some(irix_due(2)));
+    assert!(held(&r) >= 5_000_000 - irix_due(1), "held {} ns", held(&r));
+}
+
+/// The timer's reschedule after a long completion must not hand out the time
+/// the next, already late, completion should hold.
+#[test]
+fn rescheduling_after_a_long_completion_leaves_the_next_one_free_to_hold() {
+    let (r, _ram) = dma_card();
+    let gen = running_with_status(&r);
+    at(&r, irix_due(1));
+    r.status_tick(gen).unwrap();
+    let frames = r.state.lock().chan[CH_OUT].frames;
+    at(&r, irix_due(1) + 5_000_000);
+    {
+        // What the timer's callback does after a completion.
+        let mut s = r.state.lock();
+        r.clock_now(&s);
+        r.arm_status(&mut s);
+    }
+    assert!(r.status.due().unwrap() <= r.status.now(), "the next completion is overdue");
+    r.status_tick(gen).unwrap();
+    assert!(r.state.lock().chan[CH_OUT].frames <= frames + 12, "moved over the hold-up");
+    assert!(held(&r) >= 5_000_000 - 2 * irix_due(1), "held {} ns", held(&r));
 }
 
 #[test]
@@ -1297,8 +1319,55 @@ fn a_hold_up_is_more_than_one_interval_late_and_at_most_200ms_is_held_back() {
     }
 }
 
-/// A saved card loads into a fresh one: its registers come back, and its
-/// clock reads what it read at the save rather than the restoring card's.
+/// A restore into a card that has been in use equals one into a fresh card.
+#[test]
+fn rad1_load_into_a_dirtied_instance_equals_load_into_a_fresh_one() {
+    use crate::traits::Saveable;
+    let src = card();
+    wr(&src, 0xa8, 0x1357_9bdf);
+    wr(&src, 0x80, 0xffe3_cffe);
+    let v = src.save_state();
+    let used = card();
+    wr(&used, 0xa8, 0x2468_ace0);
+    wr(&used, 0x44, 0xa000_0008);
+    wr(&used, 0x4c0, 0xa000_c000);
+    {
+        let mut s = used.state.lock();
+        s.chan[CH_OUT].eod = true;
+        s.out_cg = 2;
+        s.relay_muted = Some(true);
+    }
+    let fresh = card();
+    used.load_state(&v).unwrap();
+    fresh.load_state(&v).unwrap();
+    assert_eq!(used.save_state(), fresh.save_state());
+    assert_eq!(used.save_state(), v);
+}
+
+/// A snapshot saved before register 0x84 was stored has 26 start-up words, not
+/// 27. It still loads, the new register at zero and the one checked kept.
+#[test]
+fn a_save_from_before_register_0x84_still_loads() {
+    use crate::traits::Saveable;
+    let src = card();
+    wr(&src, 0x7c, 0x1234_5678);
+    wr(&src, 0x84, 7);
+    let mut v = src.save_state();
+    let words = v.as_table_mut().unwrap().get_mut("startup").unwrap().as_array_mut().unwrap();
+    assert_eq!(words.len(), STARTUP_OFFSETS.len());
+    words.pop();
+    let dst = card();
+    dst.load_state(&v).expect("a save with 26 start-up words loads");
+    assert_eq!(rd(&dst, 0x7c), 0x1234_5678);
+    assert_eq!(rd(&dst, 0x84), 0);
+    // A list of any other length is still refused.
+    v.as_table_mut().unwrap().get_mut("startup").unwrap().as_array_mut().unwrap().pop();
+    let e = card().load_state(&v).unwrap_err();
+    assert!(e.contains("startup: 25 entries, expected 27"), "{e}");
+}
+
+/// A saved card loads into a fresh one: its registers come back, and with the
+/// machine clock at the saved reading its clock reads what it read at the save.
 #[test]
 fn save_load_round_trip_keeps_the_cards_clock() {
     use crate::traits::Saveable;
@@ -1317,11 +1386,11 @@ fn save_load_round_trip_keeps_the_cards_clock() {
         s.dac_muted = Some(false);
     }
     src.stalled_ns.store(3_000_000, Ordering::SeqCst);
-    src.fake_ns.store(8_000_000, Ordering::Relaxed);
+    src.set_ns(8_000_000);
     let v = src.save_state();
     let dst = card();
-    dst.fake_ns.store(9_000_000_000, Ordering::Relaxed);
-    dst.now();
+    // The machine restores its own clock to the saved reading first.
+    dst.set_ns(8_000_000);
     dst.load_state(&v).expect("load_state");
     assert_eq!(dst.seen_ns.load(Ordering::SeqCst), 5_000_000, "nothing later handed out than the saved time");
     assert_eq!(v, dst.save_state());
@@ -1363,6 +1432,7 @@ fn a_transfer_saved_partway_carries_on_the_same_in_a_fresh_card() {
     let v = src.save_state();
 
     let (dst, _dst_ram, dst_tap) = tune_card();
+    dst.set_ns(src.test_clock().now() as i64);
     dst.load_state(&v).expect("load_state");
     assert_eq!(v, dst.save_state());
     for ms in [12, 16, 20, 30, 1000] {
@@ -1374,27 +1444,6 @@ fn a_transfer_saved_partway_carries_on_the_same_in_a_fresh_card() {
     assert_eq!(rd(&dst, 0x58), 0x4000_0000, "the linked descriptor ended the transfer");
     assert_eq!(src_tap.lock()[played_before..], dst_tap.lock()[..], "the same frames after the save");
     assert_eq!(played_before + dst_tap.lock().len(), (512 + 256) * 2);
-}
-
-/// On the host clock too: a stopped card restored later reads the time it
-/// stopped at, not the time the snapshot sat on disk.
-#[test]
-fn a_stopped_cards_host_clock_resumes_where_it_stopped() {
-    use crate::traits::Saveable;
-    let src = card();
-    src.fake_ns.store(i64::MIN, Ordering::Relaxed);
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    Device::stop(&src);
-    src.stalled_ns.store(2_000_000, Ordering::SeqCst);
-    let at_save = src.now();
-    let v = src.save_state();
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    let dst = card();
-    dst.fake_ns.store(i64::MIN, Ordering::Relaxed);
-    Device::stop(&dst);
-    dst.load_state(&v).expect("load_state");
-    assert_eq!(dst.now(), at_save);
-    assert_eq!(held(&dst), 2_000_000);
 }
 
 /// A save holding a value the card cannot take is refused, naming the
@@ -1437,4 +1486,228 @@ fn a_corrupt_save_is_refused_naming_the_field() {
         let e = card().load_state(&v).expect_err(want);
         assert!(e.contains(want), "{want}: got {e}");
     }
+}
+
+#[test]
+fn the_mediaio_card_presents_revision_7() {
+    // The Octane's onboard part keeps 0xc0.
+    assert_eq!(Rad1::mediaio(&stepped()).state().config().read(2), u32::from(RAD1_REVISION_MEDIAIO));
+    assert_eq!(card().state().config().read(2), u32::from(RAD1_REVISION));
+}
+
+/// IRIX on the Onyx2 rewrites 0x8c every 1024 status completions, about
+/// once a second, alternating 2 and 3, and writes 2 and 3 to 0x88 when it
+/// shifts a word out. Neither is a mute on the MediaIO card: taking 0x8c = 3
+/// as the Octane's DAC mute silenced every other second of a playback.
+#[test]
+fn the_mediaio_card_plays_through_its_0x88_and_0x8c_writes() {
+    let r = mediaio_on(stepped());
+    r.state().config().write(4, BAR as u32);
+    r.state().config().write(1, PCI_COMMAND_MEMORY_ON);
+    let ram = Arc::new(Ram(Mutex::new(vec![0x55; 0x40_0000])));
+    r.state().connect_dma(ram.clone());
+    // A 44.1 kHz host stream, so the ring's samples arrive unresampled.
+    let (out, mut host) = detached(44_100, 2);
+    *r.sink.lock() = Some(Sink { host: Some(out), dump: None, tap: None });
+    program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
+    wr(&r, 0x58, 0x2000_0001);
+    let writes = [(0x8c, 3), (0x8c, 2), (0x8c, 3), (0x88, 2), (0x88, 3), (0x88, 2)];
+    for (n, (reg, v)) in writes.into_iter().enumerate() {
+        wr(&r, reg, v);
+        at(&r, (n as i64 + 1) * SEC / 100);
+        rd(&r, 0x58);
+        let played = host_heard(&r, &mut host);
+        assert_eq!(played.len(), 441 * 2, "after {reg:#x} = {v}");
+        assert!(played.iter().all(|&x| x == 0x5555), "after {reg:#x} = {v} the host hears the ring");
+    }
+}
+
+/// A card with a 512-frame ring of the two tones at 44.1 kHz, on a stepped
+/// clock, whose host output is detached: `run` moves the clock on 2 ms at a
+/// time, syncs the card as a register read does, and has the host take the
+/// frames that period holds, so nothing waits on a wall clock.
+struct SteppedTone {
+    r: Rad1,
+    host: TestHost,
+    pcm: Vec<i16>,
+    ms: i64,
+}
+
+impl SteppedTone {
+    fn new() -> Self {
+        use crate::host_audio::test_signal::*;
+        let (left, right) = (5.0 * 44100.0 / 512.0, 10.0 * 44100.0 / 512.0);
+        let (r, ram) = dma_card();
+        {
+            let mut m = ram.0.lock().unwrap();
+            for (n, f) in tones(512, 44100, left, right, 16000.0).chunks_exact(2).enumerate() {
+                let at = 0x10_0000 + n * 8;
+                m[at..at + 4].copy_from_slice(&sample_to_word(f[0]).to_le_bytes());
+                m[at + 4..at + 8].copy_from_slice(&sample_to_word(f[1]).to_le_bytes());
+            }
+        }
+        let (out, host) = detached(44_100, 2);
+        *r.sink.lock() = Some(Sink { host: Some(out), dump: None, tap: None });
+        start_ust(&r);
+        program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
+        Self { r, host, pcm: Vec::new(), ms: 0 }
+    }
+
+    fn run(&mut self, ms: i64) {
+        let per = |t: i64| (t * 44_100 / 1000) as usize;
+        for _ in 0..ms / 2 {
+            at(&self.r, (self.ms + 2) * 1_000_000);
+            rd(&self.r, 0x58);
+            self.pcm.extend(self.host.render(per(self.ms + 2) - per(self.ms)));
+            self.ms += 2;
+        }
+    }
+
+    fn frames(&self) -> u64 {
+        self.r.state.lock().chan[CH_OUT].frames
+    }
+
+    fn underruns(&self) -> u64 {
+        self.r.sink.lock().as_ref().unwrap().host.as_ref().unwrap().stats().underruns
+    }
+}
+
+/// The whole way from guest memory to the host: the card on a stepped
+/// clock, its output moved as a register read brings it up to date, into a
+/// detached host stream the test reads as a device would. The host hears
+/// the guest's two tones on their own channels at full level; the DAC mute
+/// word silences what follows while the transfer runs on. The real timers
+/// and the resampling to a file's 48 kHz are not exercised here.
+#[test]
+fn a_tone_in_guest_memory_reaches_the_host_on_a_stepped_clock() {
+    use crate::host_audio::test_signal::*;
+    let (left, right) = (5.0 * 44100.0 / 512.0, 10.0 * 44100.0 / 512.0);
+    let mut t = SteppedTone::new();
+    wr(&t.r, 0x58, 0x2000_0001);
+    t.run(600);
+    let loud = t.frames();
+    wr(&t.r, 0x8c, 3);
+    t.run(300);
+    let moved = t.frames();
+    assert!(moved >= 44100 * 900 / 1000 - 441, "the clock ran: {moved} frames in 0.9 s");
+    assert!(moved > loud, "the transfer runs on while muted");
+    let heard = sounding(&t.pcm, 2);
+    let n = (heard.len() / 2) as u64;
+    assert!(n + 9600 >= loud && n <= loud, "{n} frames heard, {loud} played before the mute");
+    assert_tones(&heard, 2, 44100, left, right, 15000);
+}
+
+/// The real output pump and the resampling to a file's 48 kHz, which the
+/// stepped tests skip. It waits for the card's frames and for the file thread
+/// to render some of them, so a stalled host thread only makes it slower.
+#[test]
+fn a_tone_reaches_a_file_through_the_real_pump() {
+    use crate::host_audio::test_signal::*;
+    let (left, right) = (5.0 * 44100.0 / 512.0, 10.0 * 44100.0 / 512.0);
+    let tm = Arc::new(TimerManager::new());
+    let (r, ram) = dma_card_on(tm.clone());
+    {
+        let mut m = ram.0.lock().unwrap();
+        for (n, f) in tones(512, 44100, left, right, 16000.0).chunks_exact(2).enumerate() {
+            let at = 0x10_0000 + n * 8;
+            m[at..at + 4].copy_from_slice(&sample_to_word(f[0]).to_le_bytes());
+            m[at + 4..at + 8].copy_from_slice(&sample_to_word(f[1]).to_le_bytes());
+        }
+    }
+    let (cfg, path) = file_config("rad1-pump");
+    r.enable_output(cfg);
+    Device::start(&r);
+    start_ust(&r);
+    program(&r, &RING_OUTPUT, 0x10_0000, 0xffff_f008);
+    wr(&r, 0x58, 0x2000_0001);
+    assert!(until(|| r.state.lock().chan[CH_OUT].frames >= 8820), "the pump never moved the ring");
+    // The card's count follows host time, so a stalled file thread would leave an empty file.
+    assert!(until(|| r.sink.lock().as_ref().and_then(|sk| sk.host.as_ref()).is_some_and(|o| o.stats().played >= 4800)),
+        "the file thread never rendered the tone");
+    // The frames played before the DAC mute are counted in the same step.
+    let loud = {
+        let _tick = r.tick_pass.lock();
+        let loud = r.state.lock().chan[CH_OUT].frames;
+        wr(&r, 0x8c, 3);
+        loud
+    };
+    Device::stop(&r);
+    let skipped = r.sink.lock().as_ref().and_then(|sk| sk.host.as_ref()).map_or(0, |o| { let s = o.stats(); s.overruns + s.dropped });
+    r.sink.lock().take();
+    let (rate, channels, pcm) = read_wav(&path.0);
+    assert_eq!((rate, channels), (crate::host_audio::FILE_RATE, 2));
+    let heard = sounding(&pcm, 2);
+    let expect = loud as f64 * 48000.0 / 44100.0;
+    let most = expect * 1.005 + 48.0 * bursts(&pcm, 2) as f64;
+    let least = expect - skipped as f64 * 48000.0 / 44100.0 - 9600.0;
+    assert!((heard.len() / 2) as f64 >= least && (heard.len() / 2) as f64 <= most,
+        "{} frames heard, {expect:.0} played ({skipped} card frames skipped by the host stream)", heard.len() / 2);
+    assert_tones(&heard, 2, rate, left, right, 15000);
+}
+
+/// RAD1 playing a tone, the guest stopping the analog output for 0.3 s so
+/// the host stream runs dry, then starting it again. Both sides of the gap
+/// must be the tone with each channel on its own side, as long as the ring
+/// moved, and the gap must count as an underrun. The 512-frame ring holds
+/// five and ten whole cycles at 44.1 kHz, so the tones are about 431 and
+/// 861 Hz rather than 440 and 880. The clock is stepped.
+#[test]
+fn a_tone_survives_an_underrun_on_a_stepped_clock() {
+    use crate::host_audio::test_signal::*;
+    let (left, right) = (5.0 * 44100.0 / 512.0, 10.0 * 44100.0 / 512.0);
+    let mut t = SteppedTone::new();
+    wr(&t.r, 0x58, 0x2000_0001);
+    t.run(600);
+    wr(&t.r, 0x58, 0x2000_0000);
+    let (first, before) = (t.frames(), t.underruns());
+    t.run(300);
+    let underran = t.underruns() - before;
+    // Starting the channel again counts its frames from zero.
+    wr(&t.r, 0x58, 0x2000_0001);
+    t.run(600);
+    wr(&t.r, 0x58, 0x2000_0000);
+    let second = t.frames();
+    t.run(300);
+    let heard = Heard { rate: 44100, channels: 2, pcm: std::mem::take(&mut t.pcm) };
+    assert_a_tone_either_side_of_a_pause(&heard, left, right, 8000, [first as f64 / 44100.0, second as f64 / 44100.0]);
+    assert!(underran > 0, "the host stream ran dry while the output was stopped");
+}
+
+/// The MediaIO start-up writes 0x84 with 0 (and the model once dropped the
+/// write as unsupported): it stores like the other start-up words.
+#[test]
+fn register_0x84_stores_what_is_written() {
+    let r = card();
+    assert_eq!(rd(&r, 0x84), 0);
+    wr(&r, 0x84, 0x5a5a_a5a5);
+    assert_eq!(rd(&r, 0x84), 0x5a5a_a5a5);
+    r.reset();
+    assert_eq!(rd(&r, 0x84), 0);
+}
+
+/// The MediaIO driver never writes the counter's control word, yet its
+/// start-up requires register 0x30 to advance by 3 in 10 us.
+#[test]
+fn the_mediaio_counter_runs_from_reset_and_through_a_reset() {
+    let r = mediaio_on(stepped());
+    r.state().config().write(4, BAR as u32);
+    r.state().config().write(1, PCI_COMMAND_MEMORY_ON);
+    let a = rd(&r, 0x30);
+    at(&r, 10_000);
+    assert!(rd(&r, 0x30).wrapping_sub(a) >= 3, "advances with no control write");
+    r.reset();
+    at(&r, 20_000);
+    let b = rd(&r, 0x30);
+    at(&r, 30_000);
+    assert!(rd(&r, 0x30).wrapping_sub(b) >= 3, "a card reset does not stop it");
+}
+
+/// The Octane's counter waits for its control words (see
+/// `ust_counter_and_control`); only the MediaIO card runs from reset.
+#[test]
+fn the_octane_counter_waits_for_its_control_word() {
+    let r = card();
+    let a = rd(&r, 0x30);
+    at(&r, 10_000);
+    assert_eq!(rd(&r, 0x30), a);
 }

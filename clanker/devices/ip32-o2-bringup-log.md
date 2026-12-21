@@ -11,7 +11,7 @@ The O2 runs as a machine like the others: `profile = "o2_ip32"`, configured
 by the shared keys (`prom`, `nvram` for the PROM's flash, `banks` as DIMM
 kits, `[scsi.N]` on controllers 0 and 1, `serial_port_a`/`b`, `headless`,
 `[network]`, `[clock] fixed_mhz`) with `[o2]` holding only `mouse`,
-`control_port` and `arcs_fpu`; the old `[o2]` spellings of the rest are
+`arcs_fpu` (and once `control_port`); the old `[o2]` spellings of the rest are
 folded in on load (2026-10-24). Started with `iris --config`. Its devices
 are on the shared monitor (`monitor_port`, default 8888).
 
@@ -21,7 +21,7 @@ How it is put together now:
   that claim their own space and decode it, as HPC3 does on the Indigo2:
   `Mace` (`src/dev/mace.rs`: MACE's 8 MB and the PCI windows, with the
   bridge, Ethernet, ISA block, PS/2, UST, audio, serial DMA, UARTs, RTC and
-  1-Wire ID) and `CrimeSpace` (`src/dev/crime.rs`: CRIME's registers and
+  1-Wire ID) and `CrimeSpace` (`iris-crime/src.rs`: CRIME's registers and
   the rendering engine).
 - **Memory** (`src/dev/crime_mem.rs`): the banks in one ppmem object, mapped
   into a window as CRIME's bank controls decode them. The CPU's cache and
@@ -42,16 +42,13 @@ variables (`IRIS_IP32_SCRIPT`, `_STEPS`, `_DISK`, `_DIS`, `ip32-view` and
 so on). That harness has since been removed; the findings stand, the
 commands no longer run.
 
-Diagnostics that remain, all off unless set:
+Diagnostics that remain, all off unless set (`IRIS_IP32_HOT`, `IRIS_IP32_MEC_TRACE` and
+`IRIS_O2_AUDIO_TRACE` are gone: use `log net` and `log o2audio`):
 
 | variable | what it does |
 |---|---|
-| `IRIS_IP32_HOT` | per-register access counters for MACE, GBE and the rendering engine (finding a driver polling a bit nothing sets) |
-| `IRIS_IP32_RE_TRACE=N` | keep the last N rendering-engine register writes; save with the control port's `retrace` |
-| `IRIS_IP32_MEC_TRACE` | Ethernet frames sent and received, and why a received one was dropped |
-| `IRIS_O2_AUDIO_TRACE` | audio output activity, and each time a ring ran dry between sounds |
-| `IRIS_O2_AUDIO_DUMP=file` | every sample each output plays, at the guest's rate, before resampling |
-| `IRIS_O2_AUDIO_CAPTURE=file` | what the host plays, after resampling and mixing (raw 16-bit stereo) |
+| `IRIS_AUDIO_DUMP=file` | every sample each output plays, at the guest's rate, before resampling (every sound card) |
+| `IRIS_AUDIO_CAPTURE_MACE=file` | what the host device is given, after rate conversion (a WAV; was raw 16-bit stereo before iris-audio) |
 
 ## The assessment (2026-09-19)
 
@@ -534,8 +531,9 @@ an address derived from the tag being discarded. Here that address was the
 PROM's own stack.
 
 This was an **IRIS bug, not an IP32 one** — shared CPU code that every guest
-runs through. The fix and its regression testing are in
-[`../pr-drafts/pr-cache-index-store-tag.md`](../pr-drafts/pr-cache-index-store-tag.md).
+runs through. The original PR draft (`pr-cache-index-store-tag.md`) is no
+longer present; the implementation and regression tests are in
+[`iris-cpu/src/mips_cache_v2.rs`](../../src/cpu/mips_cache_v2.rs).
 The L2 path in the same `match` arm already got it right.
 
 ### 3. GBE has to answer
@@ -1640,7 +1638,8 @@ logs in, and 4 MB copied each way with scp came back identical (about 200 KB/s,
 the emulated R5000 doing the encryption), with no interface errors and no
 watchdog timeouts.
 
-Related: [`virtio-mmio-design.md`](virtio-mmio-design.md).
+Related: [virtio-serial device guide](../../docs/dev/virtio-serial.md).
+The original `virtio-mmio-design.md` draft is no longer present.
 
 ## Memory as CRIME banks, and the R10000 (2026-10-17)
 
@@ -1899,9 +1898,9 @@ was wrong, and what it turned out to be:
   audio path holds. Quake 2 under emulation does not keep the port fed,
   and `s_mixahead` does not change that.
 
-Instruments added for it: the control port's `pixel X Y` (one scanned-out
+Instruments added for it: the monitor's `o2 pixel X Y` (one scanned-out
 point: frame-buffer word, DID, mode-table entry, colour map, overlay) and
 `unmapped`; `IRIS_O2_FRAG_PROBE=x,y` (every triangle fragment at a pixel,
-with texture coordinates, LOD and level); `IRIS_O2_AUDIO_DUMP` (each
+with texture coordinates, LOD and level); `IRIS_AUDIO_DUMP` (each
 output's samples at the guest's rate); and the "ring ran dry" count in the
 audio trace.

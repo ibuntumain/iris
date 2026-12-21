@@ -11,8 +11,10 @@ set -euo pipefail
 DIST_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$DIST_ROOT"
 
-# The feature sets distribution builds ship with. The workflows pass these
-# explicitly; these defaults are what you get when you run a script by hand.
+# The feature sets distribution builds ship with. The workflows do not repeat
+# them (the release-features job in rust.yml names its own copy). The workflows pass nothing, so a nightly, a release and a script
+# run by hand all build this set; an empty --gui-features or --cli-features
+# means the default.
 DEFAULT_GUI_FEATURES="iris/lightning,iris/jitv2,iris/gpujit,iris/idle-pause,hostgl"
 DEFAULT_CLI_FEATURES="lightning,jitv2,gpujit,idle-pause,hostgl"
 
@@ -81,8 +83,8 @@ parse_common_args() {
         case "$1" in
             --version)      VERSION="$2"; shift 2 ;;
             --target)       TARGET="$2"; shift 2 ;;
-            --gui-features) GUI_FEATURES="$2"; shift 2 ;;
-            --cli-features) CLI_FEATURES="$2"; shift 2 ;;
+            --gui-features) GUI_FEATURES="${2:-$DEFAULT_GUI_FEATURES}"; shift 2 ;;
+            --cli-features) CLI_FEATURES="${2:-$DEFAULT_CLI_FEATURES}"; shift 2 ;;
             --out)          OUT_DIR="$2"; shift 2 ;;
             --skip-build)   SKIP_BUILD=1; shift ;;
             *)              REST+=("$1"); shift ;;
@@ -117,6 +119,94 @@ build_gui() {  # <target> <features>
     ensure_target "$1"
     group_start "cargo build iris-gui ($1) features=$2"
     cargo build --release --target "$1" -p iris-gui --features "$2"
+    group_end
+}
+
+# The iris-gui features the Mac app (iris-appkit) also has (the GUI feature list is
+# egui's, and some of its features, wgpu or perfetto, are egui only); the
+# others are dropped with a note instead of failing the build. `iris/...`
+# passes through to the core.
+appkit_features() {  # <features>
+    local f kept=() have
+    have=$(sed -n '/^\[features\]/,/^\[/s/^\([a-z0-9_-]*\) *=.*/\1/p' "$DIST_ROOT/iris-gui/frontends/appkit/Cargo.toml")
+    IFS=',' read -ra list <<< "$1"
+    for f in "${list[@]}"; do
+        f="${f// /}"
+        [ -n "$f" ] || continue
+        if [[ "$f" == iris/* ]] || grep -qx "$f" <<< "$have"; then
+            kept+=("$f")
+        else
+            warn "the Mac app has no feature '$f': left out of its build"
+        fi
+    done
+    local IFS=,
+    echo "${kept[*]}"
+}
+
+build_appkit() {  # <target> <features>: the macOS app
+    [ "$SKIP_BUILD" = 1 ] && return 0
+    ensure_target "$1"
+    set -- "$1" "$(appkit_features "$2")"
+    group_start "cargo build iris-gui-appkit ($1) features=$2"
+    # The Mac app needs macOS 11 (Info.plist LSMinimumSystemVersion): build
+    # both slices for it, so the Intel one is not marked for an older system.
+    MACOSX_DEPLOYMENT_TARGET=11.0 cargo build --release --target "$1" -p iris-gui-appkit --features "$2"
+    group_end
+}
+
+# The iris-gui features the Linux app (iris-gtk) also has; the others are
+# dropped with a note instead of failing the build, as for the Mac app.
+gtk_features() {  # <features>
+    local f kept=() have
+    have=$(sed -n '/^\[features\]/,/^\[dependencies\]/s/^\([a-z0-9_-]*\) *=.*/\1/p' "$DIST_ROOT/iris-gui/frontends/gtk4/Cargo.toml")
+    IFS=',' read -ra list <<< "$1"
+    for f in "${list[@]}"; do
+        f="${f// /}"
+        [ -n "$f" ] || continue
+        if [[ "$f" == iris/* ]] || grep -qx "$f" <<< "$have"; then
+            kept+=("$f")
+        else
+            warn "the Linux app has no feature '$f': left out of its build"
+        fi
+    done
+    local IFS=,
+    echo "${kept[*]}"
+}
+
+build_gtk() {  # <target> <features>: the Linux app
+    [ "$SKIP_BUILD" = 1 ] && return 0
+    ensure_target "$1"
+    set -- "$1" "$(gtk_features "$2")"
+    group_start "cargo build iris-gui-gtk ($1) features=$2"
+    cargo build --release --target "$1" -p iris-gui-gtk --features "$2"
+    group_end
+}
+
+# The iris-gui features the Windows app (iris-win32) also has; the others are
+# dropped with a note instead of failing the build, as for the Mac app.
+win32_features() {  # <features>
+    local f kept=() have
+    have=$(sed -n '/^\[features\]/,/^\[dependencies\]/s/^\([a-z0-9_-]*\) *=.*/\1/p' "$DIST_ROOT/iris-gui/frontends/win32/Cargo.toml")
+    IFS=',' read -ra list <<< "$1"
+    for f in "${list[@]}"; do
+        f="${f// /}"
+        [ -n "$f" ] || continue
+        if [[ "$f" == iris/* ]] || grep -qx "$f" <<< "$have"; then
+            kept+=("$f")
+        else
+            warn "the Windows app has no feature '$f': left out of its build"
+        fi
+    done
+    local IFS=,
+    echo "${kept[*]}"
+}
+
+build_win32() {  # <target> <features>: the Windows app
+    [ "$SKIP_BUILD" = 1 ] && return 0
+    ensure_target "$1"
+    set -- "$1" "$(win32_features "$2")"
+    group_start "cargo build iris-gui-win32 ($1) features=$2"
+    cargo build --release --target "$1" -p iris-gui-win32 --features "$2"
     group_end
 }
 

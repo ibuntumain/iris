@@ -3,8 +3,10 @@
 Status: implemented 2026-10-29 on branch `vnc` (phases 1-5): `src/vnc/`,
 `src/hostinput.rs`, `src/keysym.rs`, monitor `screen`/`ptr`/`key`, MCP
 tools, docs. Tested on Indy Newport (window and `--ci`), XZ, IP28 IMPACT,
-Octane, O2, with TigerVNC and `tools/vnc-check.py`. Not done: VNC password,
-second head, CI-socket input commands. Design notes in `clanker/vnc/`.
+Octane, O2, with TigerVNC and `tools/vnc-check.py`. VNC password
+authentication landed 2026-11-12 (`1a88ad2d`: `[vnc] password_file`,
+`IRIS_VNC_PASSWORD`). Not done: second head, CI-socket input commands.
+Design notes in `clanker/vnc/`.
 
 ## Goal
 
@@ -28,7 +30,7 @@ Hard constraints:
 
 ## Where frames come from today (survey summary)
 
-- `GfxDisplay` (`src/gfx_display.rs`) is common to all boards; `screen()`
+- `GfxDisplay` (`iris-display/src/gfx_display.rs`) is common to all boards; `screen()`
   gives `Mutex<Rex3Screen>` with `rgba`, `width`, `height`.
 - GR2, IMPACT, O2 compose on their own refresh threads and keep `rgba`
   current (`prebuilt = true`).
@@ -112,8 +114,8 @@ Own implementation, std::net, thread per client like the monitor/CI socket
 → map to `KeyCode`, layout-independent; TigerVNC and noVNC send it). Fallback:
 X keysym → `KeyCode` table for a US layout (`src/keysym.rs`), mapping a
 shifted symbol to its physical key. Clients already send Shift
-themselves. The same table backs monitor `key NAME` and can replace
-`ip32_screen::keycode`.
+themselves. The same table backs monitor `key NAME` and the O2's key
+commands, which had a table of their own.
 
 **Pointer: closed loop on the hardware cursor.** VNC gives absolute
 positions; the guest wants relative PS/2 packets that X then accelerates.

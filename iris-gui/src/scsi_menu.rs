@@ -19,11 +19,15 @@ pub enum ScsiAction {
 }
 
 /// Build the top-level "SCSI" menu. Returns at most one action per frame.
+///
+/// The menu covers ids 1-7 on controller 0, the ones a disc can be loaded
+/// into at run time; every target, on every controller, is in the Disks tab.
+/// Actions carry that controller-0 id.
 pub fn draw(ui: &mut Ui, cfg: &MachineConfig) -> ScsiAction {
     let mut action = ScsiAction::None;
     ui.set_min_width(280.0);
     for id in 1u8..=7 {
-        let dev = cfg.scsi.get(&id);
+        let dev = cfg.disk(id);
         let label = render_label(id, dev);
         ui.menu_button(label, |ui| {
             ui.set_min_width(220.0);
@@ -62,7 +66,7 @@ pub fn draw(ui: &mut Ui, cfg: &MachineConfig) -> ScsiAction {
                     }
                 }
                 Some(d) if d.is_cdrom() => {
-                    let has_media = !d.path.is_empty() && Path::new(&d.path).exists();
+                    let has_media = !d.path.is_empty() && (iris::http_disk::is_url(&d.path) || Path::new(&d.path).exists());
                     if has_media {
                         if ui.button(t!("scsi-eject")).clicked() {
                             action = ScsiAction::Eject { id };
@@ -126,7 +130,7 @@ fn render_label(id: u8, dev: Option<&ScsiDeviceConfig>) -> String {
         Some(d) if d.is_cdrom() => {
             if d.path.is_empty() {
                 t!("scsi-slot-cdrom-empty", id = id)
-            } else if !Path::new(&d.path).exists() {
+            } else if !iris::http_disk::is_url(&d.path) && !Path::new(&d.path).exists() {
                 t!("scsi-slot-cdrom-missing", id = id, path = &d.path)
             } else {
                 let name = Path::new(&d.path).file_name()
@@ -155,7 +159,7 @@ fn render_label(id: u8, dev: Option<&ScsiDeviceConfig>) -> String {
 // Seed the picker at `cur`'s folder, else the managed disks dir — never the OS
 // default. See `crate::filedialog`, which is where the "else" used to be a
 // silent no-op and the panel opened at whatever the user last browsed.
-fn dialog_at(title: &str, cur: &str) -> rfd::FileDialog {
+fn dialog_at(title: &str, cur: &str) -> crate::filedialog::Dialog {
     crate::filedialog::dialog(title, cur, crate::filedialog::Anchor::Disks,
                               crate::filedialog::Purpose::Open)
 }
@@ -176,34 +180,34 @@ pub fn pick_iso(title: &str, cur: &str) -> Option<String> {
         .map(|p| crate::picked_path(&p))
 }
 
-/// Apply an action to the config.
+/// Apply an action to the config. `id` is a controller-0 SCSI id.
 pub fn apply(cfg: &mut MachineConfig, action: ScsiAction) -> Option<String> {
     match action {
         ScsiAction::None => None,
         ScsiAction::AttachHdd { id, path } => {
-            cfg.scsi.insert(id, ScsiDeviceConfig { path, ..Default::default() });
+            cfg.set_disk(id, ScsiDeviceConfig { path, ..Default::default() });
             Some(t!("scsi-attached-hdd", id = id))
         }
         ScsiAction::AttachEmptyCdrom { id } => {
-            cfg.scsi.insert(id, ScsiDeviceConfig { cdrom: true, ..Default::default() });
+            cfg.set_disk(id, ScsiDeviceConfig { cdrom: true, ..Default::default() });
             Some(t!("scsi-attached-cdrom-empty", id = id))
         }
         ScsiAction::AttachCdromWithDisc { id, path } => {
-            cfg.scsi.insert(id, ScsiDeviceConfig {
+            cfg.set_disk(id, ScsiDeviceConfig {
                 path: path.clone(), cdrom: true, ..Default::default()
             });
             Some(t!("scsi-attached-cdrom-disc", id = id))
         }
         ScsiAction::InsertDisc { id, path } => {
-            if let Some(d) = cfg.scsi.get_mut(&id) { d.path = path; }
+            if let Some(d) = cfg.disk_mut(id) { d.path = path; }
             Some(t!("scsi-disc-inserted", id = id))
         }
         ScsiAction::Eject { id } => {
-            if let Some(d) = cfg.scsi.get_mut(&id) { d.path = String::new(); }
+            if let Some(d) = cfg.disk_mut(id) { d.path = String::new(); }
             Some(t!("scsi-disc-ejected", id = id))
         }
         ScsiAction::Detach { id } => {
-            cfg.scsi.remove(&id);
+            cfg.remove_disk(id);
             Some(t!("scsi-detached", id = id))
         }
         ScsiAction::CreateBlank { .. } => {
@@ -212,7 +216,7 @@ pub fn apply(cfg: &mut MachineConfig, action: ScsiAction) -> Option<String> {
         }
         ScsiAction::ToggleOverlay { id } => {
             let mut on = false;
-            if let Some(d) = cfg.scsi.get_mut(&id) { d.overlay = !d.overlay; on = d.overlay; }
+            if let Some(d) = cfg.disk_mut(id) { d.overlay = !d.overlay; on = d.overlay; }
             Some(if on { t!("scsi-overlay-on", id = id) } else { t!("scsi-overlay-off", id = id) })
         }
         ScsiAction::RemountInIrix { .. } => None,

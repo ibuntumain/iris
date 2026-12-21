@@ -42,6 +42,8 @@ struct Inner {
 /// CI and TCP paths write through one sink.
 pub struct SerialLog {
     timestamps: SerialLogTimestamps,
+    /// The file it writes, or `stdout`, for the monitor.
+    name: String,
     inner: Mutex<Inner>,
 }
 
@@ -49,22 +51,27 @@ impl SerialLog {
     /// Open for append: an existing transcript is preserved.
     pub fn open(path: &Path, timestamps: SerialLogTimestamps) -> io::Result<std::sync::Arc<Self>> {
         let file = OpenOptions::new().create(true).append(true).open(path)?;
-        Ok(Self::with_writer(Box::new(file), timestamps))
+        Ok(Self::with_writer(Box::new(file), timestamps, path.display().to_string()))
     }
 
     /// Create or truncate: one boot's transcript, for callers that tail it.
     pub fn create(path: &Path, timestamps: SerialLogTimestamps) -> io::Result<std::sync::Arc<Self>> {
         let file = File::create(path)?;
-        Ok(Self::with_writer(Box::new(file), timestamps))
+        Ok(Self::with_writer(Box::new(file), timestamps, path.display().to_string()))
     }
 
     /// Standard output, for a container whose log collector reads it.
     pub fn stdout(timestamps: SerialLogTimestamps) -> std::sync::Arc<Self> {
-        Self::with_writer(Box::new(io::stdout()), timestamps)
+        Self::with_writer(Box::new(io::stdout()), timestamps, "stdout".into())
     }
 
-    fn with_writer(file: Box<dyn Write + Send>, timestamps: SerialLogTimestamps) -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self { timestamps, inner: Mutex::new(Inner { file, pending: Vec::new() }) })
+    fn with_writer(file: Box<dyn Write + Send>, timestamps: SerialLogTimestamps, name: String) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self { timestamps, name, inner: Mutex::new(Inner { file, pending: Vec::new() }) })
+    }
+
+    /// The file it writes, or `stdout`.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     pub fn timestamps(&self) -> SerialLogTimestamps {
@@ -206,11 +213,8 @@ mod tests {
     use super::*;
     use std::io::Read;
 
-    fn temp_path(name: &str) -> std::path::PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("iris-serial-log-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_file(&p);
-        p
+    fn temp_path(name: &str) -> crate::test_temp::TempPath {
+        crate::test_temp::TempPath::new(&format!("serial-log-{name}"))
     }
 
     fn read_all(path: &Path) -> String {
@@ -230,7 +234,6 @@ mod tests {
         log.flush();
         drop(log);
         assert_eq!(read_all(&path).as_bytes(), b"kernel: up\r\npartial");
-        let _ = std::fs::remove_file(path);
     }
 
     /// Wall mode stamps each completed line, and holds a partial line until
@@ -255,7 +258,6 @@ mod tests {
         assert!(lines[0].ends_with("first"));
         assert!(lines[1].ends_with("second"));
         assert!(lines[2].ends_with("last, no newline"));
-        let _ = std::fs::remove_file(path);
     }
 
     /// ECS mode: one JSON document per non-empty line, control characters
@@ -278,7 +280,6 @@ mod tests {
         for l in &lines {
             assert!(l.starts_with(r#"{"@timestamp":""#) && l.contains(r#""log.logger":"irix.guest""#), "{l}");
         }
-        let _ = std::fs::remove_file(path);
     }
 
     /// The stamp is an ISO-8601 UTC instant with microseconds: 27 characters
@@ -289,6 +290,7 @@ mod tests {
         assert_eq!(stamp.len(), 30, "{stamp:?}");
         assert!(stamp.starts_with('['));
         assert!(stamp.ends_with("Z] "));
-        assert_eq!(&stamp[1..5], "2026");
+        let year: u32 = stamp[1..5].parse().expect("a four-digit year");
+        assert!(year >= 2026, "{stamp:?}");
     }
 }
