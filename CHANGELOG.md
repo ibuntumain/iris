@@ -27,8 +27,41 @@ hashes are given where a change is easiest to understand by reading the commit.
   touch, trackpad, mouse and keyboard input with a keys bar, and mouse capture with the iPad pointer locked; disk images picked from the Files app; a running machine
   is suspended when the app goes to the background and offered for resume. Interpreter only. Built and run in the
   iOS simulator; not yet run on an iPad.
+- The iPad app also runs on iPhones: the library and the machine are two pages, the navigation bar keeps two buttons
+  and leaves the rest to More, and the keys bar scrolls sideways. Run in the iOS simulator only so far.
+- On iPad and iPhone, pinching the guest's screen zooms in (two fingers then move the picture), and the screen and
+  bars move up above the on-screen keyboard (the keyboard part not yet run).
+- App Store uploads of the iPad build are for iPhones too: one build, both device families.
+- On an iPad or iPhone the guest's screen is fitted to the space by default (it was Actual Size, a small picture in
+  the middle of an open iPhone Duo or an iPad). An installed app keeps the size it has; More > View changes it.
+- `[graphics] raster = "wgpu"` works on macOS: Newport, IMPACT and VPro accept Metal (checked on Apple silicon: each
+  board's GPU tests and its PROM's screen, identical to the CPU raster's; on Newport also an IRIX 6.5 desktop). In the Mac app such a machine's frames stay
+  on the GPU up to the window. A GPU that cannot run the rasters, such as the iOS simulator's, is refused at start.
+- The Mac, iPad/iPhone and Android apps have a **Draw on the GPU** switch in a machine's Display settings, for
+  Newport, IMPACT and VPro. It sets `[graphics] raster`; off (the CPU raster) stays the default. A machine
+  that has it on shows the switch in every app, so it can be turned off there.
+- New IMPACT and VPro machines made in the Mac, iPad/iPhone and Android apps draw on the GPU (`[graphics] raster =
+  "auto"`), and on the CPU, with a notice, where the GPU cannot run them. New Newport machines and existing
+  machines are unchanged. A machine written with `auto` cannot be opened by an older build.
+- The iPad and iPhone app can use the device's camera as the IndyCam (Video In source **camera**: 0 is the front
+  camera, 1 the back), and has the Camera Test under More > Tools. Not yet tried on a real device.
+- Camera Test says why there is no picture when the camera cannot be opened on an iPad or iPhone (no permission,
+  no such camera), where before it could only show black.
+- Newport's GPU raster draws floods of small primitives (scrolling text) about four times faster: a recorded xterm
+  scroll replays in 1.5 s on an Apple M1 where it took 6.0 s (the CPU raster takes 1.3 s). The binning step all three
+  GPU rasters share costs a third to a quarter of what it did.
+- VPro's GPU raster on Metal no longer draws a pixel one colour step off in rare blended or stippled triangles.
+- A machine with only its second Newport listed (what the dual-head switch writes) has its main board again; since
+  late November it started with none and showed nothing.
+- A window hidden behind others no longer comes back black or a frame behind when the guest's screen is still.
+- In the native apps a machine that cannot be built (a refused graphics setting, a missing file) reports "start failed"
+  where it used to end the app.
 - The App Store workflow builds the iPad app too (`platform`: macos, ipad or both) and uploads it to TestFlight, as
   the same App Store app as the Mac one.
+- An Android app (`iris-gui/frontends/android`) for tablets, foldables and Chromebooks, with the iPad app's features,
+  the JITs, and pinch to zoom; wgpu draws the guest straight into the window. A disk image shared from another app goes
+  to a new machine or one you have. Run in an emulator and on one phone; not yet on a tablet or a Chromebook.
+- A Google Play workflow (`play.yml`, manual) builds the signed Android bundle and puts it on a testing track.
 - Environment variables are renamed to `IRIS_<AREA>_<WHAT>`, with no old names kept; switches that were `IRIS_NO_…`
   are now on by default and turned off with `0` (`IRIS_IDLE=0`, `IRIS_GFX_JIT=0`). `iris --env` prints the ones set,
   `iris --env all` every one; FEATURES.md has the common ones.
@@ -37,6 +70,7 @@ hashes are given where a change is easiest to understand by reading the commit.
 
 - HAL2 digital loopback no longer grows host memory indefinitely when transmission runs with reception
   stopped. Indy and Indigo2.
+- Sound on Android, through AAudio.
 
 ### Front ends
 
@@ -144,6 +178,10 @@ hashes are given where a change is easiest to understand by reading the commit.
 - The monitor's `cop0` dump, and restoring a snapshot, can no longer make the
   guest's next clock tick wait a whole Count wrap (about 48 s on the O2,
   issue 302). All MIPS machines.
+- A TLB exception on LWL, LWR, LDL, LDR, SWL, SWR, SDL or SDR reports the effective address in BadVAddr, as the
+  architecture specifies, not the aligned one. All MIPS machines.
+- A PS/2 keyboard keeps scanning after a Reset (0xFF), as a keyboard does; it stopped until an Enable (0xF4).
+  Machines with PS/2 input.
 
 ### Storage
 

@@ -1,5 +1,12 @@
 # GPU raster: hardening across the boards
 
+Status update, 2026-12-22 (branch `apple-wgpu-display`): Metal is admitted
+for Newport, IMPACT and VPro after an Apple M1 run of every suite and a PROM
+screen per board; the Mac, iPad and iPhone shells present directly through
+`DirectHead`. What that run did not cover (an IRIX workload, performance,
+iOS devices) is in `clanker/wgpu/metal-is-admitted-for-the-raster-units.md`.
+The Metal lines below describe the state before it.
+
 Status, 2026-12-15: rebased onto upstream main `3ec0f7dd` (after
 v2026.12.12). Phase 0 done. Phase 1 done except Newport's own fault latch
 (see "Phase 1 results"). Phase 2: the IMPACT transfer-read bug fixed,
@@ -34,8 +41,9 @@ Facts behind the gaps:
   (Vulkan, D3D12). The VPro common layer was first checked on an RX 6600 XT;
   there is no repeat.
 - Metal and GL are refused on all three GPU boards (phase 1). The new iPad
-  app (`iris-gui/frontends/uikit`, upstream `7453c95c`) is Metal-only and
-  builds `iris` without `wgpu`, so no GPU raster reaches it. Until phase 4
+  app (`iris-gui/frontends/uikit`, upstream `7453c95c`) is Metal-only, so
+  no GPU raster reaches it. (2026-12-22, branch `apple-wgpu-display`: its
+  display is wgpu on Metal through `DirectHead`; rasters are still refused.) Until phase 4
   admits Metal, the iPad (and the Mac) draw every board on the CPU.
 - `iris-display/src/wgpu/device.rs` requests the adapter's own buffer limits. Lower
   limits on integrated or software adapters are untested against full

@@ -65,6 +65,16 @@ pub struct Caps {
     pub int64: bool,
     pub int64_atomic_min_max: bool,
     pub timestamps: bool,
+    /// The first of wgpu's default limits a raster unit may lean on that the
+    /// adapter falls short of, as "name have < want", or a capability the
+    /// units need that it lacks (indirect dispatch); `None` on an adapter
+    /// that has it all. The device opens either way (a window only draws a
+    /// quad), but a board's GPU raster is written against the defaults and
+    /// refuses one that does not (`gate::open_raster_gpu`). Limits that
+    /// bound only what a render pipeline passes between its stages are left
+    /// out: the raster units are compute kernels, and the scan-out and the
+    /// window pass a texture coordinate.
+    pub below_default: Option<String>,
 }
 
 impl fmt::Display for Caps {
@@ -412,7 +422,23 @@ impl Gpu {
         }
         // Limits: the adapter's own for buffer sizes, so a 128 MiB board
         // memory is one binding; the defaults elsewhere.
-        let mut required = wgpu::Limits::default();
+        // The defaults, lowered to what the adapter has where it has less
+        // (the iOS simulator's GPU has 15 inter-stage variables, not 16):
+        // asking for more than it offers fails the device request outright.
+        // What fell short is kept for the boards, which do need the defaults.
+        let mut below_default = None;
+        wgpu::Limits::default().check_limits_with_fail_fn(&limits, false, |name, want, have| {
+            // 15, not 16, on the iOS simulator's GPU; see `Caps::below_default`.
+            if name != "max_inter_stage_shader_variables" {
+                below_default.get_or_insert_with(|| format!("{name} {have} < {want}"));
+            }
+        });
+        // Nor without indirect dispatch, which every unit's batches use: the
+        // iOS simulator's GPU has none (devices from the A9 on do).
+        if !adapter.get_downlevel_capabilities().flags.contains(wgpu::DownlevelFlags::INDIRECT_EXECUTION) {
+            below_default.get_or_insert_with(|| "no indirect dispatch".to_string());
+        }
+        let mut required = wgpu::Limits::default().or_worse_values_from(&limits);
         required.max_storage_buffer_binding_size = limits.max_storage_buffer_binding_size;
         required.max_buffer_size = limits.max_buffer_size;
         required.max_storage_buffers_per_shader_stage =
@@ -452,6 +478,7 @@ impl Gpu {
         });
 
         let caps = Caps {
+            below_default,
             backend: info.backend,
             adapter: info.name.clone(),
             device_type: info.device_type,
@@ -624,7 +651,8 @@ fn candidates(backend: &str) -> Result<Vec<(&'static str, wgpu::Backends)>, Stri
         "metal" => vec![("metal", wgpu::Backends::METAL)],
         "dx12" => vec![("dx12", wgpu::Backends::DX12)],
         "gl" => vec![("gl", wgpu::Backends::GL)],
-        "auto" if cfg!(target_os = "macos") => vec![("metal", wgpu::Backends::METAL)],
+        // Every Apple system: iOS has Metal alone.
+        "auto" if cfg!(target_vendor = "apple") => vec![("metal", wgpu::Backends::METAL)],
         "auto" if cfg!(target_os = "windows") => {
             vec![("vulkan", wgpu::Backends::VULKAN), ("dx12", wgpu::Backends::DX12)]
         }

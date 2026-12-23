@@ -13,6 +13,8 @@ a local run with the same options produces the same files. Output goes to
 | `iris-gui/frontends/appkit/scripts/bundle.sh` | just the AppKit `IRIS.app`: builds iris-appkit (or wraps `--binary`), adds Info.plist and icon, signs |
 | `package-linux.sh` | the GTK app (`iris-gtk`) as deb, rpm, Arch pkg, optional GUI tarball; plus the CLI tarball |
 | `appimage.sh` | the GTK app as an AppImage (in the Arch container CI uses) |
+| `package-android.sh` | the Android app: an APK to install by hand, or the bundle Google Play takes |
+| `upload-play.sh` | puts a bundle on a Google Play testing track |
 | `version.sh` | the version string: `nightly.YYYY.MM.DD`, `X.Y.Z`, or `dev.<commit>` |
 | `release-notes.sh` | the release body with the downloads table, and the list of expected files |
 | `publish-github.sh` | replaces a GitHub release with the files in a directory |
@@ -66,11 +68,76 @@ scripts/dist/package-linux.sh --version 1.2.3
   in `scripts/dist/appstore-version` (or the `version` input) and stays the
   same until the next release, so only the first TestFlight build of each
   version waits for Beta App Review. The version must stay above
-  `20260824.1231`, a date-style version Apple approved before, so it is the
-  date the release started (`20261129`); the release's name, `2.0` in
+  `20261129`, the date-style version Apple approved last, so it is the
+  date the release started (`20261222`); the release's name, `2.0` in
   `scripts/dist/appstore-name`, is what About and App Store Connect show. Its
   build number is `20261129.<run>`, the workflow's run number after a fixed
   first part that keeps it above the dated builds uploaded before.
+
+- `play.yml` (manual) is the same for Google Play: it checks the secrets,
+  builds and signs the Android bundle and uploads it to a testing track.
+  `preflight_only` stops after the check, `validate_only` before the upload.
+  The version people see is in `scripts/dist/play-version` (or the `version`
+  input); the version code Play orders builds by is the workflow's run number
+  times ten plus the attempt, so it always rises.
+
+## Google Play
+
+Play serves Android tablets, foldables, Chromebooks and Googlebooks alike, from
+one bundle. Someone with a Play developer account has to set it up once; none
+of it can be done from this repository:
+
+1. **Create the app** in the [Play Console](https://play.google.com/console):
+   free, and an app rather than a game. The package name,
+   `io.github.danifunker.iris`, is fixed by the first upload.
+2. **Make an upload key** and keep a copy somewhere safe:
+   `keytool -genkeypair -v -keystore upload.jks -alias upload -keyalg RSA -keysize 4096 -validity 10000`.
+   The alias must be `upload`. Use a key made for this app: anyone who can push
+   to this repository can use its secrets.
+3. **Add the two keystore secrets** in the table below.
+4. **Upload the first bundle by hand.** Play's API cannot do it for a new app.
+   Run `play.yml` with `validate_only` and it attaches the bundle to the run;
+   release that under Testing > Internal testing, with a list of testers.
+   Accept Play App Signing: Google holds the key devices see, so a lost upload
+   key can be replaced. Do not upload a bundle built elsewhere: a version code
+   above the workflow's next one would block it.
+5. **Make a service account** for this app in a Google Cloud project, and
+   enable the **Google Play Android Developer API** in that project. Invite the
+   account's address in the Play Console under Users and permissions, with
+   *Release apps to testing tracks* for this app only. Add its JSON key as
+   `PLAY_SERVICE_ACCOUNT`.
+6. **Run `play.yml` with `preflight_only`.** It says whether the key opens and
+   whether Play lets the account in. "API has not been used in project" means
+   the API is not enabled. "The caller does not have permission" means the
+   invitation is missing or has not taken effect yet; it can also come at the
+   very end of an upload, which the preflight cannot foresee.
+
+| Secret | What it is |
+|---|---|
+| `ANDROID_UPLOAD_KEYSTORE` | base64 of `upload.jks` |
+| `ANDROID_UPLOAD_KEYSTORE_PASSWORD` | its password |
+| `PLAY_SERVICE_ACCOUNT` | the service account's JSON key; not needed with `validate_only` |
+
+If Play says that only draft releases can be made, the first release has not
+been rolled out yet: do that, or choose the `draft` status. A new personal
+developer account must also run a closed test before it may publish; the
+console says how many testers and days it wants. The workflow never releases to
+production: promote a build that testers have had.
+
+What the console asks, and what is true of this app:
+
+- **Devices.** Leave phones out under Reach and devices > Device catalog. The
+  manifest does not exclude small screens, because that would exclude
+  foldables, which Play judges by their outer screen.
+- **Data safety.** Nothing is collected or shared; `PRIVACY.md` is the policy
+  to link.
+- **Foreground service.** If asked: type `shortService`, to save the state of
+  a running machine when the app leaves the screen.
+- **App access.** No sign-in. Reviewers have no IRIX disk, so say that a new
+  machine starts to its PROM without one: New Machine, Continue to the end,
+  Power On.
+- **Listing.** Screenshots of a tablet and a Chromebook are separate slots.
+  Say that IRIX is not included.
 
 ## macOS signing and notarization
 

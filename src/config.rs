@@ -1135,8 +1135,9 @@ pub struct GraphicsSection {
     #[serde(default = "default_graphics_tile")]
     pub tile: u32,
     /// Where the raster unit runs: `cpu` (the threads above; IMPACT's raster
-    /// engine threads) or `wgpu` (the host GPU through wgpu compute; needs
-    /// the `wgpu` feature).
+    /// engine threads), `wgpu` (the host GPU through wgpu compute; needs
+    /// the `wgpu` feature) or `auto` (the front end chooses: see
+    /// `RasterUnit::Auto`).
     #[serde(default)]
     pub raster: RasterUnit,
     /// How a wgpu raster (Newport, IMPACT, VPro) reaches the window. Unset
@@ -3082,6 +3083,15 @@ impl MachineConfig {
         }
     }
 
+    /// Whether `raster = "auto"` means the GPU for this machine, where the
+    /// front end can show a GPU raster's frames: every board in it that has
+    /// a GPU raster is an IMPACT or a VPro. Newport stays on the CPU, which
+    /// is as fast for its 2D work.
+    pub fn auto_raster_prefers_gpu(&self) -> bool {
+        let boards = self.gpu_raster_boards();
+        self.graphics.raster == RasterUnit::Auto && !boards.is_empty() && boards.iter().all(|b| b.is_impact() || b.is_vpro())
+    }
+
     /// The configured boards whose raster can run on the GPU (Newport,
     /// IMPACT, VPro): the machine's board and every other board entry.
     fn gpu_raster_boards(&self) -> Vec<GraphicsBoard> {
@@ -3105,12 +3115,14 @@ impl MachineConfig {
     /// per-frame readback unless `gpu_present = "readback"` asks for it.
     pub(crate) fn validate_gpu_raster_gate(&self) -> Result<(), String> {
         let boards = self.gpu_raster_boards();
+        // With `auto` it says how the frames are shown where the front end
+        // takes the GPU, and is unused where it does not.
         if self.graphics.gpu_present.is_some()
-            && (boards.is_empty() || self.graphics.raster != RasterUnit::Wgpu)
+            && (boards.is_empty() || self.graphics.raster == RasterUnit::Cpu)
         {
             return Err(
                 "graphics.gpu_present applies only to a Newport, IMPACT or VPro board \
-                 with graphics.raster = \"wgpu\""
+                 with graphics.raster = \"wgpu\" or \"auto\""
                     .into(),
             );
         }
@@ -3926,7 +3938,7 @@ pub struct Cli {
     #[arg(long = "graphics", alias = "board", alias = "graphics-board", value_name = "BOARD", hide = true)]
     pub graphics: Option<String>,
 
-    /// Where the raster unit runs: `cpu` (default) or `wgpu` (the host GPU through wgpu compute; needs a build with the `wgpu` feature).
+    /// Where the raster unit runs: `cpu` (default), `wgpu` (the host GPU through wgpu compute; needs a build with the `wgpu` feature) or `auto` (the front end chooses; `cpu` here).
     #[arg(long = "raster", value_name = "UNIT")]
     pub raster: Option<RasterUnit>,
 
@@ -4413,6 +4425,10 @@ mod export_tests {
         cfg.graphics.gpu_present = Some(WgpuPresent::Readback);
         let error = cfg.validate().unwrap_err();
         assert!(error.contains("applies only"), "{error}");
+        // With the choice left to the front end it is kept for where the
+        // GPU is taken, and the machine still builds where it is not.
+        cfg.graphics.raster = RasterUnit::Auto;
+        cfg.validate_gpu_raster_gate().expect("auto takes gpu_present");
         // A board with no GPU raster.
         cfg.graphics.raster = RasterUnit::Wgpu;
         cfg.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Extreme)));
@@ -4486,14 +4502,16 @@ newport_mode = \"readback\"
             cfg.set_graphics(Some(crate::devices::BoardConfig::new(board)));
             cfg.graphics.raster = RasterUnit::Wgpu;
             cfg.renderer = UiRenderer::Wgpu;
-            for backend in ["metal", "gl"] {
-                cfg.graphics.gpu_backend = backend.into();
-                let error = cfg.validate_gpu_raster_gate().unwrap_err();
-                if cfg!(feature = "wgpu") {
-                    assert!(error.contains("only validated Vulkan and D3D12"), "{board:?}: {error}");
-                } else {
-                    assert!(error.contains("wgpu feature"), "{error}");
-                }
+            cfg.graphics.gpu_backend = "gl".into();
+            let error = cfg.validate_gpu_raster_gate().unwrap_err();
+            if cfg!(feature = "wgpu") {
+                assert!(error.contains("only validated Vulkan, D3D12 and Metal"), "{board:?}: {error}");
+            } else {
+                assert!(error.contains("wgpu feature"), "{error}");
+            }
+            if cfg!(feature = "wgpu") {
+                cfg.graphics.gpu_backend = "metal".into();
+                assert!(cfg.validate_gpu_raster_gate().is_ok(), "{board:?} on Metal");
             }
         }
     }
@@ -5127,6 +5145,15 @@ newport_mode = \"readback\"
         assert!(!indy.has_second_head());
         indy.set_dual_head(true);
         assert!(indy.has_second_head());
+        // The second head sits beside the Indy's own Newport, which is still placed (by default) and still the main board.
+        let placed = DevicePlacement::new(&indy).unwrap();
+        assert_eq!(placed.board().map(|b| b.model), Some(GraphicsBoard::Newport), "the Indy keeps its own board");
+        assert_eq!(placed.graphics().map(|at| at.to_string()).as_deref(), Some("gfx"));
+        assert_eq!(placed.heads().count(), 1);
+        assert_eq!(indy.graphics_board(), Some(GraphicsBoard::Newport));
+        // Changing the main board leaves the second head where it is.
+        indy.set_graphics(Some(crate::devices::BoardConfig::new(GraphicsBoard::Newport)));
+        assert!(indy.dual_head());
     }
 
     #[test]

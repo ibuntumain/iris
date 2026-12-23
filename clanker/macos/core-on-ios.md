@@ -22,10 +22,10 @@ has no iOS target. Calling `~/.cargo/bin/cargo` is not enough: cargo runs the
 
 | Thing | On iOS |
 |---|---|
-| `src/ui.rs`, `src/headless_gl.rs` (glutin, rfd) | not compiled; the shell draws from the `FrameSink` (`CaptureRenderer`). `IRIS_GUI_GL` does nothing |
+| `src/ui.rs`, `src/headless_gl.rs` (glutin, rfd) | not compiled. Since 2026-12-22 (branch `apple-wgpu-display`) wgpu draws each head on Metal straight into its `DisplayView`'s layer (`DirectHead`; see [apple-surfaces-are-made-on-the-main-thread.md](../wgpu/apple-surfaces-are-made-on-the-main-thread.md)); before, the shell drew from the `FrameSink` with its own Metal quad. `IRIS_GUI_GL` does nothing |
 | `iris` binary | always headless; only for running in a simulator (`xcrun simctl spawn`) |
 | Ultra64 board (shared_memory, raw_sync) | `src/dev/ultra64_none.rs`: never made, the machine runs without it |
-| Camera | `src/dev/camera_none.rs`: the black field |
+| Camera | `src/dev/camera_avf.rs` (AVFoundation through objc2) since 2026-12-22; see [the-ios-camera-is-its-own-avfoundation-backend.md](../video/the-ios-camera-is-its-own-avfoundation-backend.md). The simulator has no camera |
 | Sound | `iris-audio/src/backend/remoteio.rs`; the shell owns the AVAudioSession |
 | JITs | `AppController::launch` sets `IRIS_GFX_JIT=0`; do not build with `jitv2` |
 | Single instance | skipped: it runs `ps` and `kill` |
@@ -62,6 +62,57 @@ Every dependency of `iris-gui-uikit` sits under
 entry with that feature would reach the Mac apps through feature
 unification in a workspace build, and without one the Mac build warns that
 the stub binary leaves the crates unused.
+
+**iPhone** (2026-12-22, branch `add-iPhone`). The same shell and bundle:
+`bundle.sh` now writes both device families (`--ipad-only` for the old one)
+and `UISupportedInterfaceOrientations` for the phone. Status: run in
+an iPhone 17 simulator (iOS 27.2), upright: the library page, the New Machine
+sheet, the machine's page and small bar, an Indy PROM's screen, pinch zoom
+and the two-finger pan; then landscape (the whole toolbar fits there) and
+the on-screen keyboard in both orientations, typing into the PROM (the
+desktop app's simulator tool turns the device and shows the keyboard, which
+`simctl` cannot). In landscape with the keyboard up about 60 points of
+screen are left: usable only zoomed. Not checked: any real iPhone. The
+iPhone Duo simulator's closed screen is no stand-in for a phone. What the
+phone needed:
+
+- *One column.* A `DoubleColumn` split view collapses on compact width into
+  one stack, and shows the secondary (machine) page first. `SplitController`
+  is its own delegate and answers `topColumnForCollapsing` with the library
+  the first time (launch) unless a machine runs; later collapses keep
+  UIKit's choice, so a narrowed iPad window stays on the machine's page. Collapsed, `hideColumn(Primary)` does nothing (the
+  library is the stack's root): `to_machine` calls `showColumn(Secondary)`
+  there, which pushes the machine's page. Do not act on `isCollapsed()`
+  changing in `refresh`: a first version showed the library whenever it
+  changed, and the machine's page was popped right after every push.
+- *Small bar.* Under `SMALL_BAR` points of machine-side width the navigation
+  bar keeps `SMALL_BAR_KEEPS` and More; `MainWindow::overflow` holds the
+  rest, and `more_menu` adds the ones no menu has (Browse Files).
+- *Zoom.* On `add-iPhone`, `display.rs` keeps `zoom` and `pan` (a layout
+  point `p` is drawn at `zoom * p + pan`); on `apple-wgpu-display` it is the
+  core's `Layout` (`zoom_at`, `pan`, `guest_at`), shared with Android. The pinch
+  and the two-finger pan recognise together (the view is their delegate).
+  Zoomed in, the pan moves the picture and sends no wheel. The script's
+  `zoom:FACTOR` step sets it, and `log` prints it.
+- *The wheel.* The two-finger pan recognises with the pinch, so it sends no
+  wheel while the pinch is active, and fingers on the screen turn nothing
+  for their first `WHEEL_SLACK` points, by when a pinch has been recognised.
+- *Summary page.* A button with a title squeezed beside a path wraps inside
+  a word; at required compression resistance it takes the path's room
+  instead. Browse Files is its picture alone on a phone's width.
+- *The bar before layout.* The machine's page has no width until its first
+  layout, so `refresh` takes a collapsed split view for a small bar then;
+  otherwise the full toolbar flashes during the first push.
+- *Keys bar.* Its nine keys are wider than a phone: the row sits in a
+  horizontal `UIScrollView`, at least as wide as the bar, the buttons at
+  required compression resistance (a plain stack squeezed them into each
+  other).
+- *Debugging without a rebuild* (a rebuild is 3 to 4 minutes): `lldb -p PID
+  -b` with `expr -l objc -O -- [...rootViewController _printHierarchy]`
+  shows the controllers, and `showColumn:` can be called from it. A tap sent
+  while a push is still animating lands on the old page.
+- *Keyboard.* The status bar's foot is pinned to `keyboardLayoutGuide`, so
+  the bars and the screen sit above the on-screen keyboard.
 
 **iPadOS 26 split views.** The sidebar floats over the secondary column:
 the machine side's view keeps the window's width and only its safe area

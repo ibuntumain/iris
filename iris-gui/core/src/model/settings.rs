@@ -94,16 +94,22 @@ pub struct GuiSettings {
 }
 
 /// How the guest display is sized (one setting for the application, D22).
+///
+/// The default is Actual Size, except on an iPad or iPhone, where it is Fit:
+/// the app has the whole screen there and no window to make smaller, and at
+/// Actual Size a guest's screen is a small picture in the middle of a large
+/// one (an open iPhone Duo, an iPad).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DisplayMode {
     /// One guest pixel to a point, sharp: black borders when the window is
     /// larger, scroll bars when it is smaller (as VMware's Actual Size).
     /// Older files' "scale" reads as this.
-    #[default]
+    #[cfg_attr(not(target_os = "ios"), default)]
     #[serde(alias = "scale")]
     Actual,
     /// As large as the window allows, keeping the aspect ratio.
+    #[cfg_attr(target_os = "ios", default)]
     Fit,
     /// Filling the window.
     Stretch,
@@ -388,6 +394,16 @@ pub const WINDOW_DEFAULT_SIZE: [f32; 2] = [1512.0, 1024.0];
 fn default_ui_scale() -> f32 { UI_SCALE_DEFAULT }
 fn default_vm_scale() -> f32 { VM_SCALE_DEFAULT }
 
+/// Where the shell said the library lives ([`set_data_dir`]).
+static DATA_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep machines and preferences in `dir`, on a host where only the shell can
+/// find the app's storage out (Android). Before the preferences are loaded;
+/// the first call wins.
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR.set(dir);
+}
+
 impl GuiSettings {
     /// Foundation returns the actual container home for sandboxed macOS apps,
     /// including launches from a shell whose HOME still points outside it.
@@ -405,6 +421,11 @@ impl GuiSettings {
             // open to it.
             if let Some(dir) = std::env::var_os("IRIS_GUI_DATA_DIR").filter(|d| !d.is_empty()) {
                 return Some(PathBuf::from(dir));
+            }
+            // Android: the app's own storage, which only the shell can ask
+            // the system for (`set_data_dir`).
+            if let Some(dir) = DATA_DIR.get() {
+                return Some(dir.clone());
             }
             // iOS: the app's Documents folder, which the Files app shows as
             // On My iPad > IRIS, so machines and disks can be copied in.

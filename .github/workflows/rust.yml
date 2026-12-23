@@ -142,9 +142,10 @@ jobs:
   # macOS. A supplement to the hardware runs, not a replacement for them.
   # IRIS_TEST_GPU=require: a test that finds no adapter fails instead of
   # passing with nothing run (src/wgpu/test_gpu.rs); software also asks for
-  # the fallback adapter, which on Windows is WARP. Metal runs only the unit
-  # tests: the boards refuse Metal until it has passed their gate
-  # (src/wgpu/gate.rs), and its run collects that evidence without gating.
+  # the fallback adapter, which on Windows is WARP. Metal runs the unit and
+  # the board tests since the boards admitted it (iris-display/src/wgpu/gate.rs,
+  # 2026-12-22, after an Apple-silicon run of their gates); on a runner its
+  # adapter is whatever GPU the macOS image has, and it does not gate.
   # Nothing gates until lavapipe and WARP have passed here.
   #
   # WARP is the redistributable build from the Microsoft.Direct3D.WARP NuGet
@@ -163,7 +164,7 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON('{
-          "push":[{"adapter":"lavapipe","os":"ubuntu-24.04","backend":"vulkan","mode":"require","gates":false,"boards":true},{"adapter":"WARP","os":"windows-latest","backend":"dx12","mode":"software","gates":false,"boards":true},{"adapter":"Metal","os":"macos-26","backend":"metal","mode":"require","gates":false,"boards":false}],
+          "push":[{"adapter":"lavapipe","os":"ubuntu-24.04","backend":"vulkan","mode":"require","gates":false,"boards":true},{"adapter":"WARP","os":"windows-latest","backend":"dx12","mode":"software","gates":false,"boards":true},{"adapter":"Metal","os":"macos-26","backend":"metal","mode":"require","gates":false,"boards":true}],
           "ready":[{"adapter":"lavapipe","os":"ubuntu-24.04","backend":"vulkan","mode":"require","gates":false,"boards":true},{"adapter":"WARP","os":"windows-latest","backend":"dx12","mode":"software","gates":false,"boards":true}]
           }')[github.event_name != 'pull_request' && 'push' || 'ready'] }}
     env:
@@ -214,12 +215,20 @@ jobs:
       run: |
         # Both runs go ahead whatever the first does (the shell has -e).
         {
-          a=0; b=0
+          a=0; b=0; c=0
           cargo test -p iris -p iris-mgras --lib --features wgpu -- --nocapture \
             gpu_fault mgras_tests::wgpu_ mgras_tests::only_a_gpu_raster || a=$?
           cargo test -p iris-odyssey --lib --features wgpu -- --nocapture \
             gpu_fault tests::present tests::fault snapshot::tests::gpu_ || b=$?
-          exit $((a | b))
+          # The VPro golden scenes drawn by the GPU unit: a pixel a unit off
+          # is a failure here. Metal's fast maths reordered one sum and two
+          # scenes showed it while every other GPU test passed. On Metal
+          # only: on lavapipe the 76 scenes, each with a GPU unit of its
+          # own, took the runner down ten minutes in (2026-12-23).
+          if [ "${{ matrix.adapter }}" = Metal ]; then
+            IRIS_VPRO_GPU=1 cargo test -p iris-odyssey --lib --features wgpu -- golden::scenes || c=$?
+          fi
+          exit $((a | b | c))
         } 2>&1 | tee boards.log
     # Every adapter the WARP run opened must be the pinned build: should the
     # DLL fail to load, D3D12 falls back to the runner's own WARP and says so
@@ -329,5 +338,8 @@ jobs:
         [ "$(scripts/dist/version.sh appstore 20270101)" = 20270101 ]
         ! scripts/dist/version.sh appstore 2.0 2>/dev/null
         ! scripts/dist/version.sh appstore 20260824.1231 2>/dev/null
+        scripts/dist/version.sh play >/dev/null
+        [ "$(scripts/dist/version.sh play-code 12 2)" = 122 ]
+        ! scripts/dist/version.sh play-code 12 2>/dev/null
     - name: Release notes render
       run: scripts/dist/release-notes.sh --channel nightly --version nightly.2026.01.05 --tag nightly

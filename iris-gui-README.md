@@ -204,7 +204,7 @@ IRIX with a media-change Unit Attention, no restart needed.
 | **Disks** | SCSI devices on every controller the machine has (two on the Indigo2, O2, Octane, SN0, Fuel and Tezro; ids up to 15 on wide buses): image paths, CD-ROM discs, COW overlay, write cache, scratch volume, DaynaPort; Fibre Channel storage on IP35 brick machines |
 | **Networking** | Ethernet address (`eaddr`, written to NVRAM on Indy or the NVRAM EEPROM on Indigo2/IP28 while stopped), NAT subnet (applied live, with conflict checks against host interfaces), port forwards (added/removed live), TFTP boot folder and rsh install folder (NAT mode), NFS share, PCAP interface, **Check networking** diagnostics |
 | **Memory** | RAM banks and the resulting total |
-| **Display** | Display resolution, window scale, headless, audio on/off, host audio system and buffering, speaker count (Tezro), recording to a WAV file instead of the sound card, keyboard shape (ANSI/ISO/JIS) |
+| **Display** | Display resolution, **Draw on the GPU** (Newport, IMPACT and VPro, in the apps that draw the guest's screen with wgpu: Mac, iPad/iPhone, Android; sets `[graphics] raster`; a new IMPACT or VPro machine has it on and falls back to the CPU where the GPU cannot run it, a Newport has it off; changed while the machine is stopped; a machine that has it on shows it in every app, to turn it off), window scale, headless, audio on/off, host audio system and buffering, speaker count (Tezro), recording to a WAV file instead of the sound card, keyboard shape (ANSI/ISO/JIS) |
 | **Video-In** | VINO source: **off** (default), **test_pattern**, **camera** (with a Test Camera preview), **black**; standard; camera index |
 | **Performance** | Thread affinity and per-thread core pinning, processor count, jitv2 compile threads (automatic or fixed) and persistent code cache, VNC server and its password file. See [Performance](#performance) |
 | **Debug** | Build features (including the REX3, GR2 and IMPACT graphics JITs and jitv2), GDB stub port, Perfetto trace Start/Stop (`perfetto` builds), capture renderer, idle park, devlog spec. Hidden in lightning builds |
@@ -512,12 +512,13 @@ Build and run it from a checkout with `cargo run -p iris-gui-appkit`, or
 make the app with `iris-gui/frontends/appkit/scripts/bundle.sh` (see the
 script's `--help`).
 
-### The iPad app
+### The iPad and iPhone app
 
-The iPad app (`iris-gui/frontends/uikit`, UIKit over the same controllers as
-the Mac app) needs iPadOS 17 or later, on any iPad: an A-series chip is
-enough, since the CPU always runs interpreted (iPadOS allows no JIT). It has
-what the Mac app has, laid out for an iPad:
+The iPad and iPhone app (`iris-gui/frontends/uikit`, UIKit over the same
+controllers as the Mac app) needs iOS or iPadOS 17 or later, on any iPad or
+iPhone: an A-series chip is enough, since the CPU always runs interpreted
+(iOS allows no JIT). It has what the Mac app has, laid out for an iPad; what
+differs on an iPhone follows the list.
 
 - **The library** is the sidebar: folders and families, a long press for a
   machine's commands, **New Machine** and **New Folder** at its top. In a
@@ -538,18 +539,23 @@ what the Mac app has, laid out for an iPad:
 - **Sheets** take the place of the Mac's windows: machine settings, the New
   Machine wizard, blank disk images, the disk browser, Preferences, Check
   Networking, the serial console, the benchmark and the help pages.
-- **Display size** (More › View, or Preferences): **Actual Size** is one
+- **Display size** (More › View, or Preferences): **Fit**, the default
+  here, fills the space (sharp only at whole multiples, or always with
+  **Whole multiples only**). **Actual Size** is one
   guest pixel to a point when that fits, as on the Mac. An Indy's 1280 x 1024
   never does on an iPad, so it is then one guest pixel to one screen pixel:
-  640 x 512 points on a 2x screen, pixel-exact and sharp. **Fit** fills the
-  space (sharp only at whole multiples, or always with **Whole multiples
-  only**), **Stretch** fills it whatever the shape.
+  640 x 512 points on a 2x screen, pixel-exact and sharp. **Stretch** fills
+  the space whatever the shape.
 - **Pointer.** The guest's pointer follows the finger, as Follow mode does on
   the Mac. A tap clicks, a drag holds the left button, a two-finger tap is
   the right button and a three-finger tap the middle one; two fingers
   dragged scroll. A trackpad or mouse moves the pointer, clicks with its
   own buttons and scrolls; the iPad's own pointer hides over the guest's
   screen, so only the guest's is seen.
+- **Zoom.** Pinch the guest's screen to zoom in, up to two points for each
+  guest pixel. While it is zoomed in, two fingers dragged (or a trackpad's
+  scrolling) move the picture about and do not scroll the guest; pinch back
+  out to fit it again.
 - **Capture.** With a mouse or trackpad connected, the capture button in the
   keys bar (or Capture in the More menu) locks the iPad's pointer and sends
   the mouse's own movement to the guest, as a captured mouse does on the
@@ -560,7 +566,8 @@ what the Mac app has, laid out for an iPad:
 - **Keyboard.** A hardware keyboard's keys go to the guest by position. The
   keys bar above the status bar has Esc, Ctrl, Alt, Shift and the Windows/
   Command key as latches (tap to hold, tap again to let go), Ctrl+Alt+Del,
-  F1 to F12, and the on-screen keyboard, which types US keys.
+  F1 to F12, and the on-screen keyboard, which types US keys. The screen
+  and the bars move up above the on-screen keyboard while it shows.
 - **Files.** Machines and disks live in the app's Documents folder, which the
   Files app shows as *On My iPad › IRIS* and Finder shows under the iPad's
   Files tab: copy a machine's folder from a Mac into `machines/`. Disk
@@ -573,21 +580,50 @@ what the Mac app has, laid out for an iPad:
   the disks agree. Back in IRIS (or after iPadOS ended it), it offers to
   resume the machine from that state.
 
-Not on the iPad: the JITs, the camera test and the IndyCam (no camera
-backend yet), PCAP networking, host OpenGL, the Ultra64 board, the detached
+**On an iPhone** (and in an iPad's narrowest Split View) the library and the
+machine are two pages: the app opens on the library, picking a machine goes
+to its page, and the back button returns. The navigation bar keeps Settings
+and Power On for a stopped machine, the disc menu and Shut Down for a running
+one; the other toolbar buttons are in **More**, and the keys bar scrolls
+sideways to reach its last keys. The guest's screen is fitted
+to the phone, so pinch to zoom in to read it, and turn the phone sideways for
+a larger picture.
+
+On an iPhone Duo the closed screen is that phone layout, beside the strip
+the system keeps for the camera and the clock. Opening it gives the wide
+layout, the whole toolbar and the guest's screen fitted to the inner screen;
+a running machine carries on through opening and closing. Seen in the
+simulator only.
+
+The guest's screen is drawn by wgpu on Metal straight into the view. A
+machine whose `[graphics] raster = "wgpu"` (Newport, IMPACT, VPro) also
+rasterises on that GPU, and its frames then never leave it. That is checked
+on Apple-silicon Macs only: the iOS simulator's GPU cannot run the rasters
+(the machine refuses to start and says so), and no iPad or iPhone has tried.
+
+The IndyCam can show the device's camera: set the machine's Video In source
+to **camera**. Camera 0 is the front camera, 1 the back one, and an external
+camera on an iPad comes after them. The picture is kept level as the device
+turns, and the middle 4:3 of it is used. **Camera Test…** in the More menu's
+Tools shows what the running machine's camera setting gives, and is where
+iOS asks for permission the first time. The iOS simulator has no camera, and
+no iPad or iPhone has tried this yet.
+
+Not on the iPad or iPhone: the JITs, PCAP networking, host OpenGL, the Ultra64 board, the detached
 display window, and Show in Finder.
 
 Build and install with `iris-gui/frontends/uikit/scripts/bundle.sh` (it needs
 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim`). `--sim
---install` puts it on the booted simulator. For an iPad, sign in to Xcode
+--install` puts it on the booted simulator. The app runs on both iPads and
+iPhones; `--ipad-only` leaves iPhones out. For a device, sign in to Xcode
 with your Apple ID, let Xcode make a development provisioning profile for
 the bundle id (`io.github.danifunker.iris`, the App Store app's, which only
 its team can sign; anyone else passes their own with `--bundle-id`),
-turn on Developer Mode on the iPad, and run
+turn on Developer Mode on the device, and run
 
 ```sh
 iris-gui/frontends/uikit/scripts/bundle.sh --sign "Apple Development: ..." \
-    --provisioning-profile PROFILE.mobileprovision --install "iPad name"
+    --provisioning-profile PROFILE.mobileprovision --install "device name"
 ```
 
 For App Store Connect, sign with an Apple Distribution identity and an App
@@ -596,7 +632,42 @@ and Extended Virtual Addressing capabilities. The App Store workflow
 (`.github/workflows/appstore.yml`, platform *iPad* or *both*) does this and
 uploads the build to TestFlight; the iPad and the Mac app are one App Store
 app with one bundle id, each platform with its own version (the iPad's is in
-`scripts/dist/appstore-ipad-version`).
+`scripts/dist/appstore-ipad-version`). An upload is one build for iPads and
+iPhones. App Store Connect does not let a later build drop a device family
+an approved one had, and asks for iPhone screenshots before a version with
+iPhones goes to review; TestFlight builds need neither.
+
+### The Android app
+
+The Android app (`iris-gui/frontends/android`, Kotlin and Jetpack Compose over
+the same controllers) is for tablets, foldables, Chromebooks and Googlebooks
+with Android 11 or later and a 64-bit ARM or x86 processor. Unlike on the
+iPad, the JITs are on. It has what the iPad app has, with these differences:
+
+- **The library** is beside the machine in a wide window and a drawer in a
+  narrow one, such as a folded foldable. Folding does not stop a machine.
+- **The guest's screen** is drawn by wgpu with Vulkan straight into the
+  window.
+- **Touch** works as on the iPad. In addition, pinching enlarges the guest's
+  screen, two fingers dragged then move it, and **Whole Screen** in the keys
+  bar goes back.
+- **Files.** Android gives an app paths only in its own folder, so a disk
+  image picked elsewhere is copied in, and needs that much free space. The
+  Files app shows IRIS's folder as **IRIS**: put a large image into `images/`
+  there and pick it from there, and it is used in place. **Uninstalling the
+  app deletes this folder and every disk in it**; copy out what you want to
+  keep first.
+- **Leaving the screen** with a machine running suspends it, and IRIS offers
+  to resume it when you return. Beside another app in split screen it runs on.
+
+Not on Android: the IndyCam, PCAP networking, host OpenGL and the Ultra64
+board.
+
+`scripts/dist/package-android.sh --debug` builds an APK to install with
+`adb install`. [docs/gui-shell-android.md](docs/gui-shell-android.md) describes
+the build and how the app works, and
+[scripts/dist/README.md](scripts/dist/README.md#google-play) how it gets to
+Google Play.
 
 ## 4. Storage model
 
@@ -831,7 +902,7 @@ reclaims them at exit). The same bound is applied on **Quit**.
 
 ```
 iris/
-├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall, iris-checks, iris-prom, iris-gui/frontends/{appkit,uikit,gtk4,win32}; iris-hostgl and iris-audio excluded
+├── Cargo.toml         [workspace] iris, iris-gui, iris-hostcall, iris-checks, iris-prom, iris-gui/frontends/{android,appkit,uikit,gtk4,win32}; iris-hostgl and iris-audio excluded
 ├── src/               iris library + CLI
 └── iris-gui/
     ├── Cargo.toml     the egui app; depends on iris with gpujit and on iris-gui-core
@@ -861,6 +932,8 @@ iris/
     │           ├── capture_access.rs  per-OS packet-capture permission (PCAP)
     │           ├── macos_sandbox.rs   security-scoped bookmarks (App Store)
     │           └── single_instance.rs previous-instance reclaim
+    ├── frontends/android/  iris-gui-android: the Android shell, a Rust library
+    │                       and a Kotlin and Compose app
     ├── frontends/appkit/   iris-gui-appkit: the native macOS shell (binary iris-appkit)
     │   └── scripts/bundle.sh   builds the AppKit "IRIS.app" and its DMG
     ├── frontends/gtk4/     iris-gui-gtk: the native Linux shell, GTK 4 and

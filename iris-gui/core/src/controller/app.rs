@@ -185,6 +185,18 @@ pub struct AppController {
 }
 
 impl AppController {
+    /// Where a shell that knows better keeps the library (Android's app
+    /// storage). Call before [`launch`](Self::launch).
+    pub fn set_data_dir(dir: PathBuf) {
+        crate::model::settings::set_data_dir(dir);
+    }
+
+    /// The host's DNS server, on a host that tells only the shell (Android).
+    /// The guest's lookups go there; `None` when there is no network.
+    pub fn set_host_dns(server: Option<std::net::Ipv4Addr>) {
+        iris::net::set_dns_server(server);
+    }
+
     /// Start-up for a shell: claim the single-instance lock (ending a stale
     /// copy that holds the ports), load the preferences, pick the language,
     /// set the environment the embedded core reads, and select the machine.
@@ -336,10 +348,14 @@ impl AppController {
     }
 
     /// The selected machine's settings, as sections of fields.
+    ///
+    /// The GPU raster switch is offered once the shell has given its view
+    /// for the frames ([`FrameSink::present_directly`]): a shell that reads
+    /// frames back cannot show a board that draws on the GPU.
     pub fn settings_sections(&self) -> Vec<super::settings::Section> {
         let dir = self.machine_dir();
         let readable = |p: &str| self.disk_readable(dir.as_deref(), p);
-        self.settings.sections_with(&self.cfg, self.session.is_running(), &readable)
+        self.settings.sections_for(&self.cfg, self.session.is_running(), &readable, self.session.presents_directly())
     }
 
     /// Whether a disk image path (relative to the machine folder) was readable

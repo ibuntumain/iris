@@ -4,6 +4,7 @@
 //!   Linux   — `camera_v4l`   (V4L2 via the `v4l` crate; requires libv4l-dev)
 //!   macOS   — `camera_nokhwa` (AVFoundation via nokhwa)
 //!   Windows — `camera_nokhwa` (MediaFoundation via nokhwa)
+//!   iOS     — `camera_avf`    (AVFoundation via the objc2 bindings)
 //!   others  — `camera_none` (no camera: the black field)
 //!
 //! A worker thread opens the camera in the mode `format::choose_mode` picks
@@ -32,10 +33,13 @@ pub(crate) mod format;
 #[cfg(target_os = "linux")]
 #[path = "camera_v4l.rs"]
 mod backend;
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "windows", all(target_os = "macos", not(iris_camera_avf))))]
 #[path = "camera_nokhwa.rs"]
 mod backend;
-#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+#[cfg(any(target_os = "ios", all(target_os = "macos", iris_camera_avf)))]
+#[path = "camera_avf.rs"]
+mod backend;
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows", target_os = "ios")))]
 #[path = "camera_none.rs"]
 mod backend;
 
@@ -50,6 +54,8 @@ pub(crate) struct Shared {
     pub frame_count: u64,
     /// Capture resolution reported by the backend once streaming starts.
     pub capture_res: Option<(u32, u32)>,
+    /// Why the backend gave up, when it says: the source then stays black.
+    pub error:       Option<String>,
 }
 
 // ─── CameraSource ────────────────────────────────────────────────────────────
@@ -81,6 +87,7 @@ impl CameraSource {
             next_parity: FieldParity::Even,
             frame_count: 0,
             capture_res: None,
+            error:       None,
         }));
         let s2 = shared.clone();
         let running = Arc::new(AtomicBool::new(true));
@@ -92,6 +99,14 @@ impl CameraSource {
             .map_err(|e| format!("camera worker spawn failed: {}", e))?;
 
         Ok(Self { standard, shared, running, worker: Some(worker) })
+    }
+}
+
+impl CameraSource {
+    /// Why no picture will come, when the backend has said so (no permission,
+    /// no such camera). `None` does not promise one: not every backend reports.
+    pub fn error(&self) -> Option<String> {
+        self.shared.lock().error.clone()
     }
 }
 
@@ -294,10 +309,13 @@ mod tests {
     fn live_host_camera_delivers_frames() {
         let cam = CameraSource::new(VideoStandard::Ntsc).unwrap();
         let deadline = Instant::now() + std::time::Duration::from_secs(20);
-        while cam.shared.lock().frame_count < 10 && Instant::now() < deadline {
+        while cam.shared.lock().frame_count < 10 && cam.error().is_none() && Instant::now() < deadline {
             thread::sleep(std::time::Duration::from_millis(100));
         }
         eprintln!("camera status: {}", cam.status());
+        if let Some(why) = cam.error() {
+            panic!("the camera backend gave up: {why}");
+        }
         if cam.shared.lock().frame_count < 10 {
             // The worker is stuck waiting for a frame and dropping would join
             // it forever (no permission, or the camera is in use).

@@ -13,6 +13,8 @@ settings-next-power-on = Takes effect at the next power on.
 settings-memory-banks = Memory banks
 settings-o2-display = The O2's display (GBE) is built in.
 settings-heads = Heads
+settings-gpu-raster = Draw on the GPU
+settings-gpu-raster-help = The graphics board draws on this computer's graphics processor, not its CPU. Faster for 3D on a strong GPU; scrolling text and other 2D work can be slower. A new IMPACT or VPro machine has it on, and draws on the CPU where the GPU cannot run it. Once you turn it on yourself, a GPU that cannot run it stops the machine from starting, and says so.
 settings-disk-missing = The image is missing or can't be read.
 settings-disks-summary = { $count ->
     [one] One disk

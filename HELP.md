@@ -18,7 +18,8 @@ walks through installing IRIX 5.3 or 6.5.22 from the original CDs. Prefer
 windows and menus? `cargo run -p iris-gui --release`, or the native front
 ends: `cargo run -p iris-gui-gtk --release` on Linux (GTK 4 and libadwaita)
 and `cargo run -p iris-gui-appkit --release` on macOS (see
-[iris-gui-README.md](iris-gui-README.md)).
+[iris-gui-README.md](iris-gui-README.md), which also covers the iPad and
+Android apps).
 
 Building without network access, for example for a Linux distribution
 package: vendor the dependencies and set `LIBCHDMAN_FORCE_SOURCE=1`, as
@@ -744,10 +745,10 @@ composed GPU output when requested, not the raw planes.
 The same rules hold for every board whose raster is on the GPU (Newport,
 IMPACT, VPro):
 
-- Only Vulkan and D3D12, the backends these rasters have been validated on,
-  are accepted. `gpu_backend = "metal"` or `"gl"` is refused, and startup
-  fails if `auto` (or `WGPU_BACKEND`) resolves to another backend. On macOS,
-  where `auto` means Metal, use `raster = "cpu"`.
+- Only Vulkan, D3D12 and Metal, the backends these rasters have been
+  validated on, are accepted. `gpu_backend = "gl"` is refused, and startup
+  fails if `auto` (or `WGPU_BACKEND`) resolves to it. On macOS `auto`
+  means Metal.
 - The default `gpu_present = "direct"` needs a visible window to use
   `renderer = "wgpu"`, so frames go to the screen with no readback.
   `gpu_present = "readback"` (or `--gpu-present readback`) is the explicit slow
@@ -945,9 +946,9 @@ cpu     = "r4400"           # unset: the machine's first. Indy, IP22: r4400/r500
 # threads  = 2              # VPro, InfiniteReality: fragment pipeline workers (more on a host with cores to spare)
                             # O2: threads the rendering engine draws on in all, its own included (default 3; 1 = one thread)
 # tile     = 32             # VPro: screen tile size, a power of two from 8 to 256; O2: bin size, 32 to 128
-# raster   = "cpu"          # VPro, IMPACT, Newport: "wgpu" draws on the host GPU (needs the wgpu feature)
+# raster   = "cpu"          # VPro, IMPACT, Newport: "wgpu" draws on the host GPU (needs the wgpu feature); "auto": the apps choose
 # gpu_present = "direct"    # with raster = "wgpu": "direct" (needs renderer = "wgpu") or explicit slow "readback"
-# gpu_backend = "auto"      # with raster = "wgpu": Vulkan or D3D12 only (Metal and GL are refused); WGPU_BACKEND overrides it
+# gpu_backend = "auto"      # with raster = "wgpu": Vulkan, D3D12 or Metal (GL is refused); WGPU_BACKEND overrides it
 
 [clock]
 # fixed_mhz = 33            # Count MHz: default half the part's clock: 75 on the Indy and Indigo2 R4400, 97.5 on IP28
@@ -1219,7 +1220,7 @@ Storage
 Display and audio
   --2x                        2× window scaling
   --renderer <RENDERER>       wgpu (default with the wgpu feature) or gl
-  --raster <UNIT>             VPro, IMPACT: cpu (default) or wgpu
+  --raster <UNIT>             VPro, IMPACT: cpu (default), wgpu, or auto (the apps choose; cpu here)
   --keyboard <LAYOUT>         Host keyboard: ansi (default), iso or jis
   --headless                  No window, no keyboard; hardware otherwise unchanged
   --noaudio                   Disable sound device output (graphics unaffected)
